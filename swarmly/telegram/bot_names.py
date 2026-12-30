@@ -279,9 +279,10 @@ def resolve_member(name: Any, *, project: Any = None, store: Any = None,
     """Turn a written bot name into a member of *project* (#1096).
 
     Case, a leading ``@`` and punctuation around the name do not matter. A member's
-    canonical alias is returned; a name that fits no member of the project is refused with
-    the reason and the valid member names. A project with no explicit roster keeps the
-    legacy reading (every known bot works, and a cleaned name stands as written).
+    canonical alias is returned; a known bot outside the roster keeps its canonical alias
+    (the legacy reading, so existing assignments still work), and a name nobody knows is
+    refused with the reason and the valid member names. A project with no explicit roster
+    keeps the legacy reading too, and a cleaned name stands as written.
     """
     cleaned = clean_bot_name(name)
     if not cleaned:
@@ -294,13 +295,7 @@ def resolve_member(name: Any, *, project: Any = None, store: Any = None,
         found = resolve_bot(cleaned, store=store, config=config)
         if found.ok:
             alias = members.get(_bare(found.alias))
-            if alias is not None:
-                return BotResolution(alias=alias)
-            project_key = str(getattr(project, "key", "") or "").strip()
-            where = f" of project {project_key}" if project_key else ""
-            valid = ", ".join(sorted(members.values(), key=str.lower))
-            return BotResolution(reason=(
-                f"@{cleaned} is not a member{where}; valid names: {valid}"))
+            return BotResolution(alias=alias if alias is not None else found.alias)
         valid = ", ".join(sorted(members.values(), key=str.lower))
         reason = found.reason or f"unknown bot @{cleaned}"
         return BotResolution(reason=f"{reason}; valid names: {valid}")
