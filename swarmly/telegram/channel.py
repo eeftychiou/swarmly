@@ -11649,13 +11649,23 @@ class AgentChannel:
                     logger.warning("standin: home-card hand-back failed", exc_info=True)
         return changes
 
-    def _project_owning_topic(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
-        """The project bound to *chat_id*/*thread_id*, falling back to store bindings (#981)."""
+    def _project_owning_topic(self, chat_id: int, thread_id: Optional[int], *,
+                              include_disabled: bool = False) -> Optional[Any]:
+        """The project bound to *chat_id*/*thread_id*, falling back to store bindings (#981).
+
+        A paused or archived project is skipped, because nothing may run in it. With
+        *include_disabled* it is found too, after every enabled one: its topics are still its
+        own, so another project's items must not land there.
+        """
+        if include_disabled:
+            found = self._project_owning_topic(chat_id, thread_id)
+            if found is not None:
+                return found
         if thread_id is None:
             return None
         router = getattr(self, "router", None)
         if router is not None:
-            found = router.project_for(chat_id, thread_id)
+            found = router.project_for(chat_id, thread_id, include_disabled=include_disabled)
             if found is not None:
                 return found
         home = self.config.identity.home_channel_id
@@ -11665,7 +11675,7 @@ class AgentChannel:
             return None
         projects = self.effective_projects()
         for project in projects.values():
-            if not getattr(project, "enabled", True):
+            if not include_disabled and not getattr(project, "enabled", True):
                 continue
             try:
                 if pair in parse_store_topics(getattr(project, "topics", None)):
@@ -11692,7 +11702,8 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001
                 continue
             if pair in pairs or pair in mapping:
-                if pkey in projects and getattr(projects[pkey], "enabled", True):
+                if pkey in projects and (include_disabled
+                                         or getattr(projects[pkey], "enabled", True)):
                     return projects[pkey]
         return None
 
@@ -23038,6 +23049,13 @@ class AgentChannel:
         origin = self._approval_card_place(request.repo, request.number, place)
         if origin is None:
             origin = self._approval_place()
+            owner = self._project_of_repo(request.repo)
+            unowned = (owner is not None and origin is not None
+                       and origin[1] is not None and self._topic_owner(origin) is None)
+            if self.foreign_topic(request.repo, origin) or unowned:
+                # The last topic this bot worked in is another project's or none's: a card
+                # with no topic of its own goes to the Admin inbox (or the home chat).
+                origin = (home, None)
         origin_chat, origin_thread = origin
         if origin_chat and origin_thread is not None \
                 and (self._is_pulse(int(origin_chat), origin_thread)
@@ -24401,7 +24419,7 @@ class AgentChannel:
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
     def _approval_pr_topic_for(self, repo: str, number: Any) -> Optional[Tuple[int, Optional[int]]]:
-        """The open work topic linked to *repo*#*number*, or None."""
+        """The open work topic linked to *repo*#*number*, or None; never another project's."""
         repo_s = str(repo or "").strip()
         try:
             number_i = int(number)
@@ -24416,7 +24434,8 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - a wake, not the lookup
                 found = None
             if isinstance(found, tuple) and len(found) == 2 \
-                    and self._work_topic((int(found[0]), found[1])):
+                    and self._work_topic((int(found[0]), found[1])) \
+                    and not self.foreign_topic(repo_s, (int(found[0]), found[1])):
                 return (int(found[0]), found[1])
         finder = getattr(self, "topic_for_text", None)
         if callable(finder):
@@ -24425,8 +24444,84 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - a wake, not the lookup
                 found = None
             if isinstance(found, tuple) and len(found) == 2 \
-                    and self._work_topic((int(found[0]), found[1])):
+                    and self._work_topic((int(found[0]), found[1])) \
+                    and not self.foreign_topic(repo_s, (int(found[0]), found[1])):
                 return (int(found[0]), found[1])
+        return None
+
+    def _project_of_repo(self, repo: Any) -> Optional[Any]:
+        """The configured project whose repository is *repo*, paused ones included, or None."""
+        want = str(repo or "").strip().lower()
+        if not want:
+            return None
+        return next((project for project in self.effective_projects().values()
+                     if str(getattr(project, "repo", "") or "").strip().lower() == want), None)
+
+    def _topic_owner(self, place: Optional[Tuple[int, Optional[int]]]) -> Optional[Any]:
+        """The project that owns the topic at *place* (paused ones included), or None."""
+        if place is None or place[1] is None:
+            return None
+        try:
+            chat_id, thread_id = int(place[0]), int(place[1])
+        except (TypeError, ValueError):
+            return None
+        owner = self._project_owning_topic(chat_id, thread_id, include_disabled=True)
+        if owner is None and chat_id == int(self.config.identity.home_channel_id or 0):
+            # A home topic belongs to its project even when it is not in its topic list.
+            owner = next((project for project in self.effective_projects().values()
+                          if project_home_topic(project) == thread_id), None)
+        return owner
+
+    def foreign_topic(self, repo: Any, place: Optional[Tuple[int, Optional[int]]]) -> bool:
+        """Whether *place* is a topic of a project other than the one that owns *repo*.
+
+        False for a repository no project owns and for a topic no project owns: neither can
+        mix two projects' work. A paused project still owns its topics.
+        """
+        if place is None or place[1] is None or self._project_of_repo(repo) is None:
+            return False
+        want = str(repo).strip().lower()
+        owner = self._topic_owner(place)
+        if owner is None:
+            return False
+        return str(getattr(owner, "repo", "") or "").strip().lower() != want
+
+    def repo_item_place(self, repo: str, number: Any,
+                        place: Optional[Tuple[int, Optional[int]]] = None, *,
+                        keep_own: bool = False) -> Optional[Tuple[int, Optional[int]]]:
+        """The one rule for where an item of *repo* goes: an approval card, a CI result.
+
+        The item's own linked work topic, else the home topic of the project that owns the
+        repository. *place* is only where the item was mentioned: it never decides against
+        the project. With *keep_own* (a bot waits there for the result) it is kept ahead of
+        the home topic when it is that same project's topic. For a project with no home
+        topic, *place* is the last choice only when the project owns it; a topic no project
+        owns is no home either (None lets the caller use the Admin inbox). A repository no
+        project owns keeps *place* when it is a work topic of no other project. None:
+        nowhere to put it; the caller must not pick an unrelated topic instead.
+        """
+        linked = self._approval_pr_topic_for(repo, number)
+        if linked is not None:
+            return linked
+        candidate: Optional[Tuple[int, Optional[int]]] = None
+        if place is not None:
+            try:
+                candidate = (int(place[0]), place[1])
+            except (TypeError, ValueError, IndexError):
+                candidate = None
+            if candidate is not None and (not self._work_topic(candidate)
+                                          or self.foreign_topic(repo, candidate)):
+                candidate = None
+        project = self._project_of_repo(repo)
+        if project is None:
+            return candidate
+        if keep_own and candidate is not None and self._topic_owner(candidate) is not None:
+            return candidate
+        home = project_fallback_topic(project, self.config.identity.home_channel_id)
+        if home is not None and self._work_topic(home):
+            return home
+        if candidate is not None and self._topic_owner(candidate) is not None:
+            return candidate
         return None
 
     def _approval_pr_topic(self, request: Any) -> Optional[Tuple[int, Optional[int]]]:
@@ -24438,24 +24533,14 @@ class AgentChannel:
     def _approval_card_place(self, repo: str, number: Any,
                              place: Optional[Tuple[int, Optional[int]]] = None
                              ) -> Optional[Tuple[int, Optional[int]]]:
-        """Where a protected-path card belongs: the PR's linked work topic first (#1026).
+        """Where a protected-path card belongs (#1026): :meth:`repo_item_place`.
 
         Whichever message triggered the check (a heartbeat in Swarm pulse, a mention in
-        another topic, a poll), the card goes to the PR's linked work topic. With no linked
-        topic the triggering place is kept when it is a work topic; otherwise None lets the
-        caller use the existing fallback for cards without a topic. Never Swarm pulse.
+        another topic, a poll), the card goes to the PR's linked work topic, else its own
+        project's home topic. None lets the caller use the fallback for cards without a
+        topic. Never Swarm pulse, never another project's topic.
         """
-        linked = self._approval_pr_topic_for(repo, number)
-        if linked is not None:
-            return linked
-        if place is not None:
-            try:
-                candidate = (int(place[0]), place[1])
-            except (TypeError, ValueError, IndexError):
-                candidate = None
-            if candidate is not None and self._work_topic(candidate):
-                return candidate
-        return None
+        return self.repo_item_place(repo, number, place)
 
     def _approval_wake_place(self, card: Any) -> Optional[Tuple[int, Optional[int]]]:
         """Where a card approval's merge turn runs: the PR's linked work topic (#1026).
@@ -28224,7 +28309,8 @@ class AgentChannel:
         item = str(getattr(row, "item", "") or "").strip()
         if item:
             try:
-                found = self._linked_topic(item)
+                # The row's own repo, so #N never finds another project's #N.
+                found = self._linked_topic(item, repo=self._owed_row_repo(row) or None)
             except Exception:                      # noqa: BLE001
                 found = None
             if found is not None:
@@ -38253,7 +38339,8 @@ class AgentChannel:
                     # #981: a project topic runs its GitHub/transport events only on its
                     # coordinator (or recorded stand-in). Queue it for that bot's beat.
                     queued = await self._queue_transport_event(
-                        target, text, chat_id, thread_id, project=project,
+                        target, text, chat_id, thread_id,
+                        project=getattr(project, "key", None) or str(project),
                         project_repo=project_repo, review=bool(review))
                     if queued:
                         logger.info("transport turn for topic %s queued for %s",
@@ -38707,8 +38794,10 @@ class AgentChannel:
                 topic_ids=self._known_topic_ids(chat_id, thread_id)):
             try:
                 from swarmly.github.watch import register_ci_watch
+                # The PR's own project, not the one of the topic that mentions it.
+                owner = self._project_of_repo(repo) or project
                 register_ci_watch(self.config, repo, number, chat_id, thread_id,
-                                 project=project.key if project is not None else None)
+                                 project=owner.key if owner is not None else None)
             except Exception:                              # a send never fails over a watch
                 logger.warning("could not watch %s#%s for CI", repo, number, exc_info=True)
             self._spawn_approval_check(repo, number, chat_id, thread_id)
