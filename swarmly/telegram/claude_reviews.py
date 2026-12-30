@@ -35,9 +35,11 @@ class ClaudeReviewSettings:
     enabled: bool = False
     model: str = ""
     effort: str = ""
+    timeout_seconds: float = 0.0
     enabled_source: str = "config.yaml"
     model_source: str = "config.yaml"
     effort_source: str = "config.yaml"
+    timeout_source: str = "config.yaml"
 
 
 def settings_path(config: Any) -> Optional[Path]:
@@ -73,6 +75,9 @@ def load_overrides(config: Any) -> Dict[str, Any]:
         value = data.get(key)
         if isinstance(value, str) and value.strip():
             out[key] = value.strip()
+    timeout = data.get("timeout_seconds")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+        out["timeout_seconds"] = float(timeout)
     return out
 
 
@@ -96,7 +101,9 @@ def config_defaults(config: Any) -> ClaudeReviewSettings:
     enabled = bool(getattr(adapter, "claude_reviews", False))
     model = str(getattr(adapter, "review_model", "") or "").strip()
     effort = str(getattr(adapter, "review_effort", "") or "").strip()
-    return ClaudeReviewSettings(enabled=enabled, model=model, effort=effort)
+    timeout = float(getattr(adapter, "review_timeout_seconds", 0) or 0.0)
+    return ClaudeReviewSettings(enabled=enabled, model=model, effort=effort,
+                                timeout_seconds=timeout)
 
 
 def effective(config: Any,
@@ -107,11 +114,14 @@ def effective(config: Any,
     enabled = bool(live["enabled"]) if "enabled" in live else defaults.enabled
     model = str(live["model"]) if "model" in live else defaults.model
     effort = str(live["effort"]) if "effort" in live else defaults.effort
+    timeout = (float(live["timeout_seconds"]) if "timeout_seconds" in live
+               else defaults.timeout_seconds)
     return ClaudeReviewSettings(
-        enabled=enabled, model=model, effort=effort,
+        enabled=enabled, model=model, effort=effort, timeout_seconds=timeout,
         enabled_source="/claude_reviews" if "enabled" in live else "config.yaml",
         model_source="/claude_reviews" if "model" in live else "config.yaml",
-        effort_source="/claude_reviews" if "effort" in live else "config.yaml")
+        effort_source="/claude_reviews" if "effort" in live else "config.yaml",
+        timeout_source="/claude_reviews" if "timeout_seconds" in live else "config.yaml")
 
 
 def supported(config: Any) -> bool:

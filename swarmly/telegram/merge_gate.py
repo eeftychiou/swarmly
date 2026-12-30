@@ -192,12 +192,29 @@ def load_quarantine_aliases(path: Any) -> set:
 
 
 def _authors(view: Dict[str, Any]) -> set:
+    """Commit author names, emails (and local parts), logins: every spelling we can match."""
     names = set()
     for commit in view.get("commits") or []:
-        for author in (commit or {}).get("authors") or []:
-            name = str((author or {}).get("name") or "").strip().lower()
-            if name:
-                names.add(name)
+        if not isinstance(commit, dict):
+            continue
+        authors = list(commit.get("authors") or [])
+        if isinstance(commit.get("author"), dict):
+            authors.append(commit["author"])
+        for author in authors:
+            if not isinstance(author, dict):
+                continue
+            user = author.get("user") if isinstance(author.get("user"), dict) else {}
+            values = (author.get("name"), author.get("email"), author.get("login"),
+                      user.get("login"))
+            for value in values:
+                text = str(value or "").strip().lower()
+                if not text:
+                    continue
+                names.add(text)
+                if "@" in text:
+                    local = text.split("@", 1)[0].strip()
+                    if local:
+                        names.add(local)
     return names
 
 

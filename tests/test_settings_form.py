@@ -49,7 +49,9 @@ class TestTheSettingsTable(unittest.TestCase):
                                            "monitor_turns_per_hour",
                                            "adopt_max_age_hours", "unreachable_checks",
                                            "max_age_days", "max_lifetime_wakes",
-                                           "scratch_days", "stall_seconds"))
+                                           "scratch_days", "stall_seconds",
+                                           "claude_reviews", "review_model",
+                                           "review_effort", "review_timeout_seconds"))
         for key, action in ct.SETTING_ACTIONS:
             self.assertEqual(ct.control(action).action, action)
             self.assertEqual(ct.setting_action(key), action)
@@ -384,9 +386,11 @@ class TestTheSettingsViewOnThePage(unittest.TestCase):
         self.assertIn("DeepSeek", row["settings"])
         fields = {field["key"]: field for field in row["settings"]["DeepSeek"]}
         self.assertEqual(sorted(fields), [
-            "adopt_max_age_hours", "effort", "max_age_days", "max_lifetime_wakes",
-            "max_parallel_turns", "model", "monitor_turns_per_hour", "scratch_days",
-            "stall_seconds", "unreachable_checks",
+            "adopt_max_age_hours", "claude_reviews", "effort", "max_age_days",
+            "max_lifetime_wakes", "max_parallel_turns", "model",
+            "monitor_turns_per_hour", "review_effort", "review_model",
+            "review_timeout_seconds", "scratch_days", "stall_seconds",
+            "unreachable_checks",
         ])
         self.assertIn("choices", fields["model"])
 

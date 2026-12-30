@@ -3626,12 +3626,11 @@ class AgentChannel:
             logger.warning("claude-review settings not applied", exc_info=True)
 
     def _review_timeout_seconds(self) -> float:
-        """The review turn's own longer limit (#1083): config, else at least 1800s."""
-        adapter = self.config.adapter
-        configured = getattr(adapter, "review_timeout_seconds", None)
-        if configured:
-            return float(configured)
-        base = float(getattr(adapter, "timeout_seconds", 900) or 900)
+        """The review turn's own longer limit (#1083): live/config, else at least 1800s."""
+        configured = float(self.claude_review_settings().timeout_seconds or 0)
+        if configured > 0:
+            return configured
+        base = float(getattr(self.config.adapter, "timeout_seconds", 900) or 900)
         return float(max(1800, int(base * 2)))
 
     @staticmethod
@@ -3641,12 +3640,13 @@ class AgentChannel:
         from swarmly.telegram.review_limits import CONTROL_LINE
         out = []
         for line in str(text or "").splitlines(keepends=True):
-            if CONTROL_LINE.match(line):
+            if CONTROL_LINE.search(line):
                 continue
             out.append(line)
         return "".join(out).strip()
 
-    _REVIEW_FORM_KEYS = ("claude_reviews", "review_model", "review_effort")
+    _REVIEW_FORM_KEYS = ("claude_reviews", "review_model", "review_effort",
+                         "review_timeout_seconds")
 
     def _claude_review_form_value(self, key: str) -> str:
         settings = self.claude_review_settings()
@@ -3654,7 +3654,9 @@ class AgentChannel:
             return "on" if settings.enabled else "off"
         if key == "review_model":
             return settings.model or ""
-        return settings.effort or ""
+        if key == "review_effort":
+            return settings.effort or ""
+        return str(int(self._review_timeout_seconds()))
 
     def _claude_review_form_event(self, key: str, wanted: str) -> ChannelEvent:
         wanted = str(wanted or "").strip()
@@ -3663,14 +3665,24 @@ class AgentChannel:
         if key == "review_model":
             arg = "default" if not wanted or wanted.lower() == "default" else wanted
             return self._control_event("claude_reviews", f"model {arg}")
-        arg = "default" if not wanted or wanted.lower() == "default" else wanted.lower()
-        return self._control_event("claude_reviews", f"effort {arg}")
+        if key == "review_effort":
+            arg = "default" if not wanted or wanted.lower() == "default" else wanted.lower()
+            return self._control_event("claude_reviews", f"effort {arg}")
+        arg = "default" if not wanted or wanted.lower() == "default" else wanted
+        return self._control_event("claude_reviews", f"timeout {arg}")
 
     def _claude_review_form_unchanged(self, key: str, wanted: str) -> bool:
         before = self._claude_review_form_value(key)
         wanted = str(wanted or "").strip()
         if key == "claude_reviews":
             return before.lower() == wanted.lower()
+        if key == "review_timeout_seconds":
+            if wanted.lower() in ("", "default"):
+                return not (self._claude_review_overrides.get("timeout_seconds"))
+            try:
+                return float(before) == float(wanted)
+            except ValueError:
+                return False
         return before.lower() == wanted.lower() or (not before and wanted.lower() in ("", "default"))
 
     def _log_control_claude_reviews(self, event: ChannelEvent, value: str) -> None:
@@ -3696,9 +3708,12 @@ class AgentChannel:
                     f"({current.enabled_source}); review model="
                     f"{current.model or own} ({current.model_source}); "
                     f"review effort={current.effort or own} "
-                    f"({current.effort_source}). The admin can set /claude_reviews"
-                    f"@{self.config.identity.name} on|off|default, model <name>|default, "
-                    f"effort <level>|default.")
+                    f"({current.effort_source}); review timeout="
+                    f"{int(self._review_timeout_seconds())}s "
+                    f"({current.timeout_source if current.timeout_seconds else 'default'}). "
+                    f"The admin can set /claude_reviews@{self.config.identity.name} "
+                    f"on|off|default, model <name>|default, effort <level>|default, "
+                    f"timeout <seconds>|default.")
         if not self._is_admin_event(event):
             logger.warning("/claude_reviews from @%s ignored: only the admin changes it",
                            event.author_username)
@@ -3714,9 +3729,27 @@ class AgentChannel:
                 live["enabled"] = head == "on"
                 value = head
             said = f"{alias}: claude reviews {'on' if live.get('enabled', current.enabled) else 'off'} from the next review."
-        elif head in ("model", "effort") and len(args) == 2:
+        elif head in ("model", "effort", "timeout") and len(args) == 2:
             wanted = str(args[1]).strip()
-            if head == "model":
+            if head == "timeout":
+                if wanted.lower() == "default":
+                    live.pop("timeout_seconds", None)
+                    value = "timeout=default"
+                    said = (f"{alias}: review timeout goes back to "
+                            f"{int(self._review_timeout_seconds())}s.")
+                else:
+                    try:
+                        seconds = float(wanted)
+                    except ValueError:
+                        seconds = 0.0
+                    if not (seconds > 0 and seconds == int(seconds)):
+                        return (f"{alias} kept review timeout "
+                                f"{int(self._review_timeout_seconds())}s: give a positive "
+                                f"whole number of seconds (got {wanted!r}).")
+                    live["timeout_seconds"] = float(int(seconds))
+                    value = f"timeout={int(seconds)}"
+                    said = f"{alias}: review timeout is {int(seconds)}s from the next review."
+            elif head == "model":
                 if wanted.lower() == "default":
                     live.pop("model", None)
                     value = "model=default"
@@ -3744,13 +3777,16 @@ class AgentChannel:
                     said = f"{alias}: review effort is {level} from the next review."
         else:
             return (f"{alias}: /claude_reviews takes on|off|default, model <name>|default, "
-                    "or effort <level>|default.")
+                    "effort <level>|default, or timeout <seconds>|default.")
         self._claude_review_overrides = live
         review_settings_mod.save_overrides(self.config, live)
         self._apply_review_settings()
         if value in ("on", "off", "default"):
             in_force = self.claude_review_settings()
             said = (f"{alias}: claude reviews {'on' if in_force.enabled else 'off'} "
+                    "from the next review.")
+        elif value.startswith("timeout="):
+            said = (f"{alias}: review timeout is {int(self._review_timeout_seconds())}s "
                     "from the next review.")
         if log:
             self._log_control_claude_reviews(event, value)
@@ -7241,6 +7277,9 @@ class AgentChannel:
             claude_reviews=self.claude_review_settings().enabled,
             review_model=self.claude_review_settings().model,
             review_effort=self.claude_review_settings().effort,
+            review_timeout_seconds=self._review_timeout_seconds(),
+            git_name=str(self.config.identity.git_name or self.config.identity.alias or ""),
+            git_email=str(self.config.identity.git_email or ""),
             rev=str(self._running_revision or ""),
             uptime=max(0.0, self._clock() - self._booted_at), restarts=max(0, self._boots - 1),
             term=term, lease_ends=lease_ends,
@@ -8674,7 +8713,8 @@ class AgentChannel:
                 return (f"accepted: {action} -- {self.config.identity.alias} was already at "
                         f"{key} {after}; nothing changed")
             return False
-        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort"):
+        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort",
+                       "bot.review_timeout_seconds"):
             key = action[4:]
             before = self._claude_review_form_value(key)
             said = self._claude_reviews_command(
@@ -8933,7 +8973,7 @@ class AgentChannel:
                 "bot.adopt_max_age_hours", "bot.unreachable_checks",
                 "bot.max_age_days", "bot.max_lifetime_wakes", "bot.scratch_days",
                 "bot.stall_seconds", "bot.claude_reviews", "bot.review_model",
-                "bot.review_effort",
+                "bot.review_effort", "bot.review_timeout_seconds",
                 "bot.settings", "bot.cli", "bot.memory",
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
@@ -9021,7 +9061,8 @@ class AgentChannel:
         """
         adapter = self.config.adapter
         if (action in ("bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns",
-                       "bot.claude_reviews", "bot.review_model", "bot.review_effort")
+                       "bot.claude_reviews", "bot.review_model", "bot.review_effort",
+                       "bot.review_timeout_seconds")
                 or (action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS)) \
                 and not self.own_target(target):
             # A pick aimed at another bot offers *that* bot's list, as its own beat reported
@@ -9046,6 +9087,9 @@ class AgentChannel:
             return [("default", "default")] + [(name, name) for name in names][:11]
         if action == "bot.review_effort":
             return [("default", "default")] + [(level, level) for level in EFFORT_LEVELS]
+        if action == "bot.review_timeout_seconds":
+            return [("default", "default"), ("1800", "1800"), ("2400", "2400"),
+                    ("3600", "3600")]
         if action == "swarm.lease":
             # Who may take the role: every peer and this bot -- minus itself, because a
             # hand-over to the current holder is not a hand-over (#154).
@@ -9082,6 +9126,8 @@ class AgentChannel:
             field = "models"
         elif action == "bot.review_effort":
             field = "efforts"
+        elif action == "bot.review_timeout_seconds":
+            field = "review_timeout_seconds"
         else:
             field = owed_key or ("parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts"))
         try:
@@ -9102,6 +9148,9 @@ class AgentChannel:
                         if getattr(row, "monitor_turns_per_hour", None) is not None else ())
             if action == "bot.claude_reviews":
                 return ("on", "off") if getattr(row, "claude_reviews", None) is not None else ()
+            if action == "bot.review_timeout_seconds":
+                current = getattr(row, "review_timeout_seconds", None)
+                return ("1800", "2400", "3600") if current is not None else ()
             return tuple(getattr(row, field) or ())
         return ()
 
@@ -9341,6 +9390,8 @@ class AgentChannel:
             field = "review_model"
         elif action == "bot.review_effort":
             field = "review_effort"
+        elif action == "bot.review_timeout_seconds":
+            field = "review_timeout_seconds"
         elif action == "bot.claude_reviews":
             field = "claude_reviews"
         else:
@@ -9359,6 +9410,8 @@ class AgentChannel:
                         return "" if val is None else str(val)
                     if action == "bot.claude_reviews":
                         return "" if val is None else ("on" if val else "off")
+                    if action == "bot.review_timeout_seconds":
+                        return "" if val is None else str(int(float(val)))
                     return str(val or "").strip()
         except Exception:                      # noqa: BLE001 - no rows, no answer
             return ""
@@ -9453,6 +9506,8 @@ class AgentChannel:
                 label = "Review model"
             elif key == "review_effort":
                 label = "Review effort"
+            elif key == "review_timeout_seconds":
+                label = "Review timeout"
             else:
                 label = key.capitalize()
             out.append({"key": key, "label": label, "value": str(value),
@@ -9632,7 +9687,8 @@ class AgentChannel:
                     pending["unchanged"] = True
                 return f"{key} was already {after}: nothing changed, so nothing was sent"
             return said
-        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort"):
+        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort",
+                       "bot.review_timeout_seconds"):
             key = action[4:]
             before = self._claude_review_form_value(key)
             said = self._claude_reviews_command(
@@ -9694,7 +9750,8 @@ class AgentChannel:
             return self._reasoning_command(self._control_event("reasoning"))
         if action == "bot.parallel":
             return self._parallel_command(self._control_event("parallel"))
-        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort"):
+        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort",
+                       "bot.review_timeout_seconds"):
             return self._claude_reviews_command(self._control_event("claude_reviews"),
                                                 log=False)
         if action == "bot.cli":
@@ -22387,6 +22444,24 @@ class AgentChannel:
                 from swarmly.telegram.bot_names import alias_map
                 store = getattr(getattr(self, "state_link", None), "store", None)
                 aliases = alias_map(store, self.config)
+                # #1083 review: peers publish the identity they commit under in their
+                # snapshots; a non-Claude coordinator merging (or reviewing) can then map
+                # a commit author (Claude, claude@a2a.local) to the bot alias Claudebot.
+                try:
+                    rows = self.control_snapshots()
+                except Exception:                  # noqa: BLE001 - own map is enough
+                    rows = []
+                for row in rows:
+                    alias = str(getattr(row, "alias", "") or "").strip().lstrip("@").lower()
+                    if not alias:
+                        continue
+                    aliases[alias] = alias
+                    names = [getattr(row, "git_name", ""),
+                             str(getattr(row, "git_email", "") or "").split("@", 1)[0]]
+                    for name in names:
+                        key = str(name or "").strip().lstrip("@").lower()
+                        if key:
+                            aliases[key] = alias
             except Exception:                          # noqa: BLE001 - no map, plain names
                 logger.warning("merge-eligible: could not build the bot alias map",
                                exc_info=True)

@@ -105,6 +105,8 @@ class TestReviewSettings(unittest.TestCase):
         self.assertEqual(cfg.adapter.review_model, "opus")
         self.assertEqual(cfg.adapter.review_effort, "high")
         self.assertEqual(cfg.adapter.review_timeout_seconds, 2400)
+        from swarmly.telegram.claude_reviews import effective
+        self.assertEqual(effective(cfg).timeout_seconds, 2400.0)
 
     def test_bad_reviewer_settings_are_refused(self):
         with self.assertRaises(ConfigError):
@@ -145,11 +147,16 @@ class TestReviewSettings(unittest.TestCase):
         self.assertTrue(channel.adapter.review_settings.enabled)
         say("/claude_reviews@HermesBot model opus", message_id=3)
         say("/claude_reviews@HermesBot effort high", message_id=4)
+        say("/claude_reviews@HermesBot timeout 2400", message_id=41)
         settings = channel.claude_review_settings()
         self.assertEqual((settings.model, settings.effort), ("opus", "high"))
+        self.assertEqual(channel._review_timeout_seconds(), 2400.0)
         report = say("/claude_reviews@HermesBot", message_id=5)
         self.assertIn("review model=opus", report)
         self.assertIn("review effort=high", report)
+        self.assertIn("review timeout=2400s", report)
+        say("/claude_reviews@HermesBot timeout default", message_id=51)
+        self.assertEqual(channel._review_timeout_seconds(), 1800.0)
         say("/claude_reviews@HermesBot default", message_id=6)
         self.assertFalse(channel.claude_review_settings().enabled)
         # Non-admin refused, invalid values refused and changed nothing.
@@ -210,6 +217,8 @@ class TestReviewSettings(unittest.TestCase):
         self.assertEqual(fields["review_model"]["value"], "opus")
         self.assertEqual(fields["review_effort"]["value"], "high")
         self.assertIn("claude_reviews", channel.control_report("bot.claude_reviews"))
+        self.assertIn("review_timeout_seconds",
+                      {row["key"] for row in channel.settings_fields()})
 
 
 class TestReviewerAgents(unittest.TestCase):
@@ -280,9 +289,21 @@ class TestReviewerAgents(unittest.TestCase):
                               ("Bash", {"command": "gh api -X PATCH "
                                                    "repos/o/r/pulls/5"}),
                               ("Bash", {"command": "ASSIGN: @x #1 as developer"}),
+                              ("Bash", {"command": "WAIT ci #20 head " + HEAD}),
                               ("Bash", {"command": "gh pr comment 5 --body 'ASSIGN: "
                                                    "@x #1 as developer'"}),
-                              ("Bash", {"command": "sh -c 'git push origin HEAD'"})):
+                              ("Bash", {"command": "echo ok;git push origin HEAD"}),
+                              ("Bash", {"command": "true&&gh pr edit 5"}),
+                              ("Bash", {"command": "sh -c 'git push origin HEAD'"}),
+                              ("Bash", {"command": "gh issue edit 5 --title x"}),
+                              ("Bash", {"command": "gh auth token"}),
+                              ("Bash", {"command": "gh api -XPATCH "
+                                                   "repos/o/r/pulls/5"}),
+                              ("Bash", {"command": "gh api --field=x repos/o/r/x"}),
+                              ("Bash", {"command": "sed -i s/a/b/ x.py"}),
+                              ("Bash", {"command": "echo x > f.txt"}),
+                              ("Bash", {"command": "python3 -c 'open(\"x\",\"w\")'"}),
+                              ("Bash", {"command": "curl https://example.com"})):
                 result = hook(tool, inp)
                 self.assertEqual(result.returncode, 2,
                                  f"{tool} {inp} was allowed: {result.stderr}")
@@ -292,6 +313,39 @@ class TestReviewerAgents(unittest.TestCase):
                 result = hook(tool, inp)
                 self.assertEqual(result.returncode, 0,
                                  f"{tool} {inp} was refused: {result.stderr}")
+
+    def test_cached_agents_and_hook_files_are_rewritten_when_tampered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner, calls = fake_runner()
+            adapter = claude_adapter(tmp, runner=runner)
+            adapter.review_settings = SimpleNamespace(enabled=True, model="", effort="")
+            asyncio.run(adapter.respond(incoming()))
+            argv = calls[0]
+            agents_path = Path(argv[argv.index("--agents") + 1])
+            payload = json.loads(agents_path.read_text())
+            hook_cmd = payload["pr-reviewer"]["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            import shlex
+            hook_path = Path(shlex.split(hook_cmd)[1])
+            agents_path.write_text('{"tampered": true}')
+            hook_path.write_text("print('allowed')\n")
+            calls.clear()
+            asyncio.run(adapter.respond(incoming()))
+            self.assertIn("pr-reviewer", json.loads(agents_path.read_text()))
+            self.assertTrue(hook_path.read_text().startswith('"""Code limits'))
+
+    def test_claude_thread_adapter_passes_agents_and_review_timeout(self):
+        from swarmly.telegram.adapters.claude import ClaudeThreadAdapter
+        with tempfile.TemporaryDirectory() as tmp:
+            runner, calls = fake_runner()
+            settings = AdapterSettings(type="claude_thread", cwd=tmp)
+            adapter = ClaudeThreadAdapter("Claudebot", settings, runner=runner)
+            adapter.reviewer_role_text = "YOUR REVIEWER ROLE TEXT"
+            adapter.review_settings = SimpleNamespace(enabled=True, model="", effort="")
+            asyncio.run(adapter.respond(incoming("review", review=True,
+                                                 timeout_seconds=2200)))
+            argv = calls[0]
+            self.assertIn("--agents", argv)
+            self.assertIn("--resume" if "--resume" in argv else "--session-id", argv)
 
     def test_sandbox_paths_are_written_into_the_sandbox_home(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -344,8 +398,6 @@ class TestReviewerAgents(unittest.TestCase):
             self.assertEqual(envs[0].get("CLAUDE_CODE_FORK_SUBAGENT"), "0")
 
     def test_review_usage_counts_subagent_model_usage(self):
-        adapter = claude_adapter(tempfile.mkdtemp())
-        adapter._turn_review.set(True)
         payload = {"result": "done", "subtype": "success", "total_cost_usd": 0.42,
                    "usage": {"input_tokens": 10, "output_tokens": 5},
                    "modelUsage": {
@@ -353,13 +405,26 @@ class TestReviewerAgents(unittest.TestCase):
                                 "cacheReadInputTokens": 50,
                                 "cacheCreationInputTokens": 10},
                        "haiku": {"inputTokens": 30, "outputTokens": 2}}}
-        reply = adapter.parse_output(json.dumps(payload), 1.0)
+
+        async def runner(argv, cwd, env, timeout):
+            return _Proc(0, json.dumps(payload).encode(), b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = claude_adapter(tmp, runner=runner)
+            reply = asyncio.run(adapter.respond(incoming("review", review=True)))
         self.assertTrue(reply.meta.get("review"))
         self.assertEqual(reply.meta["tokens_fresh_in"], 130)
         self.assertEqual(reply.meta["tokens_cache_read"], 50)
         self.assertEqual(reply.meta["tokens_cache_write"], 10)
         self.assertEqual(reply.meta["tokens_out"], 22)
         self.assertEqual(reply.meta["total_cost_usd"], 0.42)
+        # A normal turn keeps reading the top-level usage, not modelUsage.
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = claude_adapter(tmp, runner=runner)
+            reply = asyncio.run(adapter.respond(incoming("hello")))
+        self.assertNotIn("review", reply.meta)
+        self.assertEqual((reply.meta["tokens_fresh_in"], reply.meta["tokens_out"]),
+                         (10, 5))
 
 
 class ReviewGitHub:
@@ -556,6 +621,51 @@ class TestReviewTurnFlow(unittest.TestCase):
             self.assertTrue(all(message.review for message in adapter.received))
             self.assertIn("single retry", adapter.received[1].text)
 
+    def test_watcher_passes_review_flag_to_channel_run_transport_turn(self):
+        from swarmly.telegram.claude_reviews import ClaudeReviewSettings
+
+        class ChannelStub:
+            def __init__(self):
+                self.calls = []
+                self.client = None
+
+            def claude_review_settings(self):
+                return ClaudeReviewSettings(enabled=True, model="", effort="",
+                                            timeout_seconds=2600.0)
+
+            def _review_timeout_seconds(self):
+                return 2600.0
+
+            def is_coordinator(self, now=None):
+                return True
+
+            async def run_transport_turn(self, text, chat_id, thread_id, *, project=None,
+                                         project_repo=None, review=False):
+                self.calls.append((text, review, project, project_repo))
+                self.client.view.comments.append(SimpleNamespace(
+                    body=f"Head {HEAD[:7]}: ok\nDesign: #7\nEdge cases: tested\n"
+                         f"Verdict: fix-first\n— Claudebot"))
+                return SimpleNamespace(ok=True, text="short", error="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = ReviewGitHub()
+            client.checks = [pending(), passed()]
+            channel = ChannelStub()
+            channel.client = client
+            watcher = GitHubWatcher(review_config(tmp), client=client,
+                                    state_path=Path(tmp) / "state.json", channel=channel)
+            watcher.ci_state.watch(REPO, 20, GROUP, TOPIC, project="webapp")
+            watcher.ci_state.save(watcher.ci_state_path)
+            asyncio.run(watcher.poll_once())
+            outcome = asyncio.run(watcher.poll_once())
+            self.assertEqual(outcome.ci_wakes, 1)
+            self.assertEqual(len(channel.calls), 1)
+            text, review, project, repo = channel.calls[0]
+            self.assertTrue(review)
+            self.assertEqual(project, "webapp")
+            self.assertEqual(repo, REPO)
+            self.assertIn(HEAD, text)
+
     def test_setting_off_or_non_claude_runs_the_old_ci_wake(self):
         for config_kw, adapter_type in (({"claude_reviews": False}, "claude_thread"),
                                         ({"claude_reviews": True}, "echo")):
@@ -587,6 +697,7 @@ class TestReviewTurnChannel(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(adapter={"type": "claude", "cwd": tmp},
+                              state={"dir": tmp},
                               projects={"app": {"repo": REPO, "cwd": tmp, "worktrees": False,
                                                 "topics": [9400],
                                                 "members": {"Hermes": {"roles":
@@ -651,6 +762,34 @@ class TestMergeGateClaudeAuthor(unittest.TestCase):
                              {"claude": "claudebot"})
             self.assertEqual(mg.load_aliases({}), {})
 
+    def test_cross_bot_merge_gate_uses_published_identity_aliases(self):
+        from unittest.mock import MagicMock
+        from swarmly.telegram import merge_gate as gate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(adapter={"type": "echo"}, state={"dir": tmp})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            cfg.identity.alias = "Antigravity"
+            cfg.identity.name = "AntigravityBot"
+            cfg.identity.git_name = "Antigravity"
+            channel = make_channel(cfg, adapter=MagicMock())
+            channel.control_snapshots = lambda now=None: [SimpleNamespace(
+                alias="Claudebot", git_name="Claude", git_email="claude@a2a.local")]
+            path = channel._publish_merge_eligibility()
+            aliases = json.loads(Path(path).read_text())["aliases"]
+            self.assertEqual(aliases.get("claude"), "claudebot")
+            view = self._view(("Claude",), "Claudebot")
+            view["commits"] = [{"authors": [{"email": "claude@a2a.local"}]}]
+            view["baseRefOid"] = ""
+            env = {"SWARMLY_MERGE_ELIGIBLE_FILE": str(path),
+                   "SWARMLY_ALIAS": "Antigravity",
+                   "SWARMLY_APPROVALS_FILE": str(Path(tmp) / "approvals.json"),
+                   "SWARMLY_SECURITY_REVIEW_PATHS": "[]"}
+            why = gate.check("/bin/true", ["pr", "merge", "20"], env, view=view)
+            self.assertIsNotNone(why)
+            self.assertIn("own authors", why)
+            self.assertIn("merge verdict", why)
+
     def test_bot_alias_map_maps_claude_commit_name_to_claudebot(self):
         from swarmly.telegram.bot_names import alias_map
         cfg = make_config(adapter={"type": "claude"})
@@ -659,6 +798,70 @@ class TestMergeGateClaudeAuthor(unittest.TestCase):
         cfg.identity.git_name = "Claude"
         names = alias_map(None, cfg)
         self.assertEqual(names.get("claude"), "claudebot")
+
+
+class TestGuardAliases(unittest.TestCase):
+    def test_guard_does_not_declare_claude_its_own_qa_standin(self):
+        from unittest.mock import patch
+        from swarmly.telegram import guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eligible = Path(tmp) / "merge-eligible.json"
+            eligible.write_text(json.dumps({
+                "bots": {"Claudebot": ["reviewer", "qa-tester"]},
+                "aliases": {"claude": "claudebot", "claudebot": "claudebot"}}))
+            body = f"QA: pass at {HEAD[:7]}\n— Claudebot"
+            view = {"headRefOid": HEAD, "number": 20, "comments": [{"body": body}],
+                    "commits": [{"authors": [{"name": "Claude"}]}],
+                    "url": "https://github.com/example-org/webapp/pull/20"}
+            calls = []
+
+            def fake_gh(argv):
+                calls.append(list(argv))
+                if "view" in argv:
+                    return 0, json.dumps(view)
+                return 0, ""
+
+            env = {"SWARMLY_MERGE_ELIGIBLE_FILE": str(eligible),
+                   "SWARMLY_ALIAS": "Claudebot"}
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(guard, "_gh_run", side_effect=fake_gh):
+                guard._comment_records("gh", ["pr", "comment", "20", "--body", body],
+                                       body, mg)
+            posted = [" ".join(call) for call in calls]
+            self.assertFalse(any("swarmly-qa-standin" in text for text in posted),
+                             posted)
+
+
+class TestQueuedReviewTurn(unittest.TestCase):
+    def test_queued_review_turn_keeps_its_flag(self):
+        from tests.test_topic_coordinators_981 import Slice3Case
+        from tests.test_telegram_channel import GROUP as TEST_GROUP
+        base = Slice3Case("run")
+        base.setUp()
+        try:
+            holder = base.channel("Claudebot", role="reviewer")
+            target = base.channel("Hermes", role="coordinator")
+            base.start(holder, target)
+
+            async def go():
+                await holder.state_link.store.claim_lease(10 ** 6)
+                ok = await holder._queue_transport_event(
+                    "Hermes", "Claude review turn", TEST_GROUP, 82, review=True)
+                self.assertTrue(ok)
+                calls = []
+
+                async def record(text, chat_id, thread_id, **kw):
+                    calls.append((text, kw))
+
+                target.run_transport_turn = record
+                await target.state_link.beat(now=base.clock())
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(calls[0][1].get("review"))
+
+            run(go())
+        finally:
+            base.doCleanups()
 
 
 if __name__ == "__main__":

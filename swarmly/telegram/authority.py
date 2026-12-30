@@ -79,6 +79,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "bot.claude_reviews": Tier.TUNE,
     "bot.review_model": Tier.TUNE,
     "bot.review_effort": Tier.TUNE,
+    "bot.review_timeout_seconds": Tier.TUNE,
     "bot.settings": Tier.TUNE,
     "bot.cli": Tier.TUNE,
     "bot.memory": Tier.TUNE,

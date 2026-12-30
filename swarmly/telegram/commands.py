@@ -147,7 +147,7 @@ _SETTING_REPLY = re.compile(
     r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds)="
     r"| claude_reviews="
     r"|: claude reviews (?:on|off) from the next review"
-    r"|: review (?:model|effort) (?:is|goes back to) "
+    r"|: review (?:model|effort|timeout) (?:is|goes back to) "
     r"|: Claude reviews need a Claude adapter"
     r"| kept [^\n]{1,60}?: | cannot (?:switch models|set reasoning effort):"
     r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds|claude_reviews))"

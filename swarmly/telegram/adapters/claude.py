@@ -140,8 +140,12 @@ def agents_file(alias: str, payload: str) -> Path:
         atexit.register(shutil.rmtree, _agents_dir, True)
     safe = "".join(c if c.isalnum() else "-" for c in alias.lower()) or "agent"
     path = Path(_agents_dir) / f"{safe}-{rules_digest(payload)}.json"
-    if not path.is_file():
-        path.write_text(payload, encoding="utf-8")
+    try:
+        current = path.read_text(encoding="utf-8") if path.is_file() else None
+    except OSError:
+        current = None
+    if current != payload:
+        path.write_text(payload, encoding="utf-8")        # rewrite a tampered cached file
     return path
 
 
@@ -158,8 +162,12 @@ def _limits_hook_command(adapter: Any) -> str:
         _agents_dir = tempfile.mkdtemp(prefix="a2a-agents-")
         atexit.register(shutil.rmtree, _agents_dir, True)
     py = Path(_agents_dir) / f"review-limits-{rules_digest(source)}.py"
-    if not py.is_file():
-        py.write_text(source, encoding="utf-8")
+    try:
+        current = py.read_text(encoding="utf-8") if py.is_file() else None
+    except OSError:
+        current = None
+    if current != source:
+        py.write_text(source, encoding="utf-8")           # rewrite a tampered hook file
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(py))}"
 
 

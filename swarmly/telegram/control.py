@@ -128,6 +128,8 @@ CONTROLS: Tuple[Control, ...] = (
             note="the reviewer subagent's model; unset follows the bot's own"),
     Control("bot.review_effort", "Review effort", report=True,
             note="the reviewer subagent's effort; unset follows the bot's own"),
+    Control("bot.review_timeout_seconds", "Review timeout", report=True,
+            note="the review turn's own longer timeout in seconds"),
     Control("bot.parallel", "Parallel turns", report=True),
     Control("bot.monitor_turns", "Monitoring turns", report=True),
     Control("bot.adopt_max_age_hours", "Adopt max age", report=True),
@@ -260,7 +262,9 @@ SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("stall_seconds", "bot.stall_seconds"),
                                                 ("claude_reviews", "bot.claude_reviews"),
                                                 ("review_model", "bot.review_model"),
-                                                ("review_effort", "bot.review_effort"))
+                                                ("review_effort", "bot.review_effort"),
+                                                ("review_timeout_seconds",
+                                                 "bot.review_timeout_seconds"))
 
 SETTING_KEYS: Tuple[str, ...] = tuple(key for key, _ in SETTING_ACTIONS)
 
@@ -348,7 +352,8 @@ REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
                                     "bot.max_age_days", "bot.max_lifetime_wakes",
                                     "bot.scratch_days", "bot.stall_seconds",
                                     "bot.claude_reviews", "bot.review_model",
-                                    "bot.review_effort", "bot.settings")
+                                    "bot.review_effort", "bot.review_timeout_seconds",
+                                    "bot.settings")
 
 
 def remote_pick(action: str) -> bool:
@@ -417,7 +422,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("scratch_days", actions=("bot.scratch_days",)),
     Coverage("stall_seconds", actions=("bot.stall_seconds",)),
     Coverage("claude_reviews", actions=("bot.claude_reviews", "bot.review_model",
-                                        "bot.review_effort")),
+                                        "bot.review_effort",
+                                        "bot.review_timeout_seconds")),
     Coverage("memory", actions=("bot.memory",)),
     Coverage("role", actions=("swarm.role",)),
     Coverage("stop", actions=("bot.stop_turn",)),

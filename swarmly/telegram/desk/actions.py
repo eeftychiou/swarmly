@@ -162,10 +162,14 @@ class DeskActions:
              "choices": _pairs(("on", "off", "default"))},
             {"key": "review_model", "label": "Review model",
              "value": str(getattr(row, "review_model", "") or ""),
-             "choices": _pairs(row.models)},
+             "choices": _pairs(("default",) + tuple(row.models or ()))},
             {"key": "review_effort", "label": "Review effort",
              "value": str(getattr(row, "review_effort", "") or ""),
-             "choices": _pairs(row.efforts)},
+             "choices": _pairs(("default",) + tuple(row.efforts or ()))},
+            {"key": "review_timeout_seconds", "label": "Review timeout",
+             "value": ("" if getattr(row, "review_timeout_seconds", None) is None
+                       else str(int(row.review_timeout_seconds))),
+             "choices": _pairs(("default", "1800", "2400", "3600"))},
         ]
 
     def _per_bot_choices(self, action: str,
@@ -187,9 +191,11 @@ class DeskActions:
             elif action == "bot.claude_reviews":
                 out[alias] = _pairs(("on", "off", "default"))
             elif action == "bot.review_model":
-                out[alias] = _pairs(row.models)
+                out[alias] = _pairs(("default",) + tuple(row.models or ()))
             elif action == "bot.review_effort":
-                out[alias] = _pairs(row.efforts)
+                out[alias] = _pairs(("default",) + tuple(row.efforts or ()))
+            elif action == "bot.review_timeout_seconds":
+                out[alias] = _pairs(("default", "1800", "2400", "3600"))
             else:
                 out[alias] = []
         return out

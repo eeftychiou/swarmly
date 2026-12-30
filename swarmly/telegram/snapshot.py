@@ -145,6 +145,11 @@ class Snapshot:
     claude_reviews: Optional[bool] = None
     review_model: str = ""
     review_effort: str = ""
+    review_timeout_seconds: Optional[float] = None
+    #: #1083: the identity a bot commits under, so another bot can map a commit author to
+    #: the bot's alias in the merge gate.
+    git_name: str = ""
+    git_email: str = ""
     #: The revision this bot is running, for /diag's "which build is that?".
     rev: str = ""
     uptime: float = 0.0
@@ -190,6 +195,9 @@ class Snapshot:
             "claude_reviews": self.claude_reviews,
             "review_model": self.review_model,
             "review_effort": self.review_effort,
+            "review_timeout_seconds": self.review_timeout_seconds,
+            "git_name": self.git_name,
+            "git_email": self.git_email,
             "uptime": self.uptime, "restarts": int(self.restarts),
             "term": int(self.term), "lease_ends": self.lease_ends,
             "drift_score": self.drift_score,
@@ -269,6 +277,11 @@ class Snapshot:
                             if isinstance(data.get("claude_reviews"), bool) else None),
             review_model=str(data.get("review_model") or ""),
             review_effort=str(data.get("review_effort") or ""),
+            review_timeout_seconds=(float(data["review_timeout_seconds"])
+                                    if data.get("review_timeout_seconds") is not None
+                                    else None),
+            git_name=str(data.get("git_name") or ""),
+            git_email=str(data.get("git_email") or ""),
             rev=str(data.get("rev") or ""), uptime=_num(data.get("uptime")),
             restarts=int(_num(data.get("restarts"))), term=int(_num(data.get("term"))),
             lease_ends=_num(data.get("lease_ends")),

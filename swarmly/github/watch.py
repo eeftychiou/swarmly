@@ -3257,9 +3257,11 @@ class GitHubWatcher:
                     return value
             except Exception:                          # noqa: BLE001 - fall back
                 logger.debug("github: could not read the review timeout", exc_info=True)
+        configured = float(getattr(self._review_settings(), "timeout_seconds", 0) or 0)
+        if configured > 0:
+            return configured
         base = float(getattr(self.config.adapter, "timeout_seconds", 900) or 900)
-        configured = getattr(self.config.adapter, "review_timeout_seconds", None)
-        return float(configured) if configured else float(max(1800, int(base * 2)))
+        return float(max(1800, int(base * 2)))
 
     def _wants_claude_review(self, checks: PRChecks) -> bool:
         """Whether a green head starts Claude's pr-reviewer turn (#1083)."""
@@ -3316,11 +3318,14 @@ class GitHubWatcher:
         alias = str(self.config.identity.alias or "")
         design = self._design_pointer(repo, view, checks)
         last = self._last_reviewed_sha(view, head, alias)
+        title = safe_title(checks.title, 120) if checks.title else ""
+        url = re.sub(r"[\x00-\x1f\x7f]", "",
+                     " ".join(str(checks.url
+                                  or f"https://github.com/{repo}/pull/{checks.number}").split()))
         lines = [
             f"Claude review turn for {repo}#{checks.number} at head {head} "
             f"(CI green: {checks.summary()}).",
-            f"PR: {checks.url or f'https://github.com/{repo}/pull/{checks.number}'}"
-            + (f" — {checks.title[:120]}" if checks.title else ""),
+            f"PR: {url}" + (f" — {title}" if title else ""),
             design,
             f"Last reviewed SHA: {last or 'none (first review of this PR)'}",
             "",
@@ -3404,7 +3409,7 @@ class GitHubWatcher:
                             self.config.identity.alias, repo, checks.number,
                             checks.head_sha[:7])
                 return
-            if getattr(reply, "ok", True):
+            if reply is not None and getattr(reply, "ok", False):
                 last_error = f"attempt {attempt}: no signed review verdict on {checks.head_sha[:7]}"
             logger.warning("Claude review of %s#%s head %s attempt %d: %s", repo,
                            checks.number, checks.head_sha[:7], attempt, last_error)

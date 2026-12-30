@@ -8,8 +8,10 @@ it reads the hook's JSON on stdin and exits 2 to refuse a tool call.
 Refused: file edits (``Edit``/``Write``/``NotebookEdit``/``MultiEdit``), merging a PR
 (``gh pr merge`` and a mutating ``gh api`` call), pushing (``git push``), other commands
 that change the change or the branch (``git commit/merge/rebase/cherry-pick/am/tag``,
-``gh pr edit/close/reopen``), nested agents, and control lines in a command or payload.
-Posting a review comment (``gh pr comment``) and read-only commands stay allowed.
+``gh pr edit/close/reopen``, ``gh issue edit/close``), shell writes and network fetches
+(redirection, ``tee``, ``sed -i``, ``python -c``, ``curl``...), nested agents, and control
+lines in a command or payload. Posting a review comment (``gh pr comment``) and read-only
+commands and test runs stay allowed.
 
 Stdlib only: it runs as a standalone script in the sandbox and on the host.
 """
@@ -17,10 +19,9 @@ Stdlib only: it runs as a standalone script in the sandbox and on the host.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 #: Tool names that change a file.
 EDIT_TOOLS = frozenset({"Edit", "Write", "NotebookEdit", "MultiEdit", "mcp__edit",
@@ -32,35 +33,66 @@ SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 #: ``git`` subcommands the reviewer may not run.
 GIT_FORBIDDEN = frozenset({"push", "commit", "merge", "rebase", "cherry-pick", "am", "tag",
                            "update-ref"})
-#: ``gh`` subcommands the reviewer may not run: merging, or editing/closing the PR.
+#: ``gh pr`` subcommands the reviewer may not run: merging, or editing/closing the PR.
 GH_PR_FORBIDDEN = frozenset({"merge", "edit", "close", "reopen", "ready", "review"})
-#: Token prefixes of swarm control lines a subagent must never write.
+#: ``gh issue`` subcommands that change an issue.
+GH_ISSUE_FORBIDDEN = frozenset({"edit", "close", "reopen", "delete", "lock", "unlock"})
+#: Shell commands that write files, and network tools that could change state elsewhere.
+WRITE_COMMANDS = frozenset({"tee", "rm", "mv", "cp", "install", "chmod", "chown", "ln",
+                            "touch", "mkdir", "rmdir", "truncate", "dd", "mkfifo",
+                            "curl", "wget", "nc", "netcat", "ssh", "scp", "rsync",
+                            "ftp", "telnet"})
+#: PowerShell writers that could edit files.
+PS_WRITERS = re.compile(
+    r"(?i)(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Clear-Content|"
+    r"Rename-Item|Move-Item|Copy-Item)\b")
+#: Token prefixes of swarm control lines a subagent must never write. Control lines need
+#: their colon; ``WAIT <kind> ...`` is the one form whose kind is its own delimiter.
 CONTROL_LINE = re.compile(
-    r"(?i)(?:^|[\s'\"`;|&()])(?:NEW_TOPIC|LINK|ASSIGN|PHASE|SUBJECT|DETAILS|ARCHIVE|"
-    r"RESTORE|WAIT|NEXT_STEP|ROLE|ROUTE|FILED|OWED CLOSE|REPORT_BACK|PLAN OK|PLAN)\s*:")
+    r"(?i)(?:^|[\s'\"`;|&()])(?:(?:NEW_TOPIC|LINK|ASSIGN|PHASE|SUBJECT|DETAILS|ARCHIVE|"
+    r"RESTORE|NEXT_STEP|ROLE|ROUTE|FILED|OWED CLOSE|REPORT_BACK|PLAN OK|PLAN)\s*:|"
+    r"WAIT\s+(?:ci|review|qa|merge|progress|handoff|answer)\b)")
 #: Options taking a value for git / gh, so a subcommand is not mistaken for one.
 _GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace",
                                 "--exec-path"})
 _GH_GLOBAL_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname", "--config-dir", "-c"})
-_API_VALUE_FLAGS = frozenset({"-X", "--method", "-f", "--raw-field", "-F", "--field",
-                              "-H", "--header", "--input", "--hostname", "-q", "--jq",
-                              "-t", "--template", "-p", "--preview", "-R", "--repo",
-                              "-c", "--config-dir"})
-#: Tools whose arguments may carry a control line.
-TEXT_TOOLS = EDIT_TOOLS | SHELL_TOOLS
+#: Shell operators that split commands even without spaces.
+_SHELL_OPERATORS = ";&|()<>`"
+#: Shell wrappers whose ``-c`` argument is itself a command.
+_SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "cmd", "powershell", "pwsh",
+                             "eval"})
 
 
 def _words(command: str) -> list:
-    """A shell command's words, split without invoking a shell (quotes stripped)."""
+    """A shell command's words, split without running a shell.
+
+    Always POSIX-style so Windows and Linux parse a command the same way, and with shell
+    operators as their own tokens so ``echo ok;git push`` cannot hide the command.
+    """
     import shlex
     try:
-        return shlex.split(command, posix=(os.name != "nt"))
+        lex = shlex.shlex(str(command or ""), posix=True,
+                          punctuation_chars=_SHELL_OPERATORS)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
     except ValueError:
-        return str(command or "").split()
+        return str(command or "").replace(";", " ; ").split()
 
 
 def _basename(word: str) -> str:
     return str(word or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _after_command(words: Sequence[str], index: int,
+                   value_options: frozenset) -> list:
+    """Words after a program token at *index*, skipping its leading options and values."""
+    rest = list(words[index + 1:])
+    at = 0
+    while at < len(rest) and str(rest[at]).startswith("-"):
+        option = str(rest[at])
+        at += 2 if option in value_options and at + 1 < len(rest) else 1
+    return rest[at:]
 
 
 def _git_problem(words: Sequence[str]) -> Optional[str]:
@@ -68,13 +100,9 @@ def _git_problem(words: Sequence[str]) -> Optional[str]:
     for index, word in enumerate(words):
         if _basename(str(word).strip("'\"")) != "git":
             continue
-        rest = list(words[index + 1:])
-        at = 0
-        while at < len(rest) and str(rest[at]).startswith("-"):
-            option = str(rest[at])
-            at += 2 if option in _GIT_VALUE_OPTIONS else 1
-        if at < len(rest) and str(rest[at]).lower() in GIT_FORBIDDEN:
-            return f"the reviewer may not run git {rest[at]}"
+        tail = _after_command(words, index, _GIT_VALUE_OPTIONS)
+        if tail and str(tail[0]).lower() in GIT_FORBIDDEN:
+            return f"the reviewer may not run git {tail[0]}"
     return None
 
 
@@ -83,32 +111,40 @@ def _gh_problem(words: Sequence[str]) -> Optional[str]:
     for index, word in enumerate(words):
         if _basename(str(word).strip("'\"")) != "gh":
             continue
-        rest = list(words[index + 1:])
-        at = 0
-        while at < len(rest) and str(rest[at]).startswith("-"):
-            option = str(rest[at])
-            at += 2 if option in _GH_GLOBAL_VALUE_OPTIONS else 1
-        tail = [str(item).lower() for item in rest[at:]]
+        tail_raw = _after_command(words, index, _GH_GLOBAL_VALUE_OPTIONS)
+        tail = [str(item).lower() for item in tail_raw]
         if tail[:2] == ["pr", "merge"]:
             return "the reviewer does not merge pull requests; the coordinator merges"
         if len(tail) >= 2 and tail[0] == "pr" and tail[1] in GH_PR_FORBIDDEN:
             return f"the reviewer may not run gh pr {tail[1]} on the PR"
+        if len(tail) >= 2 and tail[0] == "issue" and tail[1] in GH_ISSUE_FORBIDDEN:
+            return f"the reviewer may not run gh issue {tail[1]}"
+        if tail[:2] == ["auth", "token"]:
+            return "the reviewer may not print the GitHub token"
         if tail[:1] == ["api"]:
-            api = [str(item) for item in rest[at + 1:]]
+            api = [str(item) for item in tail_raw[1:]]
             method = ""
             writes = False
             i = 0
             while i < len(api):
                 token = api[i]
-                if token in ("-X", "--method") and i + 1 < len(api):
+                low = token.lower()
+                if low in ("-x", "--method") and i + 1 < len(api):
                     method = str(api[i + 1]).upper()
                     i += 2
                     continue
-                if token.startswith("--method="):
+                if low.startswith("-x") and len(token) > 2:
+                    method = token[2:].lstrip("=").upper()
+                    i += 1
+                    continue
+                if low.startswith("--method="):
                     method = token.split("=", 1)[1].upper()
                     i += 1
                     continue
-                if token in ("-f", "--raw-field", "-F", "--field", "--input"):
+                if low in ("-f", "--raw-field", "-F", "--field", "--input") \
+                        or low.startswith(("--field=", "--raw-field=", "--input=")) \
+                        or (token.startswith("-f") and len(token) > 2) \
+                        or (token.startswith("-F") and len(token) > 2):
                     writes = True
                 i += 1
             if method and method != "GET":
@@ -120,19 +156,53 @@ def _gh_problem(words: Sequence[str]) -> Optional[str]:
     return None
 
 
-def _shell_problem(command: str, depth: int = 0) -> Optional[str]:
-    """A forbidden git/gh call in *command*, including inside ``sh -c``/``bash -c``."""
+def _write_problem(words: Sequence[str], command: str) -> Optional[str]:
+    """A shell write, mutation of the tree or network fetch, or None."""
+    if not words:
+        return None
+    joined = " ".join(str(word) for word in words)
+    if PS_WRITERS.search(command) or PS_WRITERS.search(joined):
+        return "a reviewer may not write files through the shell"
+    for token in words:
+        text = str(token)
+        if text in (">", ">>", ">|", "<>", "&>", "<<", "<<<"):
+            return "a reviewer may not redirect output or write files through the shell"
+        base = _basename(text)
+        if base in WRITE_COMMANDS:
+            return f"the reviewer may not run {base}: no shell writes or network fetches"
+        if base in ("sed", "perl") and any(
+                str(item) == "--in-place" or str(item).startswith("--in-place=")
+                or (str(item).startswith("-") and not str(item).startswith("--")
+                    and "i" in str(item)[1:]) for item in words):
+            return f"the reviewer may not edit files with {base} -i"
+        if base.startswith("python") and any(str(item) == "-c" for item in words):
+            return "a reviewer may not write files with python -c"
+    return None
+
+
+def _command_problem(command: str, depth: int = 0) -> Optional[str]:
+    """A forbidden shell command, including inside ``sh -c``/``bash -c``/``eval``."""
+    if CONTROL_LINE.search(command or ""):
+        return "a reviewer may not write swarm control lines"
     words = _words(command)
-    found = _git_problem(words) or _gh_problem(words)
+    found = (_write_problem(words, command) or _git_problem(words) or _gh_problem(words))
     if found or depth > 4:
         return found
-    if words and _basename(str(words[0])) in ("sh", "bash", "zsh", "dash", "cmd",
-                                              "powershell", "pwsh"):
-        for index, word in enumerate(words):
-            if str(word).lower() in ("-c", "/c", "-command") and index + 1 < len(words):
-                nested = _shell_problem(str(words[index + 1]), depth + 1)
+    for index, word in enumerate(words):
+        base = _basename(str(word).strip("'\""))
+        if base not in _SHELL_WRAPPERS:
+            continue
+        for at in range(index + 1, len(words)):
+            option = str(words[at]).lower()
+            is_c = option in ("-c", "/c", "-command") or (
+                base in ("sh", "bash", "zsh", "dash") and len(option) > 1
+                and option.startswith("-") and option.endswith("c") and not option.startswith("--"))
+            if (is_c or base == "eval") and at + 1 < len(words):
+                nested = _command_problem(str(words[at + 1]), depth + 1)
                 if nested:
                     return nested
+                if base == "eval":
+                    break
     return None
 
 
@@ -145,14 +215,7 @@ def refusal(tool_name: Any, tool_input: Any) -> Optional[str]:
         return "a reviewer may not start or message another agent"
     payload = tool_input if isinstance(tool_input, dict) else {}
     if name in SHELL_TOOLS:
-        command = str(payload.get("command") or "")
-        if CONTROL_LINE.search(command):
-            return "a reviewer may not write swarm control lines"
-        return _shell_problem(command)
-    if name in TEXT_TOOLS:
-        for value in payload.values():
-            if isinstance(value, str) and CONTROL_LINE.search(value):
-                return "a reviewer may not write swarm control lines"
+        return _command_problem(str(payload.get("command") or ""))
     return None
 
 
