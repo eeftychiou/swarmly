@@ -11207,6 +11207,66 @@ class AgentChannel:
                         return match
         return ""
 
+    async def _close_standin_period(self, store: Any, thread_id: int,
+                                    old_record: Any, start_pos: Optional[int],
+                                    end_pos: Optional[int]) -> None:
+        """Record one ended stand-in period in the holder-written history (#1080)."""
+        from swarmly.state import keys as K
+        if not isinstance(old_record, dict) or start_pos is None or end_pos is None:
+            return
+        alias = K.norm(old_record.get("stand_in") or old_record.get("alias") or "")
+        if not alias or int(end_pos) <= int(start_pos):
+            return
+        hkey = K.topic_standin_history(int(thread_id))
+        raw = store.read(hkey)
+        periods: List[Dict[str, Any]] = []
+        if isinstance(raw, dict):
+            for item in raw.get("periods") or []:
+                if isinstance(item, dict):
+                    periods.append(dict(item))
+        entry = {"alias": alias,
+                 "coordinator": K.norm(old_record.get("coordinator") or ""),
+                 "from_pos": int(start_pos), "until_pos": int(end_pos)}
+        if entry not in periods:
+            periods.append(entry)
+        periods = periods[-50:]
+        try:
+            await store.write(hkey, {"topic": int(thread_id), "periods": periods})
+        except Exception:                              # noqa: BLE001
+            logger.warning("standin: could not store history for topic %s", thread_id,
+                           exc_info=True)
+
+    async def _write_topic_standin(self, store: Any, thread_id: int,
+                                   existing: Any, value: Optional[Dict[str, Any]]) -> bool:
+        """Write one stand-in record and close the previous period in the history (#1080)."""
+        from swarmly.state import keys as K
+        key = K.topic_standin(int(thread_id))
+        log = getattr(store, "log", None)
+        old_entry = (log.get(key) if log is not None
+                     and callable(getattr(log, "get", None)) else None)
+        old_pos = None
+        if old_entry is not None:
+            try:
+                old_pos = int(getattr(old_entry, "pos", 0) or 0) or None
+            except (TypeError, ValueError):
+                old_pos = None
+        try:
+            res = await store.write(key, value)
+        except Exception:                              # noqa: BLE001
+            logger.warning("standin: could not write topic %s", thread_id, exc_info=True)
+            return False
+        applied = bool(getattr(res, "applied", res))
+        if applied and isinstance(existing, dict) and old_pos is not None:
+            new_pos = getattr(res, "pos", None)
+            if new_pos is None:
+                new_entry = log.get(key) if log is not None and callable(
+                    getattr(log, "get", None)) else None
+                new_pos = getattr(new_entry, "pos", None) if new_entry is not None else None
+            if new_pos is not None:
+                await self._close_standin_period(
+                    store, int(thread_id), existing, old_pos, int(new_pos))
+        return applied
+
     async def _sync_topic_standins(self, *, now: Optional[float] = None) -> int:
         """Lease holder only: record exactly one stand-in for each down topic coordinator (#981).
 
@@ -11254,36 +11314,21 @@ class AgentChannel:
                 existing = store.read(key)
                 existing = dict(existing) if isinstance(existing, dict) else None
                 if not assigned or not getattr(project, "enabled", True):
-                    if existing is not None:
-                        try:
-                            res = await store.write(key, None)
-                            if getattr(res, "applied", res):
-                                changes += 1
-                        except Exception:          # noqa: BLE001
-                            logger.warning("standin: could not clear topic %s", tid,
-                                           exc_info=True)
+                    if existing is not None and await self._write_topic_standin(
+                            store, tid, existing, None):
+                        changes += 1
                     continue
                 if self._topic_member_up(assigned, now=moment):
-                    if existing is not None:
-                        try:
-                            res = await store.write(key, None)
-                            if getattr(res, "applied", res):
-                                changes += 1
-                        except Exception:              # noqa: BLE001
-                            logger.warning("standin: could not clear topic %s", tid,
-                                           exc_info=True)
+                    if existing is not None and await self._write_topic_standin(
+                            store, tid, existing, None):
+                        changes += 1
                     continue
                 candidate = self._topic_standin_candidate(
                     project, chat_id, tid, assigned, now=moment)
                 if not candidate:
-                    if existing is not None:
-                        try:
-                            res = await store.write(key, None)
-                            if getattr(res, "applied", res):
-                                changes += 1
-                        except Exception:          # noqa: BLE001
-                            logger.warning("standin: could not clear topic %s", tid,
-                                           exc_info=True)
+                    if existing is not None and await self._write_topic_standin(
+                            store, tid, existing, None):
+                        changes += 1
                     continue
                 record = {
                     "topic": int(tid),
@@ -11297,13 +11342,15 @@ class AgentChannel:
                         str(existing.get(field) or "") == str(value or "")
                         for field, value in record.items() if field != "at"):
                     continue
-                try:
-                    res = await store.write(key, record)
-                except Exception:                  # noqa: BLE001
-                    logger.warning("standin: could not write topic %s", tid, exc_info=True)
-                    continue
-                if getattr(res, "applied", res):
+                if await self._write_topic_standin(store, tid, existing, record):
                     changes += 1
+        if changes:
+            hook = getattr(self, "_sync_home_cards", None)
+            if callable(hook):
+                try:
+                    await hook(now=moment)
+                except Exception:                      # noqa: BLE001 - beat never fails on it
+                    logger.warning("standin: home-card hand-back failed", exc_info=True)
         return changes
 
     def _project_owning_topic(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
@@ -24979,6 +25026,121 @@ class AgentChannel:
             pass
         return out
 
+    def _standin_periods(self, store: Any, home_thread: Any
+                         ) -> List[Tuple[str, Optional[int], Optional[int], str]]:
+        """Recorded/ended home-topic stand-in periods (#1080).
+
+        Each period is ``(alias, from_pos, until_pos, coordinator)``. Holder-written history
+        is read first; the accepted store log supplies periods written before this upgrade,
+        and the live stand-in entry is added when its activation op has been compacted.
+        """
+        from swarmly.state import keys as K
+        out: List[Tuple[str, Optional[int], Optional[int], str]] = []
+        try:
+            thread = int(home_thread)
+        except (TypeError, ValueError):
+            return out
+        history = store.read(K.topic_standin_history(thread))
+        if isinstance(history, dict):
+            for item in history.get("periods") or []:
+                if not isinstance(item, dict):
+                    continue
+                alias = K.norm(item.get("alias") or "")
+                try:
+                    start = int(item.get("from_pos"))
+                    end = int(item.get("until_pos"))
+                except (TypeError, ValueError):
+                    continue
+                if not alias or end <= start:
+                    continue
+                out.append((alias, start, end,
+                            K.norm(item.get("coordinator") or "")))
+        key = K.topic_standin(thread)
+        log = getattr(store, "log", None)
+        ops = list(getattr(log, "ops", None) or []) if log is not None else []
+        rejected = getattr(log, "rejected", None) or {}
+        active_alias = ""
+        active_coord = ""
+        active_start: Optional[int] = None
+        for op in sorted(ops, key=lambda item: int(getattr(item, "pos", 0) or 0)):
+            if getattr(op, "key", None) != key:
+                continue
+            pos = getattr(op, "pos", None)
+            if pos is None or pos in rejected:
+                continue
+            pos = int(pos)
+            value = getattr(op, "value", None)
+            alias = ""
+            coord = ""
+            if isinstance(value, dict):
+                alias = K.norm(value.get("stand_in") or value.get("alias") or "")
+                coord = K.norm(value.get("coordinator") or "")
+            if not alias:
+                if active_alias and active_start is not None:
+                    out.append((active_alias, active_start, pos, active_coord))
+                active_alias = ""
+                active_coord = ""
+                active_start = None
+            elif active_alias and alias != active_alias:
+                if active_start is not None:
+                    out.append((active_alias, active_start, pos, active_coord))
+                active_alias, active_coord, active_start = alias, coord, pos
+            elif not active_alias:
+                active_alias, active_coord, active_start = alias, coord, pos
+            elif coord:
+                active_coord = coord
+        if active_alias and active_start is not None:
+            out.append((active_alias, active_start, None, active_coord))
+        if log is not None and callable(getattr(log, "get", None)):
+            entry = log.get(key)
+            value = getattr(entry, "value", None)
+            if entry is not None and isinstance(value, dict):
+                alias = K.norm(value.get("stand_in") or value.get("alias") or "")
+                try:
+                    start = int(getattr(entry, "pos", 0) or 0) or None
+                except (TypeError, ValueError):
+                    start = None
+                if alias and start is not None:
+                    out.append((alias, start, None,
+                                K.norm(value.get("coordinator") or "")))
+        return out
+
+    def _writer_was_home_standin(self, store: Any, project: Any, home_chat: int,
+                                 home_thread: Any, writer: str,
+                                 card_pos: Optional[int]) -> bool:
+        """Whether *writer* wrote a home card while recorded as the topic stand-in (#1080)."""
+        from swarmly.state import keys as K
+        writer_norm = K.norm(writer or "")
+        if not writer_norm or card_pos is None:
+            return False
+        assigned = ""
+        resolver = getattr(self, "_topic_roster_coordinator", None)
+        if callable(resolver):
+            try:
+                assigned = str(resolver(project, int(home_chat),
+                                        int(home_thread)) or "").strip()
+            except Exception:                          # noqa: BLE001
+                assigned = ""
+        if not assigned:
+            resolver = getattr(self, "project_coordinator", None)
+            if callable(resolver):
+                try:
+                    assigned = str(resolver(project) or "").strip()
+                except Exception:                      # noqa: BLE001
+                    assigned = ""
+        assigned_norm = K.norm(assigned)
+        for alias, start, end, coord in self._standin_periods(store, home_thread):
+            if alias != writer_norm:
+                continue
+            if coord and assigned_norm and coord != assigned_norm:
+                continue
+            if start is not None and int(card_pos) <= int(start):
+                continue
+            if end is not None and int(card_pos) >= int(end):
+                continue
+            return True
+        return False
+
     def _valid_home_card_record(self, store: Any, key: str, rec: Any, project: Any,
                                 home_chat: int, home_thread: Any, *,
                                 require_writer_me: bool = False) -> bool:
@@ -24997,7 +25159,9 @@ class AgentChannel:
         if require_writer_me and writer != me:
             return False
         allowed = self._home_coordinator_aliases(project, home_chat, home_thread)
-        if writer not in allowed:
+        if writer not in allowed and not self._writer_was_home_standin(
+                store, project, home_chat, home_thread, writer,
+                self._message_entry_pos(store, key)):
             return False
         if str(rec.get("project") or "") != str(getattr(project, "key", "") or ""):
             return False
@@ -25305,6 +25469,27 @@ class AgentChannel:
                     return "That card is no longer live."
                 if K.norm(record.get("owner") or "") != me:
                     return "That card was replaced by the current home coordinator."
+            if not record_valid and project is not None and home_thread is not None \
+                    and store is not None:
+                # A stand-in recorded as coordinator legitimately marked this card
+                # superseded/handled; keep that block after the role hands back (#1080).
+                state = str(record.get("state") or "").strip().lower()
+                key = K.home_card(card.id)
+                writer = self._message_entry_writer(store, key)
+                pos = self._message_entry_pos(store, key)
+                same_items = ([str(x) for x in record.get("items") or []]
+                              == [str(x) for x in card.items or []])
+                if state in ("superseded", "handled", "dismissed") and same_items \
+                        and str(record.get("id") or "") == card.id \
+                        and str(record.get("project") or "") == str(card.project or "") \
+                        and K.norm(record.get("repo") or "") == K.norm(card.repo or "") \
+                        and K.norm(record.get("owner") or "") == owner_local \
+                        and self._writer_was_home_standin(
+                            store, project, int(card.chat_id), int(home_thread),
+                            writer, pos):
+                    if state == "superseded":
+                        return "That card was replaced by the current home coordinator."
+                    return "That card was already handled."
             # The active coordinator check must apply even when the shared record is
             # foreign/tampered: a bad record cannot revive a replaced coordinator's card.
             coord_thread = home_thread if home_thread is not None else card.thread_id
@@ -25357,6 +25542,33 @@ class AgentChannel:
             keys = list(store.keys(K.HOME_CARD_PREFIX))
         except Exception:                              # noqa: BLE001
             return 0
+        refused_logged = getattr(self, "_home_card_refused_logged", None)
+        if refused_logged is None:
+            refused_logged = self._home_card_refused_logged = set()
+        covered_cards: List[Tuple[Set[str], str]] = []
+        for key0 in keys:
+            cid0 = K.home_card_of(key0)
+            rec0 = store.read(key0) if cid0 else None
+            if not cid0 or not isinstance(rec0, dict) \
+                    or str(rec0.get("state") or "open") != "open" \
+                    or K.norm(rec0.get("owner") or "") != me_norm:
+                continue
+            project0 = projects.get(str(rec0.get("project") or "").strip())
+            if project0 is None or not getattr(project0, "enabled", True) \
+                    or not project_home_coordination(project0):
+                continue
+            home_thread0 = project_home_topic(project0)
+            home_chat0 = int(self.config.identity.home_channel_id or 0)
+            if home_thread0 is None or not home_chat0:
+                continue
+            if not self._valid_home_card_record(
+                    store, key0, rec0, project0, home_chat0, int(home_thread0)):
+                continue
+            local0 = self._topic_cards.get(cid0)
+            if local0 is not None and not local0.is_open:
+                continue
+            covered_cards.append((
+                {str(x) for x in rec0.get("items") or [] if str(x).strip()}, cid0))
         changed = 0
         for key in keys:
             cid = K.home_card_of(key)
@@ -25390,7 +25602,11 @@ class AgentChannel:
                 continue
             if not self._valid_home_card_record(store, key, rec, project,
                                                 home_chat, int(home_thread)):
-                logger.warning("home cards: ignored unverified card record %s", cid)
+                stamp = (cid, self._message_entry_pos(store, key),
+                         self._message_entry_writer(store, key))
+                if stamp not in refused_logged:
+                    refused_logged.add(stamp)
+                    logger.warning("home cards: ignored unverified card record %s", cid)
                 continue
             if K.norm(rec.get("owner") or "") != me_norm:
                 # Carry over an open card only when it predates the active stand-in:
@@ -25445,48 +25661,64 @@ class AgentChannel:
             # rewrite its home-card record but cannot remove this marker.
             marker_key = K.home_card_superseded(me, cid)
             marker = {"card_id": cid, "by": me, "at": moment}
-            try:
-                await store.write(marker_key, dict(marker, superseded_by=""))
-            except Exception:                          # noqa: BLE001
-                pass
-            before = set(store.keys(K.HOME_CARD_PREFIX))
-            await self.post_monitoring_card(
-                project=project, kind=cards_mod.APPROVAL, items=undecided, repo=repo,
-                chat_id=home_chat, thread_id=int(home_thread))
-            after = set(store.keys(K.HOME_CARD_PREFIX)) - before
-            new_id = ""
-            for new_key in after:
-                new_id = K.home_card_of(new_key) or new_id
-            if new_id:
-                new_rec = store.read(K.home_card(new_id))
-                if isinstance(new_rec, dict):
-                    new_rec = dict(new_rec)
-                    new_rec["supersedes"] = cid
-                    try:
-                        await store.write(K.home_card(new_id), new_rec)
-                    except Exception:                  # noqa: BLE001
-                        pass
-                    try:
-                        await store.write(K.home_card_issued(me, new_id), {
-                            "id": new_id,
-                            "owner": str(new_rec.get("owner") or me),
-                            "by": me,
-                            "project": str(new_rec.get("project") or ""),
-                            "repo": str(new_rec.get("repo") or repo),
-                            "chat_id": int(new_rec.get("chat_id") or home_chat),
-                            "thread_id": int(new_rec.get("thread_id")
-                                             if new_rec.get("thread_id") is not None
-                                             else home_thread),
-                            "items": list(new_rec.get("items") or undecided),
-                            "supersedes": cid, "at": moment,
-                        })
-                    except Exception:                  # noqa: BLE001
-                        logger.warning("home cards: could not store successor proof for %s",
-                                       new_id, exc_info=True)
-            try:
-                await store.write(marker_key, dict(marker, superseded_by=new_id))
-            except Exception:                          # noqa: BLE001
-                pass
+            existing_card = ""
+            undecided_set = {str(x) for x in undecided}
+            for card_items, cid0 in covered_cards:
+                if undecided_set <= card_items:
+                    existing_card = cid0
+                    break
+            if existing_card:
+                try:
+                    await store.write(
+                        marker_key, dict(marker, superseded_by=existing_card))
+                except Exception:                      # noqa: BLE001
+                    pass
+                new_id = existing_card
+            else:
+                try:
+                    await store.write(marker_key, dict(marker, superseded_by=""))
+                except Exception:                      # noqa: BLE001
+                    pass
+                before = set(store.keys(K.HOME_CARD_PREFIX))
+                await self.post_monitoring_card(
+                    project=project, kind=cards_mod.APPROVAL, items=undecided, repo=repo,
+                    chat_id=home_chat, thread_id=int(home_thread))
+                after = set(store.keys(K.HOME_CARD_PREFIX)) - before
+                new_id = ""
+                for new_key in after:
+                    new_id = K.home_card_of(new_key) or new_id
+                if new_id:
+                    covered_cards.append((undecided_set, new_id))
+                    new_rec = store.read(K.home_card(new_id))
+                    if isinstance(new_rec, dict):
+                        new_rec = dict(new_rec)
+                        new_rec["supersedes"] = cid
+                        try:
+                            await store.write(K.home_card(new_id), new_rec)
+                        except Exception:              # noqa: BLE001
+                            pass
+                        try:
+                            await store.write(K.home_card_issued(me, new_id), {
+                                "id": new_id,
+                                "owner": str(new_rec.get("owner") or me),
+                                "by": me,
+                                "project": str(new_rec.get("project") or ""),
+                                "repo": str(new_rec.get("repo") or repo),
+                                "chat_id": int(new_rec.get("chat_id") or home_chat),
+                                "thread_id": int(new_rec.get("thread_id")
+                                                 if new_rec.get("thread_id") is not None
+                                                 else home_thread),
+                                "items": list(new_rec.get("items") or undecided),
+                                "supersedes": cid, "at": moment,
+                            })
+                        except Exception:              # noqa: BLE001
+                            logger.warning(
+                                "home cards: could not store successor proof for %s",
+                                new_id, exc_info=True)
+                try:
+                    await store.write(marker_key, dict(marker, superseded_by=new_id))
+                except Exception:                      # noqa: BLE001
+                    pass
             old = dict(rec)
             old["state"] = "superseded"
             old["superseded_by"] = new_id
@@ -25501,6 +25733,11 @@ class AgentChannel:
                 self._save_topic_cards()
                 await self._sync_card_inbox_link(local)
             changed += 1
+        try:
+            await self._retire_superseded_local_cards()
+        except Exception:                              # noqa: BLE001
+            logger.warning("home cards: superseded local card cleanup failed",
+                           exc_info=True)
         return changed
 
     async def post_monitoring_card(self, *, project: Any, kind: str, items: List[str],

@@ -16,6 +16,7 @@ key                        only writer
 ``prices/<id>@<from>``     any bot that executes an admin ``/price`` command
 ``topic/<id>``             the lease holder of the current term
 ``topic/<id>/standin``     the lease holder of the current term (#981)
+``topic/<id>/standin-history`` the lease holder (ended home-card stand-in periods, #1080)
 ``transport/<id>``         the lease holder of the current term (#981, queued event)
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
@@ -93,6 +94,7 @@ PLACEMENT_PREFIX = "placement/"
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
 _TOPIC_STANDIN = re.compile(r"^topic/(-?\d+)/standin\Z")
+_TOPIC_STANDIN_HISTORY = re.compile(r"^topic/(-?\d+)/standin-history\Z")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
@@ -177,6 +179,17 @@ def topic_standin(topic_id: int) -> str:
 def standin_of(key: str) -> Optional[int]:
     """The topic id for ``topic/<id>/standin``, else None."""
     found = _TOPIC_STANDIN.match(str(key or ""))
+    return int(found.group(1)) if found else None
+
+
+def topic_standin_history(topic_id: int) -> str:
+    """Ended stand-in periods for one topic (#1080), holder-only."""
+    return f"topic/{int(topic_id)}/standin-history"
+
+
+def standin_history_of(key: str) -> Optional[int]:
+    """The topic id for ``topic/<id>/standin-history``, else None."""
+    found = _TOPIC_STANDIN_HISTORY.match(str(key or ""))
     return int(found.group(1)) if found else None
 
 
@@ -544,6 +557,7 @@ def owner(key: str) -> str:
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS, HOME_ACTION_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
+            or _TOPIC_STANDIN_HISTORY.match(key) \
             or _TRANSPORT.match(key) or _ROUTE.match(key) \
             or _HELD_CLOSED.match(key):
         return HOLDER
