@@ -23049,9 +23049,12 @@ class AgentChannel:
         origin = self._approval_card_place(request.repo, request.number, place)
         if origin is None:
             origin = self._approval_place()
-            if self.foreign_topic(request.repo, origin):
-                # The last topic this bot worked in is another project's: a card with no
-                # topic of its own goes to the Admin inbox (or the home chat) instead.
+            owner = self._project_of_repo(request.repo)
+            unowned = (owner is not None and origin is not None
+                       and origin[1] is not None and self._topic_owner(origin) is None)
+            if self.foreign_topic(request.repo, origin) or unowned:
+                # The last topic this bot worked in is another project's or none's: a card
+                # with no topic of its own goes to the Admin inbox (or the home chat).
                 origin = (home, None)
         origin_chat, origin_thread = origin
         if origin_chat and origin_thread is not None \
@@ -24454,6 +24457,21 @@ class AgentChannel:
         return next((project for project in self.effective_projects().values()
                      if str(getattr(project, "repo", "") or "").strip().lower() == want), None)
 
+    def _topic_owner(self, place: Optional[Tuple[int, Optional[int]]]) -> Optional[Any]:
+        """The project that owns the topic at *place* (paused ones included), or None."""
+        if place is None or place[1] is None:
+            return None
+        try:
+            chat_id, thread_id = int(place[0]), int(place[1])
+        except (TypeError, ValueError):
+            return None
+        owner = self._project_owning_topic(chat_id, thread_id, include_disabled=True)
+        if owner is None and chat_id == int(self.config.identity.home_channel_id or 0):
+            # A home topic belongs to its project even when it is not in its topic list.
+            owner = next((project for project in self.effective_projects().values()
+                          if project_home_topic(project) == thread_id), None)
+        return owner
+
     def foreign_topic(self, repo: Any, place: Optional[Tuple[int, Optional[int]]]) -> bool:
         """Whether *place* is a topic of a project other than the one that owns *repo*.
 
@@ -24463,11 +24481,7 @@ class AgentChannel:
         if place is None or place[1] is None or self._project_of_repo(repo) is None:
             return False
         want = str(repo).strip().lower()
-        owner = self._project_owning_topic(int(place[0]), place[1], include_disabled=True)
-        if owner is None and int(place[0]) == int(self.config.identity.home_channel_id or 0):
-            # A home topic belongs to its project even when it is not in its topic list.
-            owner = next((project for project in self.effective_projects().values()
-                          if project_home_topic(project) == int(place[1])), None)
+        owner = self._topic_owner(place)
         if owner is None:
             return False
         return str(getattr(owner, "repo", "") or "").strip().lower() != want
@@ -24481,9 +24495,10 @@ class AgentChannel:
         repository. *place* is only where the item was mentioned: it never decides against
         the project. With *keep_own* (a bot waits there for the result) it is kept ahead of
         the home topic when it is that same project's topic. For a project with no home
-        topic, or a repository no project owns, *place* is the last choice, and only when it
-        is a work topic of no other project. None: nowhere to put it; the caller must not
-        pick an unrelated topic instead.
+        topic, *place* is the last choice only when the project owns it; a topic no project
+        owns is no home either (None lets the caller use the Admin inbox). A repository no
+        project owns keeps *place* when it is a work topic of no other project. None:
+        nowhere to put it; the caller must not pick an unrelated topic instead.
         """
         linked = self._approval_pr_topic_for(repo, number)
         if linked is not None:
@@ -24500,13 +24515,14 @@ class AgentChannel:
         project = self._project_of_repo(repo)
         if project is None:
             return candidate
-        if keep_own and candidate is not None and candidate[1] is not None \
-                and self._project_owning_topic(candidate[0], candidate[1]) is not None:
+        if keep_own and candidate is not None and self._topic_owner(candidate) is not None:
             return candidate
         home = project_fallback_topic(project, self.config.identity.home_channel_id)
         if home is not None and self._work_topic(home):
             return home
-        return candidate
+        if candidate is not None and self._topic_owner(candidate) is not None:
+            return candidate
+        return None
 
     def _approval_pr_topic(self, request: Any) -> Optional[Tuple[int, Optional[int]]]:
         """The open work topic linked to the card's PR, when the card itself has none."""
@@ -38323,7 +38339,8 @@ class AgentChannel:
                     # #981: a project topic runs its GitHub/transport events only on its
                     # coordinator (or recorded stand-in). Queue it for that bot's beat.
                     queued = await self._queue_transport_event(
-                        target, text, chat_id, thread_id, project=project,
+                        target, text, chat_id, thread_id,
+                        project=getattr(project, "key", None) or str(project),
                         project_repo=project_repo, review=bool(review))
                     if queued:
                         logger.info("transport turn for topic %s queued for %s",

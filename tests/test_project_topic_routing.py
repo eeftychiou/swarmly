@@ -18,10 +18,15 @@ from types import SimpleNamespace
 
 from swarmly.github.client import PRChecks
 from swarmly.github.watch import GitHubPollOutcome, GitHubWatcher
+from swarmly.state import keys as K
+from swarmly.telegram import approval_card as ac
+from swarmly.telegram import control_press as cp
 from swarmly.telegram.channel import PULSE_TOPIC_NAME
 from tests.aio import run
 from tests.test_control_center import FakeBot
-from tests.test_telegram_channel import GROUP, make_channel, make_config
+from tests.test_state_store import Clock as StoreClock, FakeGroup
+from tests.test_swarm_projects import _make_store_channel
+from tests.test_telegram_channel import ADMIN_ID, GROUP, make_channel, make_config
 
 ALPHA, BETA = "example-org/alpha", "example-org/beta"
 A_HOME, A_WORK = 100, 101
@@ -34,7 +39,8 @@ PROTECTED = "swarmly/telegram/roles/qa-tester.md"
 
 class RoutingCase(unittest.TestCase):
     def channel(self, tmp, *, links=None, beta_home=True, general_turns="allow",
-                alpha_enabled=True):
+                alpha_enabled=True, beta_enabled=True, beta_topics=(B_HOME, B_WORK),
+                last_work=A_WORK):
         members = {"Reasonix": {"roles": ["coordinator"]}}
         homes = {"alpha": A_HOME, "beta": B_HOME if beta_home else None}
         config = make_config(
@@ -44,8 +50,8 @@ class RoutingCase(unittest.TestCase):
                 "alpha": {"repo": ALPHA, "topics": [A_HOME, A_WORK], "cwd": tmp,
                           "enabled": alpha_enabled,
                           "members": members},
-                "beta": {"repo": BETA, "topics": [B_HOME, B_WORK], "cwd": tmp,
-                         "members": members}},
+                "beta": {"repo": BETA, "topics": list(beta_topics), "cwd": tmp,
+                         "enabled": beta_enabled, "members": members}},
             limits={"admin_inbox_topic_id": INBOX, "general_turns": general_turns})
         config.source_path = Path(tmp) / "config.yaml"
         config.state.dir = tmp
@@ -76,8 +82,33 @@ class RoutingCase(unittest.TestCase):
             "state": "OPEN", "headRefOid": HEAD, "headRefName": "fix/query",
             "files": [{"path": PROTECTED}], "mergeable": "MERGEABLE",
             "url": f"https://github.com/{repo}/pull/{number}"})
-        channel._remember_work_place(GROUP, A_WORK)      # the last turn was in alpha's topic
+        if last_work is not None:
+            channel._remember_work_place(GROUP, last_work)  # last turn, in alpha by default
         return channel
+
+    def approve(self, channel):
+        card = next(c for c in channel._approval_cards.values()
+                    if not c.stale and not c.dismissed and not c.extra.get("approved_at"))
+        turns = []
+
+        async def turn(text, chat_id, thread_id, **kw):
+            turns.append((chat_id, thread_id))
+            return SimpleNamespace(ok=True, text="")
+
+        channel.run_transport_turn = turn
+        at = float(channel._clock())
+        run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=ac.callback_data(card.request), at=at),
+            observed={}))
+        run(channel._approvals_tick(now=at + ac.UNDO_SECONDS + 1.0))
+
+        async def drain():
+            pending = [t for t in list(channel._self_tasks) if not t.done()]
+            if pending:
+                await asyncio.gather(*pending)
+
+        run(drain())
+        return turns
 
     def say(self, channel, text, thread_id):
         async def go():
@@ -122,6 +153,58 @@ class ApprovalCardTests(RoutingCase):
             channel = self.channel(tmp, beta_home=False)
             self.say(channel, f"see {BETA}#{PR}", A_WORK)
             self.assertEqual(self.cards(channel), [INBOX])
+
+    def test_approving_a_home_topic_card_runs_the_merge_turn_in_home(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            self.say(channel, f"see {BETA}#{PR}", A_WORK)
+            self.assertEqual(self.cards(channel), [B_HOME])
+            self.assertEqual(self.approve(channel), [(GROUP, B_HOME)])
+
+
+class OwedRowPlaceTests(RoutingCase):
+    def row(self, *, opened_by="", item=f"#{PR}", topic=""):
+        return SimpleNamespace(opened_by=opened_by, key_extra="", item=item, topic=topic)
+
+    def test_the_same_number_linked_in_two_repos_uses_the_rows_own_repo(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, links={(ALPHA, str(PR)): A_WORK,
+                                               (BETA, str(PR)): B_WORK})
+            beta_row = self.row(opened_by="waited repo=example-org/beta")
+            alpha_row = self.row(opened_by="waited repo=example-org/alpha")
+            self.assertEqual(channel._owed_row_place(beta_row), (GROUP, B_WORK))
+            self.assertEqual(channel._owed_row_place(alpha_row), (GROUP, A_WORK))
+
+    def test_an_unresolved_repo_keeps_the_old_unscoped_lookup(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, links={("", str(PR)): A_WORK})
+            row = self.row()
+            self.assertEqual(channel._owed_row_repo(row), "")
+            self.assertEqual(channel._owed_row_place(row), (GROUP, A_WORK))
+
+
+class NoHomeTopicTests(RoutingCase):
+    def test_a_card_named_in_a_topic_no_project_owns_goes_to_the_admin_inbox(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, beta_home=False)
+            self.say(channel, f"see {BETA}#{PR}", 333)
+            self.assertEqual(self.cards(channel), [INBOX])
+
+    def test_a_last_work_topic_no_project_owns_also_goes_to_the_admin_inbox(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, beta_home=False, last_work=333)
+            self.say(channel, f"Open PR: {BETA}#{PR}", PULSE)
+            self.assertEqual(self.cards(channel), [INBOX])
+
+
+class HomeTopicOwnershipTests(RoutingCase):
+    def test_a_home_topic_missing_from_the_topic_list_is_still_its_projects(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, beta_topics=(B_WORK,))
+            self.assertTrue(channel.foreign_topic(ALPHA, (GROUP, B_HOME)))
+            self.assertFalse(channel.foreign_topic(BETA, (GROUP, B_HOME)))
+            self.say(channel, f"see {ALPHA}#{PR}", B_HOME)
+            self.assertEqual(self.cards(channel), [A_HOME])
 
 
 class CIResultTests(RoutingCase):
@@ -170,6 +253,15 @@ class CIResultTests(RoutingCase):
             saved = CIWatchState.load(ci_state_file_for(channel.config)).watches
             self.assertEqual([w["project"] for w in saved.values()], ["beta"])
 
+    def test_a_paused_projects_ci_result_is_skipped_before_placement(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, beta_enabled=False)
+            placed = []
+            real = channel.repo_item_place
+            channel.repo_item_place = lambda *a, **k: (placed.append(a), real(*a, **k))[1]
+            self.assertEqual(self.wake(channel, tmp, B_WORK), [])
+            self.assertEqual(placed, [])
+
 
 class GitHubEventTests(RoutingCase):
     def test_an_event_ignores_a_link_in_another_projects_topic(self):
@@ -179,6 +271,29 @@ class GitHubEventTests(RoutingCase):
                                     state_path=Path(tmp) / "gh.json", channel=channel)
             project = channel.effective_projects()["beta"]
             self.assertEqual(run(watcher._event_place(project, BETA, PR)), (GROUP, B_HOME))
+
+    def test_a_closed_link_in_another_projects_topic_is_not_reopened(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            activated = []
+            github_reads = []
+
+            async def activate(*args, **kwargs):
+                activated.append((args, kwargs))
+                return True
+
+            channel.state_link.closed_topic_for_refs = (
+                lambda refs, repo=None, **kw: (GROUP, A_WORK))
+            channel.state_link.activate_link = activate
+            watcher = GitHubWatcher(
+                channel.config,
+                client=SimpleNamespace(ref_kind_state=lambda repo, number: (
+                    github_reads.append((repo, number)) or ("open", True))),
+                state_path=Path(tmp) / "gh.json", channel=channel)
+            project = channel.effective_projects()["beta"]
+            self.assertEqual(run(watcher._event_place(project, BETA, PR)), (GROUP, B_HOME))
+            self.assertEqual(activated, [])
+            self.assertEqual(github_reads, [])
 
 
 class PausedProjectTests(CIResultTests):
@@ -216,6 +331,73 @@ class PausedProjectTests(CIResultTests):
         with TemporaryDirectory() as tmp:
             channel = self.channel(tmp)
             self.assertIsNone(channel._project_owning_topic(GROUP, A_WORK))
+
+    def test_a_closed_link_in_a_paused_projects_topic_is_not_reopened(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            activated = []
+
+            async def activate(*args, **kwargs):
+                activated.append((args, kwargs))
+                return True
+
+            channel.state_link.closed_topic_for_refs = (
+                lambda refs, repo=None, **kw: (GROUP, A_WORK))
+            channel.state_link.activate_link = activate
+            watcher = GitHubWatcher(
+                channel.config,
+                client=SimpleNamespace(ref_kind_state=lambda repo, number: ("open", True)),
+                state_path=Path(tmp) / "gh.json", channel=channel)
+            project = channel.effective_projects()["beta"]
+            self.assertEqual(run(watcher._event_place(project, BETA, PR)), (GROUP, B_HOME))
+            self.assertEqual(activated, [])
+
+
+class NonCoordinatorCIWakeTests(unittest.TestCase):
+    def test_a_non_coordinator_ci_wake_in_home_is_queued_for_the_home_coordinator(self):
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as ws:
+            clock = StoreClock()
+            group = FakeGroup(clock)
+            channel = _make_store_channel(
+                tmp_dir=Path(tmp), alias="Reasonix", bot_name="ReasonixBot",
+                role="developer", group=group, peers={"Claudebot": "Claude_obot"},
+                projects={"beta": {
+                    "repo": BETA, "topics": [B_HOME, B_WORK], "worktrees": False,
+                    "members": {"Claudebot": {"roles": ["coordinator"]},
+                                "Reasonix": {"roles": ["developer"]}}}},
+                workspace={"root": ws})
+            merged = channel.effective_projects
+            channel.effective_projects = lambda: {
+                key: dataclasses.replace(project, home_topic=B_HOME)
+                for key, project in merged().items()}
+            channel._lease_clock = clock
+            channel._clock = lambda: clock()
+            watcher = GitHubWatcher(
+                channel.config, client=SimpleNamespace(),
+                state_path=Path(tmp) / "gh.json", channel=channel)
+            outcome = GitHubPollOutcome()
+            watch = {"repo": BETA, "number": PR, "chat_id": GROUP, "thread_id": PULSE,
+                     "project": "beta", "created_at": time.time()}
+            checks = PRChecks(number=PR, head_sha=HEAD, state="success", total=3, passed=3)
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
+                await watcher._wake_on_ci(watch, checks, outcome, channel.router)
+                await channel.state_link.store.refresh()
+                events = [channel.state_link.store.read(key)
+                          for key in channel.state_link.store.keys("transport/")
+                          if K.transport_event_of(key)]
+                return events
+
+            events = run(go())
+            self.assertEqual(outcome.errors, [])
+            self.assertEqual(outcome.delivered_topics, [(GROUP, B_HOME)])
+            self.assertEqual(len(events), 1, events)
+            self.assertEqual(events[0]["target"], "Claudebot")
+            self.assertEqual((events[0]["chat_id"], events[0]["thread_id"]),
+                             (GROUP, B_HOME))
+            self.assertEqual(events[0]["project"], "beta")
 
 
 if __name__ == "__main__":

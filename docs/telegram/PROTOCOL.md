@@ -1149,11 +1149,11 @@ uses, or a bare `#N` in a project-bound topic, #1001), so a coordinator that cor
 for approval does not need a refused merge first (#774). The card goes to the PR's linked
 work topic, whichever message triggered the check (a heartbeat in Swarm pulse, a mention
 elsewhere, a poll), never to Swarm pulse; with no linked work topic it goes to the home
-topic of the project that owns the repository, and with no home topic to the no-topic
-fallback (the bot's own work/control topic, else the Admin inbox when bound). It never goes
-to Swarm pulse or to another project's topic: `AgentChannel.repo_item_place` is the one rule,
-and the CI wake uses it too. A card already in Swarm pulse at upgrade still works there: its approval starts the
-merge turn in the PR's linked work topic. The card carries:
+topic of the project that owns the repository, and with no home topic to the Admin inbox
+when bound, else the no-topic fallback (the bot's own work/control topic). It never goes
+to Swarm pulse or to another project's topic: `AgentChannel.repo_item_place` is the one
+rule, and the CI wake uses it too. A card already in Swarm pulse at upgrade still works
+there: its approval starts the merge turn in the PR's linked work topic. The card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;

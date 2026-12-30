@@ -1590,12 +1590,13 @@ class GitHubWatcher:
                                         role: Optional[str] = None
                                         ) -> Optional[Tuple[int, Optional[int]]]:
         """The linked topic for ``repo#number`` (#886): an open link wins; else a closed link
-        when GitHub still says the item is open (and the link is reopened); else None."""
+        when GitHub still says the item is open and no other project owns that topic (the
+        link is reopened); else None."""
         linked = self._linked_topic(repo, number, role=role)
         if linked is not None:
             return linked
         closed = self._closed_linked_topic(repo, number, role=role)
-        if closed is None:
+        if closed is None or self._foreign_topic(repo, closed):
             return None
         answer = await self._github_item_state(repo, number)
         if not answer or str(answer[0] or "").strip().lower() != "open":
@@ -3465,6 +3466,10 @@ class GitHubWatcher:
                         if str(getattr(p, "repo", "") or "").strip().lower() == repo_name), None)
         if project is None and watch.get("project"):
             project = projects.get(str(watch["project"]))
+        if project is not None and not getattr(project, "enabled", True):
+            logger.info("skipping CI wake for %s#%s: project %s is disabled",
+                        watch["repo"], checks.number, project.key)
+            return
         chat_id, thread_id = await self._ci_wake_place(
             project, str(watch["repo"]), checks.number,
             (int(watch.get("chat_id") or self.config.identity.home_channel_id or 0),
@@ -3488,10 +3493,6 @@ class GitHubWatcher:
                      "already on this head.")
         if checks.url:
             text += f"\n{checks.url}"
-        if project is not None and not getattr(project, "enabled", True):
-            logger.info("skipping CI wake for %s#%s: project %s is disabled",
-                        watch["repo"], checks.number, project.key)
-            return
         if project is None and router is not None:
             project = router.project_for(chat_id, thread_id)
         if self._wants_claude_review(checks):
