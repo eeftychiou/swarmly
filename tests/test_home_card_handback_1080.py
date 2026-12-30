@@ -70,7 +70,9 @@ class HomeHandbackCase(HomeCase):
             items=[f"#{number} Fix {number} (issue)" for number in numbers],
             text=f"{len(numbers)} new GitHub items in app need approval.",
             repo=REPO, chat_id=GROUP, thread_id=HOME)
-        old_buttons = flatten(home.bot.sent[-1]["reply_markup"])
+        card_msg = next(m for m in reversed(home.bot.sent)
+                        if m.get("reply_markup") is not None)
+        old_buttons = flatten(card_msg["reply_markup"])
         old_approve = next(data for label, data in old_buttons
                            if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
         return old_approve, old_approve.split(":")[2]
@@ -82,8 +84,10 @@ class HomeHandbackCase(HomeCase):
         await succ.state_link.store.refresh()
         await succ.state_link.beat(now=self.clock())
         await self.drain(succ)
-        self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
-        new_buttons = flatten(succ.bot.sent[-1]["reply_markup"])
+        cards_sent = [m for m in succ.bot.sent if m.get("reply_markup") is not None]
+        self.assertTrue(cards_sent, succ.bot.sent)
+        card_msg = cards_sent[-1]
+        new_buttons = flatten(card_msg["reply_markup"])
         new_approve = next(data for label, data in new_buttons
                            if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
         return new_approve, new_approve.split(":")[2]
@@ -259,6 +263,110 @@ class HandbackTests(HomeHandbackCase):
             self.assertEqual(len(open_cards), 1, open_cards)
             self.assertEqual(K.norm(open_cards[0]["owner"]), "hermes")
             self.assertEqual(len(home.bot.sent), 2, home.bot.sent)
+
+        run(go())
+
+    def test_original_card_refused_after_handback_before_recovery_runs(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            old_approve, _old_id = await self._seed(
+                home, succ, other, members, topic_members, numbers=(12,))
+            await self._take_over(home, succ)
+            # The stand-in record is gone (role returned) but the coordinator has not run
+            # its card sync yet; the original card's shared record was overwritten by the
+            # stand-in, so it is no longer a valid current-coordinator record.
+            await home.state_link.store.write(K.topic_standin(HOME), None)
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
+            await self.drain(home)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"the original card worked before recovery: {answer}")
+
+        run(go())
+
+    def test_returning_coordinator_reuses_its_open_card_instead_of_duplicating(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            await self._seed(home, succ, other, members, topic_members, numbers=(12,))
+            succ_approve, succ_id = await self._take_over(home, succ)
+            # Simulate a duplicate open record left by an earlier buggy takeover, owned by
+            # the same recorded stand-in while it was active.
+            dup = "duplicate-standin-card"
+            await succ.state_link.store.write(K.home_card(dup), {
+                "id": dup, "project": "app", "repo": REPO, "chat_id": GROUP,
+                "thread_id": HOME, "state": "open", "owner": "Antigravity",
+                "items": ["#12 Fix 12 (issue)"], "item_states": {},
+            })
+            await home.state_link.store.refresh()
+            await self._hand_back(home, succ, now=self.clock() + 2)
+            open_cards = self._open_cards(home)
+            self.assertEqual(len(open_cards), 1, open_cards)
+            self.assertEqual(K.norm(open_cards[0]["owner"]), "hermes")
+            # Initial card + one replacement, never a duplicate.
+            self.assertEqual(len(home.bot.sent), 2, home.bot.sent)
+            self.assertNotIn(succ_id, {rec["id"] for rec in open_cards})
+            self.assertNotIn(dup, {rec["id"] for rec in open_cards})
+
+        run(go())
+
+    def test_stand_in_history_survives_a_compacted_log(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            await self._seed(home, succ, other, members, topic_members, numbers=(12,))
+            await self._take_over(home, succ)
+            # The hand-back happens while the card sync is unavailable, then the log is
+            # compacted into a snapshot: only the holder-written history remains.
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            await home.state_link.store.refresh()
+            saved = home._sync_home_cards
+
+            async def noop(*, now=None):
+                return 0
+
+            home._sync_home_cards = noop
+            try:
+                self.assertEqual(await home._sync_topic_standins(
+                    now=self.clock() + 2), 1)
+            finally:
+                home._sync_home_cards = saved
+            self.assertIsNone(home.state_link.store.read(K.topic_standin(HOME)))
+            home.state_link.store.log.compact()
+            await home._sync_home_cards(now=self.clock() + 3)
+            await self.drain(home)
+            open_cards = self._open_cards(home)
+            self.assertEqual(len(open_cards), 1, open_cards)
+            self.assertEqual(K.norm(open_cards[0]["owner"]), "hermes")
+
+        run(go())
+
+    def test_admin_inbox_links_point_to_the_returning_coordinator_card(self):
+        home, succ, other, members, topic_members = self._env()
+        for channel in (home, succ, other):
+            channel.config.limits.admin_inbox_topic_id = 50
+
+        async def go():
+            await self._seed(home, succ, other, members, topic_members, numbers=(12,))
+            self.assertTrue(any(key.startswith("card:") for key in home._inbox_links))
+            _succ_approve, succ_id = await self._take_over(home, succ)
+            self.assertIn(f"card:{succ_id}", succ._inbox_links)
+            await self._hand_back(home, succ, now=self.clock() + 2)
+            await succ.state_link.beat(now=self.clock() + 2)
+            await self.drain(succ)
+            open_cards = self._open_cards(home)
+            self.assertEqual(len(open_cards), 1, open_cards)
+            working = open_cards[0]["id"]
+            home_links = [key for key in home._inbox_links if key.startswith("card:")]
+            self.assertEqual(home_links, [f"card:{working}"], home._inbox_links)
+            self.assertNotIn(f"card:{succ_id}", succ._inbox_links)
 
         run(go())
 
