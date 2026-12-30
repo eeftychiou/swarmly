@@ -46,15 +46,20 @@ def pr_link(*, issue=ISSUE_URL, added_by="github", placement=""):
 
 
 class FakeMetaClient:
-    def __init__(self, *, author="efty-swarm-bot", body=""):
+    def __init__(self, *, author="efty-swarm-bot", body="", number=PR,
+                 is_pr=True):
         self.author = author
         self.body = body
+        self.number = int(number)
+        self.is_pr = bool(is_pr)
+        self.calls = []
 
     def item_meta(self, repo, number):
-        if int(number) != PR:
+        self.calls.append((repo, int(number)))
+        if int(number) != self.number:
             return None
         return {"author": self.author, "body": self.body,
-                "created_at": "2026-12-30T00:00:00Z", "is_pr": True}
+                "created_at": "2026-12-30T00:00:00Z", "is_pr": self.is_pr}
 
 
 class PrPlacementCase(PlanCase):
@@ -101,6 +106,13 @@ class PrPlacementCase(PlanCase):
             "items": [f"{REPO}#{int(number)}" for number in items]})
         await store.refresh()
 
+    def swarm_github(self, alias, client):
+        from swarmly.telegram.config import GitHubSettings
+        channel = self.channels[alias]
+        channel.config.github = GitHubSettings(login="efty-swarm-bot")
+        channel._gh_client = client
+        return channel
+
     async def route_reply(self, line):
         hermes = self.channels["Hermes"]
         self.adapters["Hermes"].replies = [line]
@@ -146,11 +158,11 @@ class PrInheritsPlacementTests(PrPlacementCase):
         self.channels_for()
 
         async def go():
-            store = await self.seed_case(approval_for_pr=False)
+            store = await self.seed_case(
+                approval_for_pr=False, links={TOPIC: [issue_link()]})
             await self.post_upgrade_approvals(store, ISSUE)
-            outsider = self.channels["Antigravity"]
-            outsider._gh_client = FakeMetaClient(author="stranger",
-                                                 body=f"Closes #{ISSUE}")
+            self.swarm_github("Antigravity", FakeMetaClient(
+                author="stranger", body=f"Closes #{ISSUE}"))
             # It does not inherit approval from the parent issue through its body text.
             started = await self.dev_start(PR, thread_id=TOPIC)
             self.assertFalse(started, "an outsider PR inherited approval from its text")
@@ -324,6 +336,230 @@ class HomeRequestPreservedTests(PrPlacementCase):
                                   "the waiting mark was deleted")
             self.assertIsInstance(store.read(K.route(REPO, PR)), dict,
                                   "the request to home was deleted")
+
+        run(go())
+
+
+class ReviewFixTests(PrPlacementCase):
+    def test_route_timeout_moves_an_unplaced_link_once_without_orphan_topics(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case(
+                links={TOPIC: [issue_link(),
+                               pr_link(issue="", added_by="admin:1")]},
+                approval_for_pr=True)
+            hermes = self.channels["Hermes"]
+            why = await hermes._redirect_unplaced_link(
+                GROUP, TOPIC, LinkLine(ref=PR_URL, role="work", title=f"PR #{PR}"),
+                by="Codex")
+            self.assertTrue(why, "the unplaced LINK was not refused")
+            self.clock.t += 601
+            await hermes.state_link.beat(now=self.clock())
+            await self.drain(hermes)
+            created = hermes.bot.created
+            self.assertEqual(len(created), 1, created)
+            opened = self.open_work_topics(store, PR_URL)
+            self.assertEqual(len(opened), 1, opened)
+            new_tid = opened[0]
+            self.assertNotEqual(new_tid, TOPIC, "the item did not move")
+            self.assertFalse(approvals_mod.is_waiting(store, REPO, PR))
+            self.assertIsNone(store.read(K.route(REPO, PR)))
+            # Another beat past the deadline opens no second orphan topic.
+            self.clock.t += 601
+            await hermes.state_link.beat(now=self.clock())
+            await self.drain(hermes)
+            self.assertEqual(len(hermes.bot.created), 1, hermes.bot.created)
+            self.assertEqual(self.open_work_topics(store, PR_URL), [new_tid])
+
+        run(go())
+
+    def test_no_home_topic_fallback_moves_an_unplaced_link_once(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case(
+                links={TOPIC: [issue_link(),
+                               pr_link(issue="", added_by="admin:1")]},
+                approval_for_pr=True)
+            rec = dict(store.read(K.project("app")) or {})
+            rec["home_topic"] = None
+            await store.write(K.project("app"), rec)
+            await store.refresh()
+            for ch in self.channels.values():
+                ch._rebuild_router()
+            hermes = self.channels["Hermes"]
+            await approvals_mod.mark_waiting(
+                store, REPO, PR, ref=PR_URL, kind="pr", title=f"PR #{PR}",
+                project="app", by="admin:1", manual=False, at=now_iso())
+            await store.refresh()
+            opened = await hermes._recover_waiting_issues()
+            self.assertEqual(opened, 1)
+            self.assertEqual(len(hermes.bot.created), 1, hermes.bot.created)
+            work = self.open_work_topics(store, PR_URL)
+            self.assertEqual(len(work), 1, work)
+            self.assertNotEqual(work[0], TOPIC)
+            self.assertFalse(approvals_mod.is_waiting(store, REPO, PR))
+            await hermes._recover_waiting_issues()
+            self.assertEqual(len(hermes.bot.created), 1, hermes.bot.created)
+
+        run(go())
+
+    def test_route_move_moves_the_issue_and_pr_build_records(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case()
+            for number in (ISSUE, PR):
+                await store.write(K.build(REPO, number), {
+                    "repo": REPO, "number": number, "agent": "Antigravity",
+                    "chat": GROUP, "topic": TOPIC, "since": 1.0,
+                    "claim": f"c{number}"})
+            await store.refresh()
+            await self.route_reply(
+                f"ROUTE: #{ISSUE} to {TOPIC2} | belongs with billing")
+            for number in (ISSUE, PR):
+                rec = store.read(K.build(REPO, number))
+                self.assertEqual(rec.get("topic"), TOPIC2,
+                                 f"build record for #{number} did not move: {rec}")
+                self.assertEqual(rec.get("chat"), GROUP)
+
+        run(go())
+
+    def test_typed_home_route_keeps_the_request_for_an_unplaced_existing_link(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case(
+                links={TOPIC: [issue_link(),
+                               pr_link(issue="", added_by="admin:1")]},
+                approval_for_pr=True)
+            hermes = self.channels["Hermes"]
+            ev = event(f"Approve PR #{PR}", author_id=ADMIN_ID, username="admin",
+                       is_bot=False, thread_id=HOME, message_id=801)
+            await hermes._start_typed_home_routes([(REPO, PR)], ev)
+            self.assertIsInstance(store.read(K.waiting(REPO, PR)), dict,
+                                  "typed approval cleared the waiting mark")
+            self.assertIsInstance(store.read(K.route(REPO, PR)), dict,
+                                  "typed approval dropped the request to home")
+
+        run(go())
+
+    def test_move_work_item_copies_depends_on_and_deps_error(self):
+        self.channels_for()
+
+        async def go():
+            link = issue_link()
+            link.depends_on = [f"{REPO}#999"]
+            link.deps_error = "could not read #999"
+            store = await self.seed_case(links={TOPIC: [link]})
+            hermes = self.channels["Hermes"]
+            ok, msg, _info = await hermes.state_link.move_work_item(
+                TOPIC, TOPIC2, ISSUE_URL, by="admin", reason="move")
+            self.assertTrue(ok, msg)
+            target = next(link for link in self.topic_links(store, TOPIC2, ISSUE_URL)
+                          if link.get("role") == "work")
+            self.assertEqual(target.get("depends_on"), [f"{REPO}#999"])
+            self.assertEqual(target.get("deps_error"), "could not read #999")
+
+        run(go())
+
+    def test_swarm_issue_does_not_inherit_placement_from_its_text(self):
+        self.channels_for()
+        issue2 = 1300
+        issue2_url = f"https://github.com/{REPO}/issues/{issue2}"
+
+        async def go():
+            stamp = now_iso()
+            other = Link(
+                id="L3", provider="github", kind="issue", ref=issue2_url,
+                role="work", title=f"#{issue2} Child issue", status="open",
+                phase="development", phase_at=stamp, added_by="admin:1",
+                added_at=stamp, updated_by="admin:1", updated_at=stamp)
+            store = await self.seed(
+                approvals=[(REPO, ISSUE), (REPO, issue2)],
+                links={TOPIC: [issue_link(), other]}, home_coordination=True)
+            self.swarm_github("Antigravity", FakeMetaClient(
+                author="efty-swarm-bot", body=f"Part of #{ISSUE}",
+                number=issue2, is_pr=False))
+            started = await self.dev_start(issue2, thread_id=TOPIC)
+            self.assertFalse(started, "a swarm issue inherited its parent's placement")
+            self.assertTrue(any("not placed" in text
+                                for text in self.sent_texts("Antigravity")),
+                            self.sent_texts("Antigravity"))
+
+        run(go())
+
+    def test_route_for_a_placed_but_denied_item_is_refused_with_the_reason(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case(approval_for_pr=True)
+            await approvals_mod.record_denial(store, REPO, ISSUE, by="admin:1",
+                                              source="card")
+            await store.refresh()
+            await self.route_reply(f"ROUTE: #{ISSUE} to {TOPIC2} | belongs elsewhere")
+            self.assertEqual(self.open_work_topics(store, ISSUE_URL), [TOPIC])
+            self.assertTrue(any("ROUTE skipped" in text
+                                and "not approved" in text
+                                for text in self.sent_texts("Hermes")),
+                            self.sent_texts("Hermes"))
+
+        run(go())
+
+    def test_apply_route_answer_with_the_switch_off_does_not_move_an_existing_item(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case()
+            rec = dict(store.read(K.project("app")) or {})
+            rec["home_placement"] = False
+            await store.write(K.project("app"), rec)
+            await store.refresh()
+            hermes = self.channels["Hermes"]
+            project = hermes.effective_projects()["app"]
+            req = {"id": "r1", "repo": REPO, "number": ISSUE, "ref": ISSUE_URL,
+                   "kind": "issue", "title": "Placement test", "project": "app",
+                   "home_chat": GROUP, "home_thread": HOME}
+            answer = {"request_id": "r1", "repo": REPO, "number": ISSUE,
+                      "choice": "to", "target": TOPIC2, "why": "move",
+                      "from": "Hermes", "at": 1.0}
+            await hermes._apply_route_answer(
+                project, REPO, ISSUE, "Placement test", ISSUE_URL, "issue",
+                {}, req, answer, GROUP, HOME)
+            self.assertEqual(self.open_work_topics(store, ISSUE_URL), [TOPIC],
+                             "switch off still moved the item")
+
+        run(go())
+
+    def test_unlinked_swarm_pr_body_inherits_placement_through_metadata(self):
+        self.channels_for()
+
+        async def go():
+            self.swarm_github("Antigravity", FakeMetaClient(
+                author="efty-swarm-bot", body=f"Closes #{ISSUE}",
+                number=PR, is_pr=True))
+            store = await self.seed_case(
+                approval_for_pr=False, links={TOPIC: [issue_link()]})
+            await self.post_upgrade_approvals(store, ISSUE)
+            started = await self.dev_start(PR, thread_id=TOPIC)
+            self.assertTrue(started, self.sent_texts("Antigravity"))
+
+        run(go())
+
+    def test_stored_evidence_skips_the_github_metadata_read(self):
+        self.channels_for()
+
+        async def go():
+            store = await self.seed_case()
+            client = FakeMetaClient(author="efty-swarm-bot", body="",
+                                    number=PR, is_pr=True)
+            self.swarm_github("Antigravity", client)
+            started = await self.dev_start(PR, thread_id=TOPIC)
+            self.assertTrue(started)
+            self.assertEqual(client.calls, [],
+                             "GitHub was read despite stored placement evidence")
+            self.assertIsNotNone(store.read(K.build(REPO, PR)))
 
         run(go())
 

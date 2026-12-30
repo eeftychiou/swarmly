@@ -12,8 +12,8 @@ developer hands it back, and on a reassignment.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import hashlib
+import inspect
 import logging
 import re
 import time

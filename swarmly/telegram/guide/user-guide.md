@@ -310,7 +310,8 @@ matching candidates. Home can reply `DETAILS: <topic id>` to read one topic's st
 PRs changed) in home without waking it. Code checks the ROUTE line at that moment that the
 issue is approved, the target is an open topic of the same project and not home, and the
 five-new-topics hourly limit applies. With no valid ROUTE in 10 minutes code opens one new
-topic itself (the approval card then says so), and a late answer changes nothing; if the
+topic itself (the approval card then says so), and a late answer to that request changes
+nothing (with home placement on, a later ROUTE may move the placed item); if the
 chosen topic closes first the issue goes back to waiting and home is asked again. Once the
 topic is chosen the card shows it as a link with the reason and a Move button; the reason is
 stored on the issue's link. Linking an approved issue to an existing topic opens one owed row

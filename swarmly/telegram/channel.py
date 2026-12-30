@@ -26916,10 +26916,34 @@ class AgentChannel:
         return reply
 
 
+    def _home_placement_payload(self, pkey: str, current: Optional[Dict[str, Any]],
+                                want: bool, *,
+                                project: Any = None
+                                ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        """The next project record for ``home_placement`` or a refusal (#1095)."""
+        from swarmly.state.records import now_iso
+        state = "on" if want else "off"
+        if current is None:
+            project = (project or self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if project is None:
+                return False, None, f"Unknown project '{pkey}'."
+            base = project_to_record(
+                project, updated_by=self.config.identity.alias,
+                updated_at=now_iso(),
+                home_chat_id=self.config.identity.home_channel_id)
+        else:
+            base = dict(current)
+        if project_home_placement(base) == want:
+            return False, None, f"Home placement for '{pkey}' is already {state}."
+        base["home_placement"] = want
+        base["updated_by"] = self.config.identity.alias
+        base["updated_at"] = now_iso()
+        return True, base, f"Home placement for '{pkey}' is now {state}."
+
     async def _project_home_placement(self, call: _ProjectCall) -> str:
         """``/project home-placement <key> on|off``: PR placement and ROUTE moves (#1095)."""
         event, args, store = call.event, call.args, call.store
-        from swarmly.state.records import now_iso
         usage = "Usage: /project home-placement <key> on|off"
         if len(args) != 3:
             return usage
@@ -26933,25 +26957,7 @@ class AgentChannel:
 
         def build(current: Optional[Dict[str, Any]]
                   ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-            if current is None:
-                project = (self.effective_projects().get(pkey)
-                           or self.config.projects.get(pkey))
-                if project is None:
-                    return False, None, f"Unknown project '{pkey}'."
-                base = project_to_record(
-                    project, updated_by=self.config.identity.alias,
-                    updated_at=now_iso(),
-                    home_chat_id=self.config.identity.home_channel_id)
-            else:
-                base = dict(current)
-            was = project_home_placement(base)
-            if was == want:
-                return False, None, (
-                    f"Home placement for '{pkey}' is already {state}.")
-            base["home_placement"] = want
-            base["updated_by"] = self.config.identity.alias
-            base["updated_at"] = now_iso()
-            return True, base, f"Home placement for '{pkey}' is now {state}."
+            return self._home_placement_payload(pkey, current, want)
 
         ok, reply = await self._project_cas_write(store, pkey, build)
         if ok:
@@ -27359,22 +27365,7 @@ class AgentChannel:
 
         def build(current: Optional[Dict[str, Any]]
                   ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-            from swarmly.state.records import now_iso
-            if current is None:
-                base = project_to_record(
-                    project, updated_by=self.config.identity.alias,
-                    updated_at=now_iso(),
-                    home_chat_id=self.config.identity.home_channel_id)
-            else:
-                base = dict(current)
-            was = project_home_placement(base)
-            if was == want:
-                return False, None, (
-                    f"Home placement for '{pkey}' is already {state}.")
-            base["home_placement"] = want
-            base["updated_by"] = self.config.identity.alias
-            base["updated_at"] = now_iso()
-            return True, base, f"Home placement for '{pkey}' is now {state}."
+            return self._home_placement_payload(pkey, current, want, project=project)
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply
@@ -30565,7 +30556,7 @@ class AgentChannel:
                 placed = (
                     await self._item_placed_in_topic(
                         store, repo_s, num, self._topic_chat(int(existing)),
-                        int(existing))
+                        int(existing), kind_hint=kind)
                     if project_home_placement(project) else True)
                 if placed:
                     await approvals_mod.clear_waiting(store, repo_s, num)
@@ -34688,17 +34679,23 @@ class AgentChannel:
         return False
 
     async def _pr_issue_parents(self, store: Any, repo: str, number: int,
-                                tid: int) -> List[Tuple[str, int]]:
-        """#1095: the issue(s) a swarm-authored PR belongs to, or [] when not proven.
+                                tid: int, *, kind_hint: str = ""
+                                ) -> List[Tuple[str, int]]:
+        """#1095: the issue(s) a swarm-authored *pull request* belongs to, or [].
 
         Stored evidence comes from the PR's link (``issue`` recorded by ``link_pr`` for a
-        swarm-authored PR) or its inherited approval record. When GitHub metadata is
-        readable the author's login must be a configured swarm account, so an outside PR's
-        body text can never inherit a placement or an approval.
+        swarm-authored PR) or its inherited approval record. When that evidence is missing
+        and GitHub metadata is readable, the author's login must be a configured swarm
+        account and the item must be a pull request; an outside account or a plain issue
+        never inherits a placement or an approval from its text. Stored evidence is enough
+        without a GitHub read.
         """
         from swarmly.state import keys as K
         from swarmly.state import approvals as approvals_mod
         from swarmly.state.approvals import parse_github_item
+        hint = str(kind_hint or "").strip().lower()
+        if hint == "issue":
+            return []
         repo_s = str(repo or "").strip().lower()
         try:
             num = int(number)
@@ -34709,6 +34706,7 @@ class AgentChannel:
             return []
         parents: List[Tuple[str, int]] = []
         evidence = False
+        link_is_pr = False
         try:
             topic = store.read(K.topic(tid)) or {}
         except Exception:                              # noqa: BLE001
@@ -34720,9 +34718,10 @@ class AgentChannel:
                 if self.state_link._github_item_key(link.get("ref")) != (repo_s, num):
                     continue
                 ref = str(link.get("ref") or "")
-                is_pr = str(link.get("kind") or "").lower() == "pr" or "/pull/" in ref.lower()
-                if not is_pr:
-                    continue
+                link_is_pr = (str(link.get("kind") or "").lower() == "pr"
+                              or "/pull/" in ref.lower())
+                if not link_is_pr:
+                    return []                          # a plain issue never inherits
                 parsed = parse_github_item(link.get("issue"))
                 if parsed is not None:
                     pair = (parsed[0].strip().lower(), int(parsed[1]))
@@ -34732,18 +34731,26 @@ class AgentChannel:
                             "github", "transport"):
                         evidence = True
                 break
+        approval = None
         try:
             approval = approvals_mod.approval_record(store, repo_s, num)
         except Exception:                              # noqa: BLE001
             approval = None
+        approval_parent: Optional[Tuple[str, int]] = None
+        approval_inherited = False
         if isinstance(approval, dict):
             parsed = parse_github_item(approval.get("inherited_from"))
             if parsed is not None:
-                pair = (parsed[0].strip().lower(), int(parsed[1]))
-                if pair not in parents:
-                    parents.append(pair)
-                if str(approval.get("source") or "") == "inherited":
-                    evidence = True
+                approval_parent = (parsed[0].strip().lower(), int(parsed[1]))
+                approval_inherited = str(approval.get("source") or "") == "inherited"
+        is_pr_proven = link_is_pr or hint == "pr"
+        if approval_parent is not None and is_pr_proven:
+            if approval_parent not in parents:
+                parents.append(approval_parent)
+            if approval_inherited:
+                evidence = True
+        if is_pr_proven and evidence and parents:
+            return parents                             # stored evidence needs no GitHub read
         meta = None
         try:
             meta_fn = getattr(self.state_link, "_github_item_meta", None)
@@ -34757,6 +34764,15 @@ class AgentChannel:
             author = str(meta.get("author") or "").strip().lstrip("@").lower()
             if not author or author not in swarm:
                 return []                              # an outside account inherits nothing
+            is_meta_pr = bool(meta.get("is_pr"))
+            if not is_meta_pr:
+                return []                              # only pull requests inherit
+            is_pr_proven = True
+            if approval_parent is not None:
+                if approval_parent not in parents:
+                    parents.append(approval_parent)
+                if approval_inherited:
+                    evidence = True
             for ref_num in approvals_mod.parent_refs(meta.get("body") or ""):
                 try:
                     pnum = int(ref_num)
@@ -34768,12 +34784,13 @@ class AgentChannel:
                 if pair not in parents:
                     parents.append(pair)
             evidence = True
-        if not evidence or not parents:
+        if not is_pr_proven or not evidence or not parents:
             return []
         return parents
 
     async def _item_placed_in_topic(self, store: Any, repo: str, number: int,
-                                    chat_id: Any, thread_id: Any) -> bool:
+                                    chat_id: Any, thread_id: Any, *,
+                                    kind_hint: str = "") -> bool:
         """Whether home or the admin placed ``repo#number`` in that topic (#1069/#1095)."""
         if store is None or not getattr(store, "ready", False) or thread_id is None:
             return False
@@ -34789,7 +34806,8 @@ class AgentChannel:
             return True
         if not self._home_placement_on(chat_id, tid):
             return False
-        for p_repo, p_num in await self._pr_issue_parents(store, repo_s, num, tid):
+        for p_repo, p_num in await self._pr_issue_parents(
+                store, repo_s, num, tid, kind_hint=kind_hint):
             if (p_repo, p_num) == (repo_s, num):
                 continue
             if self._single_item_placed_in_topic(store, p_repo, p_num, chat_id, tid):
@@ -34918,7 +34936,9 @@ class AgentChannel:
             return None
         chat_s = int(chat_id)
         tid = int(thread_id)
-        if await self._item_placed_in_topic(store, repo, number, chat_s, tid):
+        if await self._item_placed_in_topic(
+                store, repo, number, chat_s, tid,
+                kind_hint=str(parsed.kind or "issue")):
             return None
         try:
             waiting = store.read(K.waiting(repo, number))
@@ -35079,7 +35099,7 @@ class AgentChannel:
                     if project is not None and project_home_placement(project):
                         placed = await self._item_placed_in_topic(
                             store, repo, number, self._topic_chat(int(existing)),
-                            int(existing))
+                            int(existing), kind_hint=kind)
                     else:
                         placed = True
                     if placed:
@@ -35133,10 +35153,13 @@ class AgentChannel:
                         tracking_full = True
                         route_reason = info_text
                 if home_thread is None:
-                    # No home topic to ask: code opens one topic, as before #983.
+                    # No home topic to ask: code opens one topic, as before #983; when the
+                    # item already has an open link it is the atomic move (#1095), never a
+                    # second orphan topic every beat.
                     dep_kw = await self._dependency_open_kwargs(repo, number)
-                    ok, _msg, _tid, _name = await self._open_issue_topic(
-                        project, repo, number, title, ref, kind=kind, existing_work=None,
+                    ok, _msg, opened_tid, opened_name = await self._open_issue_topic(
+                        project, repo, number, title, ref, kind=kind,
+                        existing_work=(int(existing) if existing is not None else None),
                         by=str(record.get("by") or "admin"), source_chat=None,
                         source_thread=None,
                         reason="no home topic to ask; code opened a new topic",
@@ -35144,7 +35167,19 @@ class AgentChannel:
                     if ok:
                         opened += 1
                         await self._clear_route_state(store, repo, number)
+                        if existing is not None and opened_tid is not None:
+                            moved_chat = (self._topic_chat(int(opened_tid))
+                                          or self._topic_chat(int(existing))
+                                          or int(self.config.identity.home_channel_id or 0))
+                            await self._post_route_move_notices(
+                                int(moved_chat), int(existing), int(opened_tid),
+                                self._issue_topic_title(number, title))
                         await self._refresh_approval_cards()
+                    elif existing is not None:
+                        logger.warning("route: could not move %s#%s to a new topic: %s",
+                                       repo, number, _msg)
+                        await approvals_mod.clear_waiting(store, repo, number)
+                        await self._clear_route_state(store, repo, number)
                     continue
                 req = existing_req
                 tap = self._tap_epoch(record, now)
@@ -35244,7 +35279,8 @@ class AgentChannel:
                     builder = hc.active_build(self, project, repo, number)
                     dep_kw = await self._dependency_open_kwargs(repo, number)
                     ok, _msg, opened_tid, opened_name = await self._open_issue_topic(
-                        project, repo, number, title, ref, kind=kind, existing_work=None,
+                        project, repo, number, title, ref, kind=kind,
+                        existing_work=(int(existing) if existing is not None else None),
                         by=str(record.get("by") or "admin"), source_chat=int(home_chat),
                         source_thread=int(home_thread),
                         reason=("the home coordinator did not answer in 10 minutes; "
@@ -35253,11 +35289,22 @@ class AgentChannel:
                     if ok:
                         opened += 1
                         await self._clear_route_state(store, repo, number)
-                        if opened_tid is not None:
+                        if opened_tid is not None and existing is not None:
+                            moved_chat = (self._topic_chat(int(opened_tid))
+                                          or int(home_chat))
+                            await self._post_route_move_notices(
+                                int(moved_chat), int(existing), int(opened_tid),
+                                self._issue_topic_title(number, title))
+                        elif opened_tid is not None:
                             await self._close_earlier_build(
                                 project, repo, number, builder, int(opened_tid),
                                 reason=f"routed to «{opened_name}»")
                         await self._refresh_approval_cards()
+                    elif existing is not None:
+                        logger.warning("route: could not move %s#%s to a new topic: %s",
+                                       repo, number, _msg)
+                        await approvals_mod.clear_waiting(store, repo, number)
+                        await self._clear_route_state(store, repo, number)
                     elif not approvals_mod.is_approved(store, repo, number):
                         await approvals_mod.clear_waiting(store, repo, number)
                         await self._clear_route_state(store, repo, number)
@@ -37321,6 +37368,15 @@ class AgentChannel:
             lines.append("\n".join(block))
         return "\n\n".join(lines)
 
+    async def _post_route_move_notices(self, chat_id: int, source_tid: int,
+                                      target_tid: int, label: str) -> None:
+        """One move notice in each topic during a ROUTE move (best effort, #1095)."""
+        try:
+            await self.state_link._post_move_notices(
+                int(chat_id), int(source_tid), int(target_tid), label)
+        except Exception:                              # noqa: BLE001 - the move stands
+            logger.warning("route: could not post the move notices", exc_info=True)
+
     async def _clear_route_state(self, store: Any, repo: str, number: int) -> None:
         from swarmly.state import keys as K
         for key in (K.route(repo, number), K.route_answer(repo, number)):
@@ -37512,6 +37568,7 @@ class AgentChannel:
         why = str(answer.get("why") or "").strip()
         by = str(answer.get("from") or waiting.get("by") or "home")
         builder = hc.active_build(self, project, repo, number)
+        placement_on = project_home_placement(project)
         existing = self.state_link.open_work_topic(ref)
         if choice == "to":
             try:
@@ -37526,14 +37583,15 @@ class AgentChannel:
             target_title = safe_title(self._topic_title(home_chat, target))
             reason = why or "the home coordinator chose it"
             link_title = self._issue_topic_title(number, title)
-            if existing is not None and int(existing) == int(target):
+            if existing is not None and placement_on \
+                    and int(existing) == int(target):
                 await approvals_mod.clear_waiting(store, repo, number)
                 await self._clear_route_state(store, repo, number)
                 await self._send_message_notice(
                     f"#{number} is now worked in «{target_title}», because {reason}.",
                     None, chat_id=home_chat, thread_id=home_thread)
                 return "applied"
-            if existing is not None:
+            if existing is not None and placement_on:
                 # #1095: home moves an item that is already in a topic with the same
                 # atomic move (links, phase, assignees, PRs and owed rows move together).
                 ok, msg, info = await self.state_link.move_work_item(
@@ -37556,11 +37614,8 @@ class AgentChannel:
                 await approvals_mod.clear_waiting(store, repo, number)
                 await self._clear_route_state(store, repo, number)
                 await self._refresh_approval_cards()
-                try:
-                    await self.state_link._post_move_notices(
-                        int(home_chat), int(existing), int(target), link_title)
-                except Exception:                  # noqa: BLE001 - the move stands
-                    logger.warning("route: could not post the move notices", exc_info=True)
+                await self._post_route_move_notices(
+                    int(home_chat), int(existing), int(target), link_title)
                 await self._send_message_notice(
                     f"#{number} is now worked in «{target_title}», because {reason}.",
                     None, chat_id=home_chat, thread_id=home_thread)
@@ -37618,7 +37673,7 @@ class AgentChannel:
                 return "reask"
             reason = why or "the home coordinator chose a new topic"
             link_title = self._issue_topic_title(number, title)
-            if existing is not None:
+            if existing is not None and placement_on:
                 # #1095: home may move an already placed item to a newly opened topic.
                 ok, msg, thread_id, name = await self._open_issue_topic(
                     project, repo, number, new_title, ref, kind=kind,
@@ -37630,12 +37685,8 @@ class AgentChannel:
                     await self._clear_route_state(store, repo, number)
                     await self._refresh_approval_cards()
                     if thread_id is not None:
-                        try:
-                            await self.state_link._post_move_notices(
-                                int(home_chat), int(existing), int(thread_id), link_title)
-                        except Exception:          # noqa: BLE001 - the move stands
-                            logger.warning("route: could not post the move notices",
-                                           exc_info=True)
+                        await self._post_route_move_notices(
+                            int(home_chat), int(existing), int(thread_id), link_title)
                     await self._send_message_notice(
                         f"#{number} is now worked in «{name}», because {reason}.",
                         None, chat_id=home_chat, thread_id=home_thread)
