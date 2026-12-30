@@ -14,15 +14,46 @@ not do), so agents check each other instead of overlapping.
 
 | Role | What it does | Must not |
 |---|---|---|
-| `coordinator` | dispatches without doing the work itself (no reading diffs, docs or CI logs, no reviews of its own: it asks a peer and acts on the answer, so its long-lived topic session stays small), turns a goal into a tracking issue and small issues (or slices) with acceptance criteria, assigns them via `ASSIGN:` (holding blocked slices) — the only role that briefs or hands work to a bot, keeps status, is the only one who nudges a stalled peer (once, before reassigning or escalating; escalates after two reassignments or >2 `fix-first`/`QA: fail` loops), merges PRs once reviewed (`Verdict: merge`), QA-passed (`QA: pass`) and green in the same turn the last missing piece arrives, posts the round-end report in the round's topic when the tracking issue closes (`github.tracking_label`), escalates to the human | write product code, approve PRs, merge before review and QA, decide what only the human can, tell a peer to install/upgrade/pull/switch swarmly — the admin deploys |
+| `coordinator` | dispatches without doing the work itself (never reads a diff, files, docs or CI logs in the topic session; runs a review only through the reviewer subagent — or asks a peer when Claude reviews are off — and acts on its short result; does not change or overrule the subagent's verdict — if it disagrees, it asks Antigravity; its long-lived topic session stays small), turns a goal into a tracking issue and small issues (or slices) with acceptance criteria, assigns them via `ASSIGN:` (holding blocked slices) — the only role that briefs or hands work to a bot, keeps status, is the only one who nudges a stalled peer (once, before reassigning or escalating; escalates after two reassignments or >2 `fix-first`/`QA: fail` loops), merges PRs once reviewed (`Verdict: merge`), QA-passed (`QA: pass`) and green in the same turn the last missing piece arrives, posts the round-end report in the round's topic when the tracking issue closes (`github.tracking_label`), escalates to the human | write product code, approve PRs, merge before review and QA, decide what only the human can, tell a peer to install/upgrade/pull/switch swarmly — the admin deploys |
 | `architect` | turns a goal into a design document and a phased plan of small slices (acceptance, files, size, dependencies, merge order) before any code, asks the peers to review the design, and stops at the admin's go | write product code, open implementation PRs, start a phase without the admin's go |
 | `developer` | implements assigned issues as tested pull requests (acceptance-test-first with `Red:` / `Verified:`), posts PR + head SHA in the topic, answers review with fix SHAs | merge its own PR, widen scope, skip tests, push `WAIT ci` on a deliberately red head |
-| `reviewer` | reviews pull requests in one pass with every blocker listed, severities, head SHA, and a signed `Verdict: merge` / `Verdict: fix-first` PR comment (never formal GitHub review) | push to the author's branch, approve its own work, report blockers one review at a time, write QA's verdict unless transport-declared stand-in |
+| `reviewer` | reviews pull requests in one pass with every blocker listed, severities, head SHA, and a signed `Verdict: merge` / `Verdict: fix-first` PR comment (never formal GitHub review); as Claude's `pr-reviewer` subagent it starts fresh in its own checkout with the PR, head SHA, design pointer and last reviewed SHA — never the coordinator's opinion — posts the verdict itself and returns ≤~1,500 chars; its verdict is the one review verdict on that head | push to the author's branch, approve its own work, report blockers one review at a time, write QA's verdict unless transport-declared stand-in |
 | `security-reviewer` | threat-models designs and reviews changes for security (auth and authority, secrets, injection, sandbox, supply chain), names the trust boundary, and gives a signed `Security: pass` / `Security: block` for the head | push to the PR branch, merge, waive its own block, write a `Verdict:` or `QA:` word |
-| `qa-tester` | tests a PR's acceptance criteria and regressions end-to-end, reports head SHA, commands, and `QA: pass` / `QA: fail` signed PR comment (unrun checks marked "not run"), files bugs | fix product code, push commits to the PR branch under test, report checks it did not run, write reviewer's verdict |
+| `qa-tester` | tests a PR's acceptance criteria and regressions end-to-end, reports head SHA, commands, and `QA: pass` / `QA: fail` signed PR comment (unrun checks marked "not run"), files bugs; by default QAs DeepSeek/Reasonix PRs and puts findings in the QA verdict when Claude's subagent gave the review (never a second review verdict) | fix product code, push commits to the PR branch under test, report checks it did not run, write reviewer's verdict |
 | `researcher` | answers technical questions within a stated time box using primary sources (version + date), naming the decision and owner in a signed issue comment | change the project's code or commit scratch files |
 
 The full text of each is in [`swarmly/telegram/roles/`](../swarmly/telegram/roles/).
+
+## Who checks what
+
+Default when both are available (Claude and Antigravity; not fixed identities; frozen/offline
+stand-in rules apply):
+
+| Built or designed by | Review verdict | QA verdict | Security verdict, when needed |
+|---|---|---|---|
+| DeepSeek or Reasonix | Claude (subagent) | Antigravity | Antigravity |
+| Antigravity | Claude (subagent) | DeepSeek or Reasonix | Claude (subagent) or the other builder |
+| Claude, in any session | Antigravity | DeepSeek or Reasonix | Antigravity |
+
+- **Claude's reviews run through a fresh `pr-reviewer` subagent.** The coordinator must
+  never read a diff in the topic session: it must run a review only through the reviewer subagent
+  (or asks a peer when Claude reviews are off), and only the subagent's short result
+  (verdict, blockers, comment link) enters the session. The subagent starts fresh in its
+  own checkout with the PR number, head SHA, design pointer and last reviewed SHA — never
+  the coordinator's opinion — posts the signed verdict itself, and is held to the reviewer's
+  limits in code (no edits, push, merge or control lines). It starts the review once CI is
+  green on the head, once per head; a failed, timed-out or empty review counts for nothing: retry
+  once, then give the review to Antigravity with a different bot for QA and say so in the
+  topic. The coordinator does not change or overrule the subagent's verdict — if it
+  disagrees, it asks Antigravity. With `/claude_reviews` off or a non-Claude adapter,
+  nothing changes.
+- **One bot owns the review verdict on a head.** The gate takes the latest review verdict,
+  so a second review verdict could hide a `fix-first`; Antigravity's findings on these PRs
+  go in its QA verdict, where `QA: fail` blocks.
+- **Designs and plans:** Claude's go to Antigravity, Antigravity's go to Claude, and
+  everyone else's go to both; findings are posted on the issue before anything is built.
+- **Not fixed identities:** if Claude or Antigravity is frozen or offline, the transport's
+  stand-in rules apply.
 
 **Docs-only PRs.** A PR whose changed files (including a rename's old path) are all under
 `docs/**` or markdown (`*.md`, `AGENTS.md`) is QA-satisfied without a QA pass, and QA may write

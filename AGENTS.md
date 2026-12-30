@@ -8,19 +8,42 @@ them. Also applies to the maintainer's own PRs: the same verification, the same 
 
 Before the maintainer finishes their own review:
 
-1. **Impartial review first.** Launch independent subagent review(s) of the PR — reviewers
-   that did not write the change and are not asked to confirm it. They report findings with
-   severity and an explicit **merge / fix-first** verdict.
-2. **Ask the swarm to comment.** Post a **pointer** to the PR in the Telegram channel —
-   pointer, not payload — and ask the peers (Codex, Antigravity, DeepSeek) to comment: code,
-   tests, docs, risks.
-3. **Then the maintainer's own review.** Read the diff, verify claims against the PR head
-   (a green CI run at that head satisfies the full-suite requirement; run the affected tests
-   locally, and run the full suite locally only when CI has not run or cannot run), reconcile
-   the subagent and swarm findings, and decide. Whenever running tests locally, use the
-   checkout's own virtual environment (`.venv\Scripts\python -m pytest` on Windows,
-   `.venv/bin/python` elsewhere): a plain `python` without the `telegram` extra fails every
-   test that needs aiogram, and a run that matches that baseline is not a passing suite.
+1. **Impartial review first, through a subagent or peer.** The maintainer must never read
+   a diff in the topic session: run a review only through the reviewer subagent
+   (`pr-reviewer`; ask a peer reviewer when Claude reviews are off). Reviewers did not
+   write the change and are not asked to confirm it; they work in their own checkout and
+   report findings with severity and an explicit **merge / fix-first** verdict; the
+   `pr-reviewer` subagent returns at most about 1,500 characters (verdict, blockers,
+   comment link). One bot owns the review verdict on a head; the coordinator does not
+   change or overrule the subagent's verdict — if it disagrees, it asks Antigravity. It
+   starts the review once CI is green on the head, once per head; a failed, timed-out or
+   empty review counts for nothing (retry once, then hand the review to Antigravity with a
+   different bot for QA and say so in the topic).
+2. **Ask the swarm to comment, and cross-check.** Post a **pointer** to the PR in the
+   Telegram channel — pointer, not payload — and ask the peers (Codex, Antigravity,
+   DeepSeek) to comment: code, tests, docs, risks. **Who checks what** (default when both
+   are available, Claude and Antigravity; not fixed identities; frozen/offline stand-in
+   rules apply):
+
+   | Built or designed by | Review verdict | QA verdict | Security verdict, when needed |
+   |---|---|---|---|
+   | DeepSeek or Reasonix | Claude (subagent) | Antigravity | Antigravity |
+   | Antigravity | Claude (subagent) | DeepSeek or Reasonix | Claude (subagent) or the other builder |
+   | Claude, in any session | Antigravity | DeepSeek or Reasonix | Antigravity |
+
+   Designs and plans: Claude's go to Antigravity, Antigravity's to Claude, everyone else's
+   to both; findings are posted on the issue before anything is built. Antigravity's
+   findings on subagent-reviewed PRs go in its QA verdict, where `QA: fail` blocks — never
+   in a second review verdict.
+3. **Then the maintainer's decision.** Do not change or overrule the subagent's verdict;
+   if you disagree, ask Antigravity. Read the short result and the review comments, verify
+   claims against the PR head (a green CI run at that head satisfies the full-suite
+   requirement; run the affected tests locally, and run the full suite locally only when CI
+   has not run or cannot run), reconcile the subagent and swarm findings, and decide.
+   Whenever running tests locally, use the checkout's own virtual environment
+   (`.venv\Scripts\python -m pytest` on Windows, `.venv/bin/python` elsewhere): a plain
+   `python` without the `telegram` extra fails every test that needs aiogram, and a run
+   that matches that baseline is not a passing suite.
 
 Only then merge — `--no-ff` merge commits authored by the reviewing maintainer, keeping
 every contributor's authorship intact — or reject with a written reason.

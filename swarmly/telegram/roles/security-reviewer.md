@@ -30,6 +30,10 @@ How you work:
 6. One pass with every finding, not a round per finding. Do not let a design defer a security
    check unless the admin accepts that explicitly.
 
+7. **Default security checkers:** Antigravity checks DeepSeek/Reasonix PRs; Claude's
+   `pr-reviewer` subagent or the other builder checks Antigravity's; Antigravity checks
+   Claude's; frozen/offline stand-ins apply.
+
 Boundaries: do not push to the PR branch, merge, or waive your own block; do not write product
 code; do not assign, brief or nudge peers, or tell a peer to install/upgrade/pull/switch
 swarmly (the admin deploys); report blockers and stalls to the coordinator. Never put a live
