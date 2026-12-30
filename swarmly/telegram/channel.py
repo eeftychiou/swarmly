@@ -25446,6 +25446,8 @@ class AgentChannel:
                 "reply_chars": None,
                 # #827 / #531: monitoring defaults on for new and existing projects.
                 "monitoring": True,
+                # #1095: PR placement / ROUTE moves default on for a new project.
+                "home_placement": True,
                 "home_topic": None,
                 # The folder's *name*: each bot keeps its own checkout under its own root
                 # (admin, 17 Dec). An absolute path is one host's and no other bot's.

@@ -328,10 +328,6 @@ class HomeRequestPreservedTests(PrPlacementCase):
         run(go())
 
 
-if __name__ == "__main__":      # pragma: no cover
-    unittest.main()
-
-
 class SwitchWiringTests(PrPlacementCase):
     def test_command_sets_the_switch_and_project_list_shows_it(self):
         self.channels_for()
@@ -402,3 +398,7 @@ class SwitchWiringTests(PrPlacementCase):
                                     and "value=on" in n for n in notes), notes)
 
         run(go())
+
+
+if __name__ == "__main__":      # pragma: no cover
+    unittest.main()
