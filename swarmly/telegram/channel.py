@@ -34576,6 +34576,11 @@ class AgentChannel:
         who = (event.author_username or "").lstrip("@").lower()
         prose = machine_prose(event.text or "")
         try:
+            from swarmly.telegram.builds import is_start_refusal
+            refused_start = not event.from_model and is_start_refusal(prose)
+        except Exception:                          # noqa: BLE001 - never blocks a reply
+            refused_start = False
+        try:
             self._settle_owed_verdict_message(event)
         except Exception:                          # noqa: BLE001 - a posted verdict never blocks
             logger.warning("owed: could not settle a posted verdict", exc_info=True)
@@ -34585,6 +34590,10 @@ class AgentChannel:
                 if prose.startswith("⏳") and not event.from_model \
                         and key in self._pending_handoffs:
                     self._pending_handoffs[key].update(at=self._clock(), nudged=False)
+                elif refused_start:
+                    # #1079: a refused start is not an answer; the hand-off stays open and
+                    # the refusing bot wakes its sender directly.
+                    continue
                 else:
                     self._pending_handoffs.pop(key, None)
                     self._close_owed_handoff(alias, event.chat_id, event.thread_id)

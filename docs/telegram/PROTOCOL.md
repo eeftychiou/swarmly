@@ -727,16 +727,22 @@ line naming that item to the posted report; the row stays open and no extra turn
 **One build per item (#1067).** Before a developer turn starts on an item, code claims
 `build/<repo>#<n>` in the shared store with the bot, the chat/topic and the time. A second
 start on that item makes no turn and sends the coordinator one line naming the builder, its
-topic and any open pull request; review, QA and design work on the same item is not blocked,
-and a different item of one tracking issue is its own record. An open pull request for the
-item stops another bot's build but not fixes by its author (its branch's bot prefix, else the
-record's bot). A record left by an offline or frozen bot is taken over. A reassignment (an
-accepted `ASSIGN: ... as developer` or the registry assignment changing to a new developer)
-moves the record, tells the old developer to stop and stops its running turn; `/unlink @bot`
-and a phase of `blocked` or `done` end the record, as do a closed item and a merged or closed
-pull request (the GitHub reconcile ends it). One store write per start and one per end; the
+topic and any open pull request; review, QA, security and design work on the same item is
+not blocked, and a different item of one tracking issue is its own record. The bot's role in
+the request decides (#1079), read only from the part addressed to this bot: an explicit
+`ASSIGN` role, else the addressed request's action (a status word such as "fixed" or "the
+fix moves" never turns a review request into a build), else an unclear request on another
+bot's open PR is a review, not a second build. An open pull request for the item stops
+another bot's build but not fixes by its author (its branch's bot prefix, else the record's
+bot). A record left by an offline or frozen bot is taken over. A reassignment (an accepted
+`ASSIGN: ... as developer` or the registry assignment changing to a new developer) moves the
+record, tells the old developer to stop and stops its running turn; `/unlink @bot` and a
+phase of `blocked` or `done` end the record, as do a closed item and a merged or closed pull
+request (the GitHub reconcile ends it). One store write per start and one per end; the
 coordinator's registry note and `/topics` show the record, also for an item with no accepted
-`LINK:` line.
+`LINK:` line. A refused start is not an answer: the hand-off stays open on its sender, and
+the transport wakes the sender once at refusal time with the reason and the next step; an
+unchanged repeat of the request does not wake it again.
 
 **A reply's registry lines are decided before its hand-offs (#1057).** The coordinator's
 `LINK:`/`ASSIGN:`/`PHASE:` lines are awaited and applied before its reply is posted, mirrored or
