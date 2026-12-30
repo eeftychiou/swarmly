@@ -782,7 +782,7 @@ class GitHubWatcher:
 
     async def _deliver(self, project: Optional[ProjectSettings], incoming: IncomingMessage,
                        chat_id: int, thread_id: Optional[int],
-                       router: Optional[ProjectRouter]) -> Any:
+                       router: Optional[ProjectRouter], *, review: bool = False) -> Any:
         """Run one GitHub-driven turn in the project's topic and post its answer."""
         if self.channel is None:                 # the CLI path: no topic to post into
             return await self._standalone_reply(project, incoming, thread_id, router)
@@ -791,7 +791,8 @@ class GitHubWatcher:
             # #886: the brief keeps its project so General's gate routes within it.
             return await self.channel.run_transport_turn(
                 incoming.text, chat_id, thread_id,
-                project=incoming.project, project_repo=incoming.project_repo)
+                project=incoming.project, project_repo=incoming.project_repo,
+                review=bool(review))
         adapter = (
             self.channel._adapter_for(chat_id, thread_id)
             if hasattr(self.channel, "_adapter_for")
@@ -2826,7 +2827,7 @@ class GitHubWatcher:
         return False
 
     async def _run_turn(self, project: Optional[Any], chat_id: int, thread_id: Optional[int],
-                        text: str) -> Any:
+                        text: str, *, review: bool = False) -> Any:
         """Run one adapter turn and post its reply where the work lives.
 
         The turn is admitted exactly like a chat turn (the topic's lock and a parallel-turn
@@ -2841,10 +2842,13 @@ class GitHubWatcher:
             context_id=ctx,
             project=getattr(project, "key", None) if project is not None else None,
             project_repo=getattr(project, "repo", None) if project is not None else None,
+            review=bool(review),
+            timeout_seconds=(self._review_timeout() if review else None),
         )
         # One delivery path for every GitHub-driven turn (#24, #25): _deliver holds the topic's
         # turn lock and posts the reply, and the CLI path has no topic to post into.
-        return await self._deliver(project, incoming, chat_id, thread_id, self._router)
+        return await self._deliver(project, incoming, chat_id, thread_id, self._router,
+                                   review=bool(review))
 
     def _owed_head_target(self, repo: str, checks: PRChecks,
                           default: Tuple[int, Optional[int]]) -> Optional[Tuple[int, Optional[int]]]:
@@ -3226,6 +3230,207 @@ class GitHubWatcher:
         self.ci_state.merge_from(self.ci_state_path, keep_out=keep_out)
         self.ci_state.save(self.ci_state_path)
 
+    def _review_settings(self) -> Any:
+        """The claude-review settings in force for this bot (#1083)."""
+        from swarmly.telegram.claude_reviews import ClaudeReviewSettings, effective
+        probe = getattr(type(self.channel), "claude_review_settings", None)
+        if callable(probe):
+            try:
+                found = probe(self.channel)
+                if isinstance(found, ClaudeReviewSettings):
+                    return found
+            except Exception:                          # noqa: BLE001 - fall back to config
+                logger.debug("github: could not read claude-review settings", exc_info=True)
+        try:
+            return effective(self.config)
+        except Exception:                              # noqa: BLE001 - off without config
+            return ClaudeReviewSettings()
+
+    def _review_timeout(self) -> float:
+        """The review turn's own longer limit (#1083)."""
+        import math
+        probe = getattr(type(self.channel), "_review_timeout_seconds", None)
+        if callable(probe):
+            try:
+                value = float(probe(self.channel))
+                if math.isfinite(value) and value > 0:
+                    return value
+            except Exception:                          # noqa: BLE001 - fall back
+                logger.debug("github: could not read the review timeout", exc_info=True)
+        configured = float(getattr(self._review_settings(), "timeout_seconds", 0) or 0)
+        if configured > 0:
+            return configured
+        base = float(getattr(self.config.adapter, "timeout_seconds", 900) or 900)
+        return float(max(1800, int(base * 2)))
+
+    def _wants_claude_review(self, checks: PRChecks) -> bool:
+        """Whether a green head starts Claude's pr-reviewer turn (#1083)."""
+        if checks.state != "success":
+            return False
+        adapter_type = str(getattr(self.config.adapter, "type", "") or "").strip().lower()
+        if adapter_type not in ("claude", "claude_thread"):
+            return False
+        return bool(self._review_settings().enabled)
+
+    def _design_pointer(self, repo: str, view: Any, checks: PRChecks) -> str:
+        """Where the approved design lives for a PR: its Closed/Part-of issue refs."""
+        refs: List[str] = []
+        body = str(getattr(view, "body", "") or "")
+        for match in re.finditer(
+                r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of)\s*:?\s*#(\d+)",
+                body):
+            number = int(match.group(1))
+            link = f"https://github.com/{repo}/issues/{number}"
+            if link not in refs:
+                refs.append(link)
+        if refs:
+            return "Design/issue: " + ", ".join(refs)
+        return ("Design/issue: none named in the PR body (read the PR description and its "
+                "linked issue, if any)")
+
+    @staticmethod
+    def _last_reviewed_sha(view: Any, head: str, alias: str) -> str:
+        """The head of the latest signed review comment on this PR, when it is not *head*."""
+        from swarmly.telegram import merge_gate as mg
+        comments = list(getattr(view, "comments", None) or []) + \
+            list(getattr(view, "reviews", None) or [])
+        for comment in reversed(comments):
+            body = str(getattr(comment, "body", "") or "")
+            who = mg.signer(body) or ""
+            if alias and who.lower() != str(alias).strip().lower():
+                continue
+            if not (mg._REVIEW_MERGE.search(body) or mg._REVIEW_FIX.search(body)):
+                continue
+            match = re.search(r"(?im)^[ \t]*Head\s*:?[ \t]*`?([0-9a-f]{7,40})", body)
+            token = match.group(1).lower() if match else ""
+            if not token:
+                head_match = mg.head_in_body(body, head)
+                token = head_match.lower() if head_match else ""
+            if token and not (str(head or "").lower().startswith(token)
+                              or token.startswith(str(head or "").lower())):
+                return token
+        return ""
+
+    def _review_prompt(self, repo: str, checks: PRChecks, view: Any) -> str:
+        """The review turn's prompt: PR, head, design pointer and last reviewed SHA; never
+        the coordinator's opinion of the change (#1083)."""
+        head = checks.head_sha
+        alias = str(self.config.identity.alias or "")
+        design = self._design_pointer(repo, view, checks)
+        last = self._last_reviewed_sha(view, head, alias)
+        title = safe_title(checks.title, 120) if checks.title else ""
+        url = re.sub(r"[\x00-\x1f\x7f]", "",
+                     " ".join(str(checks.url
+                                  or f"https://github.com/{repo}/pull/{checks.number}").split()))
+        lines = [
+            f"Claude review turn for {repo}#{checks.number} at head {head} "
+            f"(CI green: {checks.summary()}).",
+            f"PR: {url}" + (f" — {title}" if title else ""),
+            design,
+            f"Last reviewed SHA: {last or 'none (first review of this PR)'}",
+            "",
+            "Run the `pr-reviewer` subagent once for this exact head and wait for it. Do not "
+            "read the diff, files, CI logs or PR threads in this session; do not review it "
+            "yourself. Give the subagent only the PR number, URL, this head SHA, the design "
+            "pointer and the last reviewed SHA; never your opinion of the change. The "
+            "subagent works in its own checkout, posts the signed verdict comment itself and "
+            "returns a short result.",
+            "Reply in this topic with only that short result: the verdict, the blockers and "
+            "the comment link (at most about 1,500 characters). Do not add control lines, "
+            "assign work or merge.",
+        ]
+        return "\n".join(lines)
+
+    async def _has_review_verdict(self, repo: str, number: int, head: str) -> bool:
+        """Whether a signed review verdict comment names this head on the PR (#1083)."""
+        reader = getattr(self.client, "pr_view", None)
+        if not callable(reader):
+            return False
+        try:
+            view = await self._gh(reader, repo, number)
+        except Exception as exc:                       # noqa: BLE001 - unreadable is no proof
+            logger.warning("review verdict check for %s#%s failed: %s", repo, number, exc)
+            return False
+        if view is None:
+            return False
+        from swarmly.telegram import merge_gate as mg
+        comments = list(getattr(view, "comments", None) or []) + \
+            list(getattr(view, "reviews", None) or [])
+        for comment in comments:
+            body = str(getattr(comment, "body", "") or "")
+            if not mg.signer(body):
+                continue
+            if not (mg._REVIEW_MERGE.search(body) or mg._REVIEW_FIX.search(body)):
+                continue
+            if head and head.lower().startswith(mg.head_in_body(body, head) or "\0"):
+                return True
+        return False
+
+    async def _run_claude_review(self, project: Any, chat_id: int, thread_id: Optional[int],
+                                 watch: Dict[str, Any], checks: PRChecks,
+                                 outcome: GitHubPollOutcome,
+                                 router: Optional[ProjectRouter]) -> None:
+        """One review turn, at most one retry, then a hand-off turn saying so (#1083).
+
+        A failed, timed-out or empty review posts no verdict; nothing counts as a review.
+        The transport retries once, then asks the coordinator to give the review to
+        Antigravity with a different bot for QA and to say so in the topic.
+        """
+        repo = str(watch["repo"])
+        reader = getattr(self.client, "pr_view", None)
+        view = None
+        if callable(reader):
+            try:
+                view = await self._gh(reader, repo, checks.number)
+            except Exception:                          # noqa: BLE001 - prompt falls back
+                logger.warning("github: PR view for review of %s#%s failed",
+                               repo, checks.number, exc_info=True)
+        text = self._review_prompt(repo, checks, view)
+        last_error = ""
+        for attempt in (1, 2):
+            prompt = text if attempt == 1 else (
+                text + "\n\nThis is the single retry after the first review produced no "
+                       "verdict; run the pr-reviewer subagent once more for this head.")
+            try:
+                reply = await self._run_turn(project, chat_id, thread_id, prompt, review=True)
+            except Exception as exc:                   # noqa: BLE001 - a failed attempt
+                reply = None
+                last_error = f"attempt {attempt} raised: {exc}"
+                logger.exception("Claude review of %s#%s attempt %d failed: %s",
+                                 repo, checks.number, attempt, exc)
+            if not getattr(reply, "ok", True):
+                last_error = (f"attempt {attempt}: "
+                              f"{getattr(reply, 'error', '') or 'the turn failed'}")
+            if getattr(reply, "ok", False) and \
+                    await self._has_review_verdict(repo, checks.number, checks.head_sha):
+                outcome.ci_wakes += 1
+                outcome.delivered_topics.append((chat_id, thread_id))
+                logger.info("woke %s for Claude review on %s#%s: verdict posted at %s",
+                            self.config.identity.alias, repo, checks.number,
+                            checks.head_sha[:7])
+                return
+            if reply is not None and getattr(reply, "ok", False):
+                last_error = f"attempt {attempt}: no signed review verdict on {checks.head_sha[:7]}"
+            logger.warning("Claude review of %s#%s head %s attempt %d: %s", repo,
+                           checks.number, checks.head_sha[:7], attempt, last_error)
+        handoff = (
+            f"Claude review of {repo}#{checks.number} head {checks.head_sha} failed twice "
+            f"({last_error or 'no verdict'}). Hand the review to Antigravity, give QA to a "
+            "different bot, and say so in this topic. Do not retry the pr-reviewer subagent "
+            "for this head.")
+        try:
+            await self._run_turn(project, chat_id, thread_id, handoff)
+        except Exception as exc:                       # noqa: BLE001 - report, never crash poll
+            outcome.errors.append(
+                f"Claude review hand-off for {repo}#{checks.number}: {exc}")
+            logger.exception("Claude review hand-off for %s#%s failed: %s", repo, checks.number,
+                             exc)
+            return
+        outcome.ci_wakes += 1
+        outcome.delivered_topics.append((chat_id, thread_id))
+        logger.info("Claude review of %s#%s failed twice; handed off for Antigravity",
+                    repo, checks.number)
+
     async def _wake_on_ci(self, watch: Dict[str, Any], checks: PRChecks,
                           outcome: GitHubPollOutcome,
                           router: Optional[ProjectRouter] = None) -> None:
@@ -3261,6 +3466,10 @@ class GitHubWatcher:
             return
         if project is None and router is not None:
             project = router.project_for(chat_id, thread_id)
+        if self._wants_claude_review(checks):
+            await self._run_claude_review(project, chat_id, thread_id, watch, checks,
+                                          outcome, router)
+            return
         try:
             reply = await self._run_turn(project, chat_id, thread_id, text)
         except Exception as exc:

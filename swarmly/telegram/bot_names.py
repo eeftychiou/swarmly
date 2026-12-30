@@ -191,6 +191,47 @@ def resolve_bot(name: Any, *, store: Any = None, config: Any = None) -> BotResol
                 f"that alias or handle"))
 
 
+def alias_map(store: Any = None, config: Any = None) -> Dict[str, str]:
+    """Every known name of every bot mapped to its canonical alias (lower-case, @ stripped).
+
+    For offline consumers (the merge gate) that must recognise a commit author written as
+    ``Claude`` or a handle when the bot's alias is ``Claudebot``. Includes the bot's own
+    ``git_name`` and the local part of its ``git_email``, so the identity it commits under
+    resolves to its alias even when it differs from the alias (#1083).
+    """
+    out: Dict[str, str] = {}
+    bots = _known_bots(store, config)
+    for entry in bots.values():
+        alias = _bare(entry.get("alias"))
+        if not alias:
+            continue
+        out[alias] = alias
+        for name in entry.get("names") or ():
+            if name:
+                out[name] = alias
+    identity = getattr(config, "identity", None)
+    if identity is not None:
+        own = _bare(getattr(identity, "alias", ""))
+        if own:
+            git_name = _bare(_handle_name(getattr(identity, "git_name", "")))
+            if git_name:
+                out[git_name] = own
+            email = str(getattr(identity, "git_email", "") or "").strip()
+            if "@" in email:
+                local = _bare(email.split("@", 1)[0])
+                if local:
+                    out[local] = own
+            own_names = {own, _bare(_handle_name(getattr(identity, "name", ""))),
+                         _bare(getattr(identity, "username", ""))}
+            own_names.discard("")
+            for alias, target in (getattr(config, "peers", None) or {}).items():
+                if _bare(_handle_name(target)) in own_names:
+                    key = _bare(alias)
+                    if key:
+                        out[key] = own
+    return out
+
+
 def canonical_alias(name: Any, *, store: Any = None, config: Any = None) -> str:
     """The canonical alias for *name*, or the stripped name when it is not known."""
     raw = str(name or "").strip().lstrip("@")

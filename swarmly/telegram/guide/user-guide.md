@@ -382,6 +382,18 @@ shared store and copied in the home topic; it is an owed row until done, removed
 closes, and code builds it from the store, issue and PRs if the coordinator is frozen or does
 not answer in 10 minutes.
 
+## Claude
+- Keywords: claude reviews, reviewer subagent, pr-reviewer, claude_reviews, review model, review effort, review timeout
+- Commands: `/claude_reviews`
+Admin-only on a Claude adapter: `/claude_reviews@bot` shows or sets whether pull requests
+are reviewed through Claude's fresh `pr-reviewer` subagent (off by default, config
+`adapter.claude_reviews`), and `/claude_reviews@bot model <name>|default`,
+`/claude_reviews@bot effort <level>|default` and `/claude_reviews@bot timeout <seconds>|default`
+set the reviewer's own model, effort and longer review-turn timeout. Unset values follow the
+bot's own. With the setting off, or on a non-Claude adapter, nothing changes. The reviewer
+works in its own checkout, is held to the reviewer's limits in code (no edits, push, merge or
+control lines), posts the signed verdict comment itself and returns a short result.
+
 ## Change runtime settings and use the dashboard
 - Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form
 - Commands: `/model`, `/reasoning`, `/parallel`, `/model@bot <name>`, `/reasoning@bot <level>`, `/parallel@bot <n>`

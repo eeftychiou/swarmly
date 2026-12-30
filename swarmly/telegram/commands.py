@@ -44,6 +44,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("topics", "The topic registry: topics, their links, agents and sessions"),
     ("model", "Show or set the model for this topic"),
     ("reasoning", "Show or set the reasoning effort for this topic"),
+    ("claude_reviews", "Show or set Claude reviews (on/off) and the reviewer model/effort"),
     ("parallel", "Admin: show or set max parallel turns"),
     ("monitor_turns", "Admin: show or set monitoring turns per hour"),
     ("adopt_max_age_hours", "Admin: show or set owed adoption max age in hours"),
@@ -144,9 +145,13 @@ _SETTING_REPLY = re.compile(
     r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\])?[\w .-]{0,40}?"
     r"(?: (?:runs|reasons at|goes back to) [^\n]{1,60}? (?:here (?:\(|from the next turn)|parallel turn)"
     r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds)="
+    r"| claude_reviews="
+    r"|: claude reviews (?:on|off) from the next review"
+    r"|: review (?:model|effort|timeout) (?:is|goes back to) "
+    r"|: Claude reviews need a Claude adapter"
     r"| kept [^\n]{1,60}?: | cannot (?:switch models|set reasoning effort):"
-    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds))"
-    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|scratch_days|stall_seconds|monitor_turns) takes)")
+    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds|claude_reviews))"
+    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|scratch_days|stall_seconds|monitor_turns|claude_reviews) takes)")
 
 
 def is_command_reply(text: str) -> bool:

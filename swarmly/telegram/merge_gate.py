@@ -192,12 +192,29 @@ def load_quarantine_aliases(path: Any) -> set:
 
 
 def _authors(view: Dict[str, Any]) -> set:
+    """Commit author names, emails (and local parts), logins: every spelling we can match."""
     names = set()
     for commit in view.get("commits") or []:
-        for author in (commit or {}).get("authors") or []:
-            name = str((author or {}).get("name") or "").strip().lower()
-            if name:
-                names.add(name)
+        if not isinstance(commit, dict):
+            continue
+        authors = list(commit.get("authors") or [])
+        if isinstance(commit.get("author"), dict):
+            authors.append(commit["author"])
+        for author in authors:
+            if not isinstance(author, dict):
+                continue
+            user = author.get("user") if isinstance(author.get("user"), dict) else {}
+            values = (author.get("name"), author.get("email"), author.get("login"),
+                      user.get("login"))
+            for value in values:
+                text = str(value or "").strip().lower()
+                if not text:
+                    continue
+                names.add(text)
+                if "@" in text:
+                    local = text.split("@", 1)[0].strip()
+                    if local:
+                        names.add(local)
     return names
 
 
@@ -394,6 +411,45 @@ def load_eligibility(env: Optional[Mapping[str, str]]) -> Dict[str, List[str]]:
     return out
 
 
+def _canon_map(aliases: Optional[Mapping[str, str]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for name, alias in (aliases or {}).items():
+        key = str(name or "").strip().lstrip("@").lower()
+        value = str(alias or "").strip().lstrip("@").lower()
+        if key and value:
+            out[key] = value
+    return out
+
+
+def _canon(name: Any, aliases: Optional[Mapping[str, str]] = None) -> str:
+    """The canonical lower-case bot name for *name*, or its own lower-case form."""
+    text = str(name or "").strip().lstrip("@").lower()
+    if not text:
+        return ""
+    mapping = _canon_map(aliases) if aliases else {}
+    return mapping.get(text, text)
+
+
+def load_aliases(env: Optional[Mapping[str, str]]) -> Dict[str, str]:
+    """The transport's bot-name alias map (``name -> canonical alias``), or {}.
+
+    Read from the same ``merge-eligible.json`` snapshot the eligibility and stand-in
+    records use. A missing or malformed map means plain name equality, as before (#1083).
+    """
+    path = eligible_path(env)
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    raw = data.get("aliases") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return _canon_map(raw)
+
+
 def load_standins(env: Optional[Mapping[str, str]]) -> Dict[str, List[Dict[str, str]]]:
     """``stand-in alias -> [{"frozen": alias, "role": role}]`` from the transport snapshot.
 
@@ -474,15 +530,16 @@ def eligibility_record(head: str, bots: Mapping[str, Sequence[str]]) -> str:
             f"Eligibility snapshot for `{str(head)[:7]}`: {len(bots)} role-holder(s).")
 
 
-def _counted_verdict(body: str, head: str, authors: set) -> bool:
-    """Whether *body* is a signed verdict on *head* from a non-author (#647)."""
+def _counted_verdict(body: str, head: str, authors: set,
+                     aliases: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether *body* is a signed verdict on *head* from a non-author (#647, #1083)."""
     if not _names_head(body, head):
         return False
     if not any(rx.search(body) for rx in (_REVIEW_MERGE, _REVIEW_FIX,
                                           _QA_PASS, _QA_FAIL, _QA_NA_LINE)):
         return False
     who = signer(body)
-    return bool(who) and who.lower() not in authors
+    return bool(who) and _canon(who, aliases) not in authors
 
 
 def qa_standin_record(head: str, alias: str, *, repo: str = "", pr: int = 0,
@@ -499,7 +556,8 @@ def qa_standin_record(head: str, alias: str, *, repo: str = "", pr: int = 0,
 
 def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
                           authors: Any = (), pr_repo: str = "",
-                          pr_number: Optional[int] = None) -> set:
+                          pr_number: Optional[int] = None,
+                          aliases: Optional[Mapping[str, str]] = None) -> set:
     """Declared QA stand-in aliases (lower-case) for *head* on this PR (#541).
 
     A declaration counts only after a counted verdict on that head, like the eligibility
@@ -510,7 +568,7 @@ def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
     wanted = str(head).strip().lower()
     if not wanted:
         return set()
-    blocked = {str(name).strip().lower() for name in (authors or ())
+    blocked = {_canon(name, aliases) for name in (authors or ())
                if str(name).strip()}
     repo, number = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
     seen_verdict = False
@@ -518,7 +576,7 @@ def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
         if not seen_verdict:
-            seen_verdict = _counted_verdict(body, wanted, blocked)
+            seen_verdict = _counted_verdict(body, wanted, blocked, aliases)
             continue
         start = body.find(QA_STANDIN_MARKER)
         if start < 0:
@@ -536,7 +594,7 @@ def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
         if not _head_matches(wanted, held):
             continue
         alias = str(row.get("alias") or "").strip().lstrip("@").lower()
-        if not alias or alias in blocked:
+        if not alias or _canon(alias, aliases) in blocked:
             continue
         row_repo = str(row.get("repo") or "").strip().lower()
         try:
@@ -552,7 +610,8 @@ def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
 
 
 def eligibility_from_view(view: Mapping[str, Any], head: str, *,
-                          authors: Any = ()) -> Dict[str, List[str]]:
+                          authors: Any = (),
+                          aliases: Optional[Mapping[str, str]] = None) -> Dict[str, List[str]]:
     """The first eligibility record on the PR for *head* that follows a counted verdict.
 
     A record is only trusted after the first signed, non-author verdict on that head: a
@@ -563,12 +622,12 @@ def eligibility_from_view(view: Mapping[str, Any], head: str, *,
     wanted = str(head).strip().lower()
     if not wanted:
         return {}
-    blocked = {str(name).strip().lower() for name in (authors or ()) if str(name).strip()}
+    blocked = {_canon(name, aliases) for name in (authors or ()) if str(name).strip()}
     seen_verdict = False
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
         if not seen_verdict:
-            seen_verdict = _counted_verdict(body, wanted, blocked)
+            seen_verdict = _counted_verdict(body, wanted, blocked, aliases)
             continue
         start = body.find(ELIGIBLE_MARKER)
         if start < 0:
@@ -724,10 +783,11 @@ def _ci(rollup: Any) -> str:
     return state
 
 
-def _authored_by(view: Dict[str, Any], alias: str) -> bool:
+def _authored_by(view: Dict[str, Any], alias: str,
+                 aliases: Optional[Mapping[str, str]] = None) -> bool:
     """Whether *alias* wrote a commit on this PR (the PR's author, in the swarm's terms)."""
-    who = str(alias or "").strip().lower()
-    return bool(who) and who in _authors(view)
+    who = _canon(alias, aliases)
+    return bool(who) and who in {_canon(name, aliases) for name in _authors(view)}
 
 
 def _pr_files(view: Dict[str, Any]) -> List[str]:
@@ -887,6 +947,7 @@ def evaluate(
     single: Optional[Dict[str, Any]] = None,
     security_paths: Optional[Sequence[str]] = None,
     docs_only: Optional[bool] = None,
+    aliases: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
@@ -921,8 +982,9 @@ def evaluate(
     ci = _ci(view.get("statusCheckRollup"))
     if ci != "green":
         missing.append(f"green CI (it is {ci})")
-    authors = _authors(view)
-    blocked = {str(name).strip().lower() for name in (quarantined or ())}
+    alias_map = _canon_map(aliases)
+    authors = {_canon(name, alias_map) for name in _authors(view)}
+    blocked = {_canon(name, alias_map) for name in (quarantined or ())}
     present = patches if isinstance(patches, Mapping) else {}
     current_patch = present.get(head) if head else None
     review = qa = security = None
@@ -945,10 +1007,10 @@ def evaluate(
         if who is None:
             unsigned = True
             continue
-        if who.lower() in blocked:
+        if _canon(who, alias_map) in blocked or who.lower() in blocked:
             quarantined_hit = True
             continue
-        if who.lower() in authors:
+        if _canon(who, alias_map) in authors:
             own = True
             continue
         if _REVIEW_FIX.search(body):
@@ -1006,13 +1068,20 @@ def evaluate(
                 f"a security review (`Security: pass`) for the listed path(s): {shown}")
     # Eligible = a non-author project member holding a verifying role (#647, §6.1). The
     # snapshot is frozen at the first verdict, so a peer going offline later cannot shrink it.
-    eligible_aliases = eligible_verifiers(eligible, authors)
+    canon_eligible: Dict[str, List[str]] = {}
+    for name, roles in (eligible or {}).items():
+        key = _canon(name, alias_map)
+        if key:
+            canon_eligible[key] = list(roles or [])
+    eligible_aliases = eligible_verifiers(canon_eligible, authors)
     if review == "merge" and qa == "pass" and not docs_only and review_by and qa_by:
-        same = review_by.lower() == qa_by.lower()
+        same = _canon(review_by, alias_map) == _canon(qa_by, alias_map)
         if same:
             declared = qa_standins_from_view(
-                view, head, authors=authors, pr_repo=pr_repo, pr_number=pr_number)
-            if qa_by.lower() not in declared:
+                view, head, authors=authors, pr_repo=pr_repo, pr_number=pr_number,
+                aliases=alias_map)
+            declared_canon = {_canon(name, alias_map) for name in declared}
+            if _canon(qa_by, alias_map) not in declared_canon:
                 # #541: a shared signer fails closed unless the transport declared the QA
                 # stand-in for this PR and head.
                 missing.append("a reviewer and a QA from different bots (or a transport "
@@ -1025,7 +1094,7 @@ def evaluate(
                 # merge line says so, so the admin can see the PR had only one checker.
                 single["single_verifier"] = True
                 single["who"] = review_by
-    if _authored_by(view, alias):
+    if _authored_by(view, alias, alias_map):
         missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
     hit = gov.matching_protected_paths(files, protected_paths)
     if hit:
@@ -1165,7 +1234,9 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
                 view = {**view, "files": complete}
     patches = reviewed_patches(view, cwd=cwd, env=env)
     head_full = str(view.get("headRefOid") or "")
-    eligible = (eligibility_from_view(view, head_full, authors=_authors(view))
+    aliases = load_aliases(env)
+    eligible = (eligibility_from_view(view, head_full, authors=_authors(view),
+                                      aliases=aliases)
                 or load_eligibility(env))
     single: Dict[str, Any] = {}
     missing = evaluate(
@@ -1181,6 +1252,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         single=single,
         security_paths=security_paths,
         docs_only=docs_only,
+        aliases=aliases,
     )
     if report is not None:
         full_head = str(view.get("headRefOid") or "")

@@ -47,6 +47,7 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -84,8 +85,33 @@ _SYSTEM_PROMPT_FLAGS = ("--system-prompt", "--system-prompt-file", "--append-sys
 #: ``adapter.extra_env`` can set another size (at least 100000) or ``auto``.
 COMPACT_WINDOW = "200000"
 
+#: #1083: the short text of the design reviewer subagent (one rulebook for PRs lives in the
+#: project's reviewer role).
+DESIGN_REVIEWER_PROMPT = """You are the swarm's design reviewer. Read the design or proposal on the issue and check it against the project's goals, acceptance criteria, existing architecture, edge cases, security and rollback. Post your findings as one signed comment on that issue (or return them to the caller when no issue is given), naming the design reference, each blocker/should-fix/nit with file or section, and your verdict line. Do not edit files, push, merge or write swarm control lines. Return at most about 1,500 characters: verdict, blockers and the comment link."""
+#: What the pr-reviewer prompt appends to the project's reviewer role text: how it gets the
+#: PR head into its own worktree and what it may return.
+PR_REVIEWER_WORKING_RULES = """
+
+REVIEW WORKING RULES (issue #1083):
+- Work only in this isolated worktree. You start from the default branch; run
+  `git fetch origin pull/<number>/head` (or `git fetch origin <branch>`) and
+  `git checkout --detach <head SHA>` so your checkout is the PR head, then
+  `git rev-parse HEAD` and confirm it matches the head SHA you were given.
+- Never read or edit the coordinator's or a developer's folder; work only in your own
+  worktree. Read the linked issue/approved design first. Do not take the coordinator's
+  opinion as evidence: check the diff, files and tests yourself.
+- You may post the signed verdict comment on the PR with `gh pr comment` (the existing
+  format: Head line, Design: line, Edge cases: line, Verdict: merge|fix-first on its own
+  line, then `— <alias>` alone on the last line). You may run read-only commands and tests.
+- You must not edit files, commit, push, merge, close or edit the PR, start another agent,
+  or write swarm control lines (ASSIGN:, LINK:, PHASE:, ROLE:, WAIT ...). These are
+  enforced by the tool allowlist and a PreToolUse hook, not only by this prompt.
+- Return at most about 1,500 characters to the coordinator: the verdict, the blockers, and
+  the link to your comment. Never return the diff, file contents or test output."""
+
 
 _rules_dir: Optional[str] = None
+_agents_dir: Optional[str] = None
 
 
 def rules_file(alias: str, rules: str) -> Path:
@@ -104,6 +130,118 @@ def rules_file(alias: str, rules: str) -> Path:
     if not path.is_file():
         path.write_text(rules, encoding="utf-8")
     return path
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace *path* with *text* through a fresh O_EXCL temp file and os.replace.
+
+    A planted symlink is replaced, never followed (#1083 security review); the cached
+    agents/hook files live in a private temp dir but a co-running process could try.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _current_cached(path: Path) -> Optional[str]:
+    """The cached file's text, or None when missing, a symlink, or unreadable."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def agents_file(alias: str, payload: str) -> Path:
+    """A cached file holding a ``--agents`` JSON definition, named by its hash."""
+    global _agents_dir
+    if _agents_dir is None or not os.path.isdir(_agents_dir):
+        _agents_dir = tempfile.mkdtemp(prefix="a2a-agents-")
+        atexit.register(shutil.rmtree, _agents_dir, True)
+    safe = "".join(c if c.isalnum() else "-" for c in alias.lower()) or "agent"
+    path = Path(_agents_dir) / f"{safe}-{rules_digest(payload)}.json"
+    if _current_cached(path) != payload:
+        _atomic_write_text(path, payload)                 # rewrite a tampered cached file
+    return path
+
+
+def _limits_hook_command(adapter: Any) -> str:
+    """The command Claude Code runs before the reviewer's tool calls (review_limits.py)."""
+    source_path = Path(__file__).resolve().parent.parent / "review_limits.py"
+    source = source_path.read_text(encoding="utf-8")
+    sandbox = getattr(adapter, "sandbox", None)
+    if sandbox is not None:
+        place = sandbox.write_home_file(".swarmly-review", "limits.py", source)
+        return f"python3 {shlex.quote(str(place))}"
+    global _agents_dir
+    if _agents_dir is None or not os.path.isdir(_agents_dir):
+        _agents_dir = tempfile.mkdtemp(prefix="a2a-agents-")
+        atexit.register(shutil.rmtree, _agents_dir, True)
+    py = Path(_agents_dir) / f"review-limits-{rules_digest(source)}.py"
+    if _current_cached(py) != source:
+        _atomic_write_text(py, source)                    # rewrite a tampered hook file
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(py))}"
+
+
+def _reviewer_agents(adapter: Any) -> Dict[str, Any]:
+    """The ``--agents`` definitions for the reviewer subagents (#1083)."""
+    settings = getattr(adapter, "review_settings", None)
+    enabled = bool(getattr(settings, "enabled", False))
+    if not enabled:
+        return {}
+    role_text = str(getattr(adapter, "reviewer_role_text", "") or "").strip()
+    if not role_text:
+        try:
+            from swarmly.telegram.roles import load_role
+            role_text = load_role("reviewer").prompt()
+        except Exception:                              # noqa: BLE001 - a prompt without the role
+            role_text = "You are the swarm's reviewer."
+    hook = {
+        "PreToolUse": [
+            {"matcher": "Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Agent|Task|"
+                        "SendMessage",
+             "hooks": [{"type": "command", "command": _limits_hook_command(adapter)}]},
+        ],
+    }
+    common: Dict[str, Any] = {
+        "tools": ["Read", "Grep", "Glob", "Bash"],
+        "disallowedTools": ["Edit", "Write", "NotebookEdit", "MultiEdit", "Agent", "Task",
+                            "SendMessage", "WebFetch", "WebSearch"],
+        "hooks": hook,
+        "isolation": "worktree",
+        "model": str(getattr(settings, "model", "") or "inherit"),
+    }
+    effort = str(getattr(settings, "effort", "") or "").strip()
+    if effort:
+        common["effort"] = effort
+    alias = str(getattr(adapter, "alias", "") or "reviewer").strip()
+    pr = dict(common)
+    pr.update({
+        "description": ("Independent reviewer for a pull request on this repo: reads the "
+                        "issue and whole diff, checks tests and edge cases, posts a signed "
+                        "verdict comment on the PR. Use for every PR review."),
+        "prompt": (role_text + PR_REVIEWER_WORKING_RULES
+                   + f"\n- Sign the verdict comment `— {alias}` alone on the last line."),
+    })
+    design = dict(common)
+    design.update({
+        "description": ("Independent reviewer of a design or proposal on an issue: checks "
+                        "it against goals, architecture and edge cases, posts signed findings "
+                        "on the issue. Use before a design is accepted."),
+        "prompt": (DESIGN_REVIEWER_PROMPT
+                   + f" Sign the comment `— {alias}` alone on the last line."),
+    })
+    return {"pr-reviewer": pr, "design-reviewer": design}
 
 
 #: A failure that only a new sign-in fixes: retrying the turn cannot help.
@@ -249,7 +387,29 @@ class ClaudeAdapter(SubprocessAdapter):
         # written at 10:14 was replaced by a NO_REPLY to a `find` that ended at 10:22). Long
         # commands run inside the turn instead. adapter.extra_env can still set it to 0.
         env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+        # #1083: a forked subagent would inherit the coordinator's conversation (and its
+        # opinion of the change); every review subagent starts fresh. Only when reviews are
+        # enabled: with the setting off nothing changes.
+        settings = getattr(self, "review_settings", None)
+        if settings is not None and getattr(settings, "enabled", False):
+            env.setdefault("CLAUDE_CODE_FORK_SUBAGENT", "0")
         return env
+
+    def add_turn_flags(self, argv: List[str], message: IncomingMessage) -> List[str]:
+        """Pass the reviewer subagents when claude reviews are enabled (#1083)."""
+        agents = _reviewer_agents(self)
+        if not agents or "--agents" in argv:
+            return argv
+        payload = json.dumps(agents, sort_keys=True)
+        if self.sandbox is not None:
+            safe = "".join(c if c.isalnum() else "-" for c in self.alias.lower()) or "agent"
+            place = self.sandbox.write_home_file(
+                ".swarmly-agents", f"{safe}-{rules_digest(payload)}.json", payload)
+        else:
+            place = str(agents_file(self.alias, payload))
+        flags = ["--agents", str(place)]
+        at = argv.index("--") if "--" in argv else len(argv) - 1
+        return argv[:at] + flags + argv[at:]
 
     def failure_summary(self, out: str, err: str, returncode: int) -> str:
         """Why a run that exited non-zero failed: the result object's own ``result`` text, not
@@ -276,7 +436,27 @@ class ClaudeAdapter(SubprocessAdapter):
         meta = {key: data[key] for key in ("session_id", "total_cost_usd", "num_turns")
                 if key in data}
         # Issue #125 / 6.2: the turn ledger wants the split token kinds, not just the money.
-        meta.update(usage_tokens(data))
+        if self._turn_review.get() and isinstance(data.get("modelUsage"), dict):
+            # Issue #1083: a review turn's subagent requests are counted in modelUsage and
+            # total_cost_usd, not in the main-loop ``usage``; report them as this turn's
+            # usage so the ledger shows the review's tokens and cost under ``reviewer``.
+            meta["review"] = True
+            summed: Dict[str, int] = {}
+            for entry in data["modelUsage"].values():
+                if not isinstance(entry, dict):
+                    continue
+                piece = usage_tokens({"usage": {
+                    key: entry[key] for key in (
+                        "inputTokens", "outputTokens", "cacheReadInputTokens",
+                        "cacheCreationInputTokens") if key in entry}})
+                for kind, value in piece.items():
+                    summed[kind] = summed.get(kind, 0) + value
+            if summed:
+                meta.update(summed)
+            else:
+                meta.update(usage_tokens(data))
+        else:
+            meta.update(usage_tokens(data))
         model = reported_model(data.get("modelUsage"))
         if model:
             meta["model"] = model                         # the online notice names it

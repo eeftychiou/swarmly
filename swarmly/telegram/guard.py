@@ -604,30 +604,38 @@ def _comment_records(real: str, args: Sequence[str], body: str, gate: Any) -> No
     named = gate.head_in_body(body, head)
     if not named:
         return                                  # not this head: nothing to freeze
-    authors = gate._authors(view)
     env = dict(os.environ)
-    if not gate.eligibility_from_view(view, named, authors=authors):
+    aliases = gate.load_aliases(env)
+    authors = {gate._canon(name, aliases) for name in gate._authors(view)}
+    if not gate.eligibility_from_view(view, named, authors=authors, aliases=aliases):
         bots = gate.load_eligibility(env)
         if bots:
             record = gate.eligibility_record(named, bots)
             _gh_run([real, *repo_args, "pr", "comment", pr, "--body", record])
-    _declare_qa_standin(real, pr, repo_args, body, gate, view, head, authors, env)
+    _declare_qa_standin(real, pr, repo_args, body, gate, view, head, authors, env,
+                        aliases)
 
 
 def _declare_qa_standin(real: str, pr: str, repo_args: Sequence[str], body: str,
                         gate: Any, view: Mapping[str, Any], head: str, authors: set,
-                        env: Mapping[str, str]) -> None:
+                        env: Mapping[str, str], aliases: Optional[Mapping[str, str]] = None) -> None:
     """Post the QA stand-in declaration on a QA pass when the transport declares one (#541)."""
     if gate.qa_statement(body) != "pass":
         return
     alias = str(env.get(ALIAS_ENV) or "").strip()
-    if not alias or alias.lower() in authors:
+    alias_canon = gate._canon(alias, aliases)
+    if not alias or alias_canon in authors:
         return                                  # a stand-in is never the PR author
     standins = gate.load_standins(env).get(alias.lower(), [])
     is_qa = any(str(row.get("role") or "").strip().lower() in gate.QA_ROLES
                 for row in standins)
-    verifiers = gate.eligible_verifiers(gate.load_eligibility(env), authors)
-    sole = alias.lower() in verifiers and len(verifiers) < 3
+    canon_eligible: Dict[str, List[str]] = {}
+    for name, roles in (gate.load_eligibility(env) or {}).items():
+        key = gate._canon(name, aliases)
+        if key:
+            canon_eligible[key] = list(roles or [])
+    verifiers = gate.eligible_verifiers(canon_eligible, authors)
+    sole = alias_canon in verifiers and len(verifiers) < 3
     if not (is_qa or sole):
         return
     repo_name, num = gate._pr_identity(
@@ -635,8 +643,9 @@ def _declare_qa_standin(real: str, pr: str, repo_args: Sequence[str], body: str,
         pr_number=int(pr) if pr.isdigit() else None)
     if not repo_name or num is None:
         return                                  # cannot bind it to repo#PR: fail closed
-    if alias.lower() in gate.qa_standins_from_view(
-            view, head, authors=authors, pr_repo=repo_name, pr_number=num):
+    declared = gate.qa_standins_from_view(
+        view, head, authors=authors, pr_repo=repo_name, pr_number=num, aliases=aliases)
+    if alias_canon in {gate._canon(name, aliases) for name in declared}:
         return                                  # already declared for this PR and head
     covers = sorted({str(row.get("frozen") or "").strip() for row in standins
                      if str(row.get("frozen") or "").strip()})
