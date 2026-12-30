@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
 from swarmly.state.telegram_store import Pinned, Posted, TelegramIO, TelegramStore
+from swarmly.telegram import bot_names
 from swarmly.telegram.group_pacer import PRIORITY_BULK, PRIORITY_HIGH
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -977,6 +978,7 @@ class StateLink:
             is_home_topic=is_home,
             thread_id=thread_id,
             effort_resolver=resolver if callable(resolver) else None,
+            agent_resolver=lambda name: bot_names.resolve(self.channel, name),
         )
 
     # -- admin approval of GitHub items (#967 / #970) -----------------------------------
@@ -4210,7 +4212,8 @@ class StateLink:
         try:
             if command == "link" and args:
                 if args[0].startswith("@"):
-                    said = ops.link_agent(topic, args[0].lstrip("@"), by)
+                    said = ops.link_agent(
+                        topic, bot_names.alias_of(self.channel, args[0]), by)
                 else:
                     lines, refused = parse_lines_with_refusals("LINK: " + " ".join(args))
                     if refused:
@@ -4265,7 +4268,8 @@ class StateLink:
                         or self.registry._repo(event.thread_id) or "")
                     said = "; ".join(ops.apply(topic, ready, by)) or "nothing to link"
             elif command == "unlink" and args:
-                said = ops.unlink_agent(topic, args[0].lstrip("@"), by)
+                said = ops.unlink_agent(
+                    topic, bot_names.alias_of(self.channel, args[0]), by)
             elif command == "phase" and len(args) == 2:
                 phase_line = PhaseLine(args[0], args[1].lower())
                 await self._ensure_inherited_approvals(

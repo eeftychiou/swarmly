@@ -33,6 +33,7 @@ def _channel(tmp: Path, alias: str, group: FakeGroup, *, role: str = "coordinato
             "repo": REPO, "topics": list(topics),
             "members": {alias: {"roles": [role]}},
         }},
+        peers={"DeepSeek": "DeepSeek_dd_bot"},
         workspace={"root": str(tmp)},
         fake_add_clone=False,
     )

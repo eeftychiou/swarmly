@@ -19,6 +19,7 @@ import uuid
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
+from swarmly.telegram import bot_names
 
 logger = logging.getLogger("swarmly.telegram.builds")
 
@@ -123,10 +124,9 @@ def _row_role(row: Dict[str, Any]) -> str:
     return str(row.get("role") or row.get("as") or "").strip().lower()
 
 
-def _role_of(agent: str, link: Dict[str, Any]) -> str:
-    want = _norm(agent)
+def _role_of(channel: Any, agent: str, link: Dict[str, Any]) -> str:
     for row in link.get("assignees") or ():
-        if isinstance(row, dict) and _norm(row.get("agent")) == want:
+        if isinstance(row, dict) and bot_names.same_bot(channel, row.get("agent"), agent):
             return _row_role(row)
     return ""
 
@@ -200,7 +200,7 @@ def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
                 if link.get("role") == "work"
                 and str(link.get("status") or "open") == "open"]
         mine = [_link_item(link) for link in work
-                if _role_of(me, link) == "developer"]
+                if _role_of(channel, me, link) == "developer"]
         mine = [item for item in mine if item is not None]
         if mine:
             candidates = list(dict.fromkeys(mine))
@@ -213,7 +213,7 @@ def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
             kinds = [str(link.get("role") or "") for link in matching]
             if "work" not in kinds:
                 continue                           # a tracking/reference item, not work
-            my_roles = {_role_of(me, link) for link in matching} - {""}
+            my_roles = {_role_of(channel, me, link) for link in matching} - {""}
             if my_roles and "developer" not in my_roles and not explicit_dev:
                 continue                           # this bot's part here is review/QA/design
         if (repo, number) not in kept:
@@ -372,35 +372,7 @@ def _wall_now(channel: Any) -> float:
 
 def _alias_for(channel: Any, name: str) -> str:
     """Resolve a handle/username to the bot's canonical alias (or return *name*)."""
-    raw = str(name or "").strip().lstrip("@")
-    if not raw:
-        return ""
-    state_link = getattr(channel, "state_link", None)
-    resolver = getattr(state_link, "agent_for_handle", None)
-    if callable(resolver):
-        try:
-            alias = resolver(raw)
-            if alias:
-                return str(alias)
-        except Exception:                          # noqa: BLE001 - try the config
-            pass
-    config = getattr(channel, "config", None)
-    fn = getattr(config, "peer_alias_for", None)
-    if callable(fn):
-        for candidate in (raw, raw.lower()):
-            try:
-                alias = fn(candidate)
-                if alias:
-                    return str(alias)
-            except Exception:                      # noqa: BLE001
-                pass
-    identity = getattr(config, "identity", None)
-    if identity is not None and _norm(raw) in {_norm(identity.alias), _norm(identity.name)}:
-        return str(identity.alias)
-    for alias, target in (getattr(config, "peers", {}) or {}).items():
-        if _norm(raw) in {_norm(alias), _norm(target)}:
-            return str(alias)
-    return raw
+    return bot_names.alias_of(channel, name)
 
 
 def _display_name(channel: Any, who: str) -> str:
@@ -571,7 +543,7 @@ def _frozen_or_offline(channel: Any, agent: str) -> bool:
     return False
 
 
-def _developers_for(store: Any, repo: str, number: int) -> Set[str]:
+def _developers_for(channel: Any, store: Any, repo: str, number: int) -> Set[str]:
     devs: Set[str] = set()
     for key in store.keys("topic/"):
         place = K.topic_of(key)
@@ -588,15 +560,14 @@ def _developers_for(store: Any, repo: str, number: int) -> Set[str]:
                 continue
             for row in link.get("assignees") or ():
                 if isinstance(row, dict) and _row_role(row) == "developer":
-                    devs.add(_norm(row.get("agent")))
+                    devs.add(_norm(_alias_for(channel, row.get("agent"))))
     return devs
 
 
-def _developer_elsewhere(store: Any, repo: str, number: int, me: str
+def _developer_elsewhere(channel: Any, store: Any, repo: str, number: int, me: str
                          ) -> Optional[Dict[str, Any]]:
     """The topic's developer of the item when it is another bot, as a record-like dict."""
     want = (repo.lower(), int(number))
-    mine = _norm(me)
     for key in store.keys("topic/"):
         place = K.topic_of(key)
         if place is None or place[1] is not None:
@@ -616,15 +587,17 @@ def _developer_elsewhere(store: Any, repo: str, number: int, me: str
                 if _row_role(row) != "developer":
                     continue
                 agent = str(row.get("agent") or "").strip()
-                if agent and _norm(agent) != mine:
+                if agent and not bot_names.same_bot(channel, agent, me):
                     return {"agent": agent, "chat": data.get("chat_id"),
                             "topic": place[0]}
     return None
 
 
-def _reassigned(store: Any, repo: str, number: int, old_owner: str, me: str) -> bool:
-    devs = _developers_for(store, repo, number)
-    return _norm(me) in devs and _norm(old_owner) not in devs
+def _reassigned(channel: Any, store: Any, repo: str, number: int, old_owner: str,
+                me: str) -> bool:
+    devs = _developers_for(channel, store, repo, number)
+    return _norm(_alias_for(channel, me)) in devs \
+        and _norm(_alias_for(channel, old_owner)) not in devs
 
 
 async def _tell_stop(channel: Any, rec: Dict[str, Any], repo: str, number: int, *,
@@ -814,8 +787,7 @@ async def _claim(channel: Any, event: Any, store: Any, repo: str, number: int, *
             return True, ""
         # Lost the compare-and-set (or a lower-position line arrived while confirming).
         if isinstance(cur, dict):
-            owner = _norm(cur.get("agent"))
-            if owner == _norm(me):
+            if bot_names.same_bot(channel, cur.get("agent"), me):
                 # Our own record won under another line position.
                 return True, ""
             return False, block_line(channel, repo, number, rec=cur, prs=prs)
@@ -830,7 +802,6 @@ async def _claim(channel: Any, event: Any, store: Any, repo: str, number: int, *
 async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: int
                      ) -> Tuple[bool, str]:
     me = str(channel.config.identity.alias or "")
-    me_norm = _norm(me)
     key = K.build(repo, number)
     from swarmly.state import approvals as approvals_mod
     try:
@@ -857,22 +828,21 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
         return False, block_line(channel, repo, number,
                                  rec=rec if isinstance(rec, dict) else None,
                                  prs=blocking)
-    if isinstance(rec, dict) and _norm(rec.get("agent")) == me_norm and same_topic:
+    if isinstance(rec, dict) and bot_names.same_bot(channel, rec.get("agent"), me) and same_topic:
         return True, ""
     if isinstance(rec, dict):
-        owner = _norm(rec.get("agent"))
-        if owner == me_norm:
+        if bot_names.same_bot(channel, rec.get("agent"), me):
             if any(_is_me(pr_author(pr, channel, fallback=rec.get("agent")), channel)
                    for pr in prs):
                 return True, ""                    # fixes by the PR's own author
             return False, block_line(channel, repo, number, rec=rec, prs=prs, same_bot=True)
         if _frozen_or_offline(channel, str(rec.get("agent") or "")):
             return await _guarded_claim(channel, event, store, repo, number, prs=prs)
-        if _reassigned(store, repo, number, str(rec.get("agent") or ""), me):
+        if _reassigned(channel, store, repo, number, str(rec.get("agent") or ""), me):
             await _tell_stop(channel, rec, repo, number, new_agent=me)
             return await _guarded_claim(channel, event, store, repo, number, prs=prs)
         return False, block_line(channel, repo, number, rec=rec, prs=prs)
-    other = _developer_elsewhere(store, repo, number, me)
+    other = _developer_elsewhere(channel, store, repo, number, me)
     if other is not None:
         return False, block_line(channel, repo, number, rec=other, prs=prs)
     return await _guarded_claim(channel, event, store, repo, number, prs=prs)
@@ -925,7 +895,7 @@ def sync_turns(channel: Any) -> int:
     store = getattr(link, "store", None)
     if store is None or not getattr(store, "ready", False):
         return 0
-    me = _norm(channel.config.identity.alias)
+    me = channel.config.identity.alias
     stopped = 0
     for task, items in list(mapping.items()):
         if task.done():
@@ -933,7 +903,8 @@ def sync_turns(channel: Any) -> int:
             continue
         for repo, number in items:
             rec = store.read(K.build(repo, number))
-            if not isinstance(rec, dict) or _norm(rec.get("agent")) != me:
+            if not isinstance(rec, dict) \
+                    or not bot_names.same_bot(channel, rec.get("agent"), me):
                 channel._stopping_turns.add(task)
                 task.cancel()
                 stopped += 1
@@ -985,7 +956,7 @@ async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
             if not isinstance(rec, dict):
                 continue
             new_agent = _alias_for(channel, str(line.agent or ""))
-            if _norm(rec.get("agent")) == _norm(new_agent):
+            if bot_names.same_bot(channel, rec.get("agent"), new_agent):
                 continue
             await _tell_stop(channel, rec, item[0], item[1], new_agent=new_agent)
             value = {
@@ -1036,7 +1007,6 @@ async def hand_back(channel: Any, store: Any, *, agent: str, chat_id: Any,
                     thread_id: Optional[int], reason: str = "handed back") -> int:
     """A bot was unlinked/removed: end its build records here, tell it to stop, stop its turn."""
     ended = 0
-    want = _norm(agent)
     topic_items: Set[Tuple[str, int]] = set()
     if thread_id is not None:
         data = store.read(K.topic(int(thread_id))) or {}
@@ -1050,7 +1020,8 @@ async def hand_back(channel: Any, store: Any, *, agent: str, chat_id: Any,
         if parsed is None:
             continue
         rec = store.read(key)
-        if not isinstance(rec, dict) or _norm(rec.get("agent")) != want:
+        if not isinstance(rec, dict) \
+                or not bot_names.same_bot(channel, rec.get("agent"), agent):
             continue
         same_topic = rec.get("topic") == (int(thread_id) if thread_id is not None else None)
         if not same_topic and parsed not in topic_items:

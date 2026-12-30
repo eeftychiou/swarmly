@@ -243,7 +243,7 @@ class AssignmentEffortTests(EffortCase):
             await self.seed_profile(store, "Codex", default_effort="high")
             await self.assign_lines(
                 "ASSIGN: @CodexBot #203 as developer", message_id=21)
-            codex_row = self.assignee(store, 203, "CodexBot")
+            codex_row = self.assignee(store, 203, "Codex")
             self.assertEqual(codex_row.get("effort"), "medium", codex_row)
 
         run(go())

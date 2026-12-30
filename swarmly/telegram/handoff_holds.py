@@ -17,7 +17,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
-from swarmly.telegram import builds
+from swarmly.telegram import bot_names, builds
 from swarmly.telegram.handoff_split import handoff_blocks_indexed
 
 logger = logging.getLogger("swarmly.telegram.handoff_holds")
@@ -364,7 +364,7 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
         rec = store.read(key)
         if not isinstance(rec, dict):
             continue
-        owner = _norm(rec.get("agent"))
+        owner = _norm(builds._alias_for(channel, str(rec.get("agent") or "")))
         if owner not in targets:
             continue
         label = _label(entry)
@@ -395,8 +395,7 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
             return False
     except Exception:                              # noqa: BLE001 - unknown is not ready
         return False
-    names = {_norm(record.get("peer")), _norm(record.get("handle"))}
-    names.discard("")
+    names = [name for name in (record.get("peer"), record.get("handle")) if _norm(name)]
     for key in store.keys("topic/"):
         place = K.topic_of(key)
         if place is None or place[1] is not None:
@@ -418,7 +417,8 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
             if builds._link_item(link) != (repo, int(number)):
                 continue
             for row in link.get("assignees") or ():
-                if isinstance(row, dict) and _norm(row.get("agent")) in names:
+                if isinstance(row, dict) and any(
+                        bot_names.same_bot(channel, row.get("agent"), name) for name in names):
                     return True
     return False
 

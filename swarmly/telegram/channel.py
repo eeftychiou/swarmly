@@ -77,6 +77,7 @@ from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPL
                                      effort_problem, model_problem, owed_setting_problem,
                                      parallel_problem, scratch_days_problem,
                                      stall_seconds_problem)
+from swarmly.telegram import bot_names
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram import topics_button as topics_btn
@@ -3314,12 +3315,7 @@ class AgentChannel:
             for row in link.get("assignees") or ():
                 if not isinstance(row, dict):
                     continue
-                try:
-                    owner = K.norm(builds_mod._alias_for(
-                        self, str(row.get("agent") or "")))
-                except Exception:                  # noqa: BLE001
-                    owner = K.norm(row.get("agent"))
-                if owner != me:
+                if not bot_names.same_bot(self, row.get("agent"), me):
                     continue
                 if str(row.get("as") or row.get("role") or "").strip().lower() \
                         != "developer":
@@ -3358,7 +3354,8 @@ class AgentChannel:
             for bkey in store.keys(K.BUILD_PREFIX):
                 parsed = K.build_of(bkey)
                 rec = store.read(bkey) or {}
-                if not isinstance(rec, dict) or K.norm(rec.get("agent")) != me:
+                if not isinstance(rec, dict) \
+                        or not bot_names.same_bot(self, rec.get("agent"), me):
                     continue
                 if rec.get("topic") != int(event.thread_id) or parsed is None:
                     continue
@@ -33368,8 +33365,7 @@ class AgentChannel:
                     continue
                 plan_agent = str(planned.get("agent") or "").strip()
                 plan_role = str(planned.get("role") or "developer").strip().lower()
-                if plan_agent and builds_mod._norm(plan_agent) \
-                        != builds_mod._norm(wanted_agent):
+                if plan_agent and not bot_names.same_bot(self, plan_agent, wanted_agent):
                     return (f"the accepted plan names {plan_agent} as developer for "
                             f"#{want[1]}; send a changed PLAN line first")
                 if plan_role and plan_role != wanted_role:

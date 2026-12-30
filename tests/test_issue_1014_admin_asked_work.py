@@ -117,7 +117,8 @@ async def make_env(tmp: str, *, topic: int = TOPIC, repo: str = REPO,
     group = FakeGroup(clock)
     channel = _make_store_channel(
         tmp_dir=Path(tmp), alias=alias, bot_name="Claude_obot",
-        role="coordinator", group=group, peers=peers,
+        role="coordinator", group=group,
+        peers=peers if peers is not None else {"DeepSeek": "DeepSeek_dd_bot"},
         projects={"app": {"repo": repo, "topics": [topic],
                           "members": {alias: {"roles": ["coordinator"]}}}},
         workspace={"root": tmp},

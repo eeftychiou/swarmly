@@ -39,7 +39,7 @@ def _small_channel(tmp: str, *, alias: str = "Claudebot",
         bot_name=bot_name,
         role="coordinator",
         group=group,
-        peers=peers,
+        peers=peers if peers is not None else {"DeepSeek": "DeepSeek_dd_bot"},
         projects={
             "app": {
                 "repo": REPO,
