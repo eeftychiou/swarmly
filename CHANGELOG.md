@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A bot no longer refuses the work it was just assigned.** The registry kept an assignee
+  as the `ASSIGN:` line spelled it, often the Telegram handle, and the start check compared
+  that text with the bot's alias, so a bot answered "not started: <itself> is already
+  building it". `ASSIGN:` now stores the bot's alias, and every comparison of two bot names
+  goes through one shared function (`swarmly/telegram/bot_names.py`) that resolves both
+  aliases and handles; records that already hold a handle keep working, and assigning the
+  bot again rewrites the record to its alias. An `ASSIGN:` for a name that is no known bot,
+  or that fits more than one, is refused with the reason. (#1082)
 - **git works in a dsh turn with a role.** dsh's shell drops every `GIT_CONFIG_KEY_<n>` (its
   filter matches `KEY`) but keeps `GIT_CONFIG_COUNT`, so with the role guard's
   `core.hooksPath` every git command there failed with "missing config key

@@ -36,7 +36,8 @@ class RegistryOps:
                  duplicate_owner: Optional[Callable[[str], Optional[int]]] = None,
                  is_home_topic: Optional[Callable[[int], bool]] = None,
                  thread_id: Optional[int] = None,
-                 effort_resolver: Optional[Callable[[int, str, str], Tuple[str, str]]] = None
+                 effort_resolver: Optional[Callable[[int, str, str], Tuple[str, str]]] = None,
+                 config: Any = None,
                  ) -> None:
         self.store = store
         self.home = int(home)
@@ -46,6 +47,7 @@ class RegistryOps:
         self._is_home_topic = is_home_topic
         self.thread_id = thread_id
         self.effort_resolver = effort_resolver
+        self.config = config
 
     def is_home(self, thread_id: int) -> bool:
         """Whether *thread_id* is its project's home topic (#983): no work happens there."""
@@ -226,30 +228,10 @@ class RegistryOps:
             raise ValueError(f"{link.id} is a {link.role} link, not a work item")
         return link
 
-    def _same_agent(self, one: str, other: str) -> bool:
-        """Whether two agent names are the same bot: equal, or both published as the alias
-        or handle of one profile (never a merely shared name)."""
-        mine = K.norm(one).lstrip("@")
-        theirs = K.norm(other).lstrip("@")
-        if not mine or not theirs:
-            return False
-        if mine == theirs:
-            return True
-        try:
-            keys = list(self.store.keys("agent/"))
-        except Exception:                          # noqa: BLE001 - no profiles, no alias
-            return False
-        for key in keys:
-            if not str(key).endswith("/profile"):
-                continue
-            rec = self.store.read(key)
-            if not isinstance(rec, dict):
-                continue
-            names = {K.norm(rec.get("alias") or "").lstrip("@"),
-                     K.norm(rec.get("handle") or "").lstrip("@")} - {""}
-            if mine in names and theirs in names:
-                return True
-        return False
+    def _same_agent(self, one: Any, other: Any) -> bool:
+        """#1082: one shared comparison for aliases and handles."""
+        from swarmly.telegram.bot_names import same_bot
+        return same_bot(one, other, store=self.store, config=self.config)
 
     def _plan_effort(self, thread_id: Optional[int], link: Link,
                      agent: str) -> str:
@@ -332,14 +314,18 @@ class RegistryOps:
                 "assignments are refused in the home topic; route the issue to a work topic")
         link = self._work(topic, line.ref)
         self._require_link_approval(link)
-        agent = line.agent.lstrip("@")
+        from swarmly.telegram.bot_names import resolve_bot
+        resolved = resolve_bot(line.agent, store=self.store, config=self.config)
+        if not resolved.ok:
+            raise ValueError(resolved.reason)
+        agent = resolved.alias
         requested = str(getattr(line, "effort", "") or "").strip().lower()
         if requested and line.role != "developer":
             raise ValueError("effort applies only to a developer assignment")
         if line.role == "developer":
             taken = next((a for a in link.assignees
                           if a.role == "developer"
-                          and K.norm(a.agent) != K.norm(agent)), None)
+                          and not self._same_agent(a.agent, agent)), None)
             if taken is not None:
                 raise ValueError(
                     f"{link.title or link.ref} already has a developer "
@@ -347,7 +333,7 @@ class RegistryOps:
         stamp = self._stamp()
         before = [a.agent for a in link.assignees]
         existing = next((a for a in link.assignees
-                         if K.norm(a.agent) == K.norm(agent) and a.role == line.role),
+                         if self._same_agent(a.agent, agent) and a.role == line.role),
                         None)
         wanted = requested
         if line.role == "developer" and not wanted:
@@ -360,6 +346,8 @@ class RegistryOps:
         effort, note = "", ""
         if wanted:
             effort, note = self._resolve_effort(agent, wanted)
+        if existing is not None and existing.agent != agent:
+            existing.agent = agent                     # a record stored with the handle (#1082)
         if existing is None:
             link.assignees.append(Assignment(
                 agent=agent, role=line.role, assigned_by=by, assigned_at=stamp,
@@ -416,9 +404,21 @@ class RegistryOps:
         return f"{link.id} {phase}" + (f" — {link.blocked_on}" if phase == "blocked"
                                         and link.blocked_on else "")
 
+    def _agent_key(self, topic: Topic, alias: str) -> Optional[str]:
+        """The topic's own key for a bot: its alias, or the handle an old record holds."""
+        exact = next((a for a in topic.agents if K.norm(a) == K.norm(alias)), None)
+        if exact is not None:
+            return exact
+        return next((a for a in topic.agents if self._same_agent(a, alias)), None)
+
     def link_agent(self, topic: Topic, alias: str, by: str, *, role: str = "") -> str:
         """Link an agent to the topic, with a binding from its published profile."""
-        key = next((a for a in topic.agents if K.norm(a) == K.norm(alias)), None)
+        from swarmly.telegram.bot_names import resolve_bot
+        known = resolve_bot(alias, store=self.store, config=self.config)
+        if known.ambiguous:
+            raise ValueError(known.reason)
+        alias = known.alias if known.ok else str(alias or "").strip().lstrip("@")
+        key = self._agent_key(topic, alias)
         profile = self.store.read(K.agent(alias, "profile")) or {}
         if key is not None:
             binding = topic.agents[key]
@@ -439,16 +439,23 @@ class RegistryOps:
         return f"{alias} linked"
 
     def unlink_agent(self, topic: Topic, alias: str, by: str) -> str:
-        key = next((a for a in topic.agents if K.norm(a) == K.norm(alias)), None)
+        from swarmly.telegram.bot_names import resolve_bot
+        known = resolve_bot(alias, store=self.store, config=self.config)
+        if known.ambiguous:
+            raise ValueError(known.reason)
+        alias = known.alias if known.ok else str(alias or "").strip().lstrip("@")
+        key = self._agent_key(topic, alias)
         if key is None:
             return f"{alias} was not linked"
         if topic.agents[key].role == "coordinator":
             raise ValueError("the coordinator follows the lease; it is not unlinked")
         topic.history.append(Change(at=self._stamp(), field="role",
                                     old=topic.agents[key].role, to="unlinked", by=by, agent=key))
-        del topic.agents[key]
+        for name in [a for a in topic.agents if self._same_agent(a, alias)]:
+            del topic.agents[name]
         for link in topic.links:
-            link.assignees = [a for a in link.assignees if K.norm(a.agent) != K.norm(alias)]
+            link.assignees = [a for a in link.assignees
+                              if not self._same_agent(a.agent, alias)]
         return f"{alias} unlinked"
 
     @staticmethod

@@ -977,6 +977,7 @@ class StateLink:
             is_home_topic=is_home,
             thread_id=thread_id,
             effort_resolver=resolver if callable(resolver) else None,
+            config=getattr(self.channel, "config", None),
         )
 
     # -- admin approval of GitHub items (#967 / #970) -----------------------------------
@@ -1686,18 +1687,14 @@ class StateLink:
         return str(handle or "").strip().lstrip("@").lower()
 
     def agent_for_handle(self, handle: str) -> Optional[str]:
-        """The alias an agent publishes in its profile, found by its Telegram handle; else
-        this bot's peers alias for it. Each bot names its peers its own way, so a link is
-        keyed by the agent's own alias (the profile's), never a peer's spelling (review).
-        A handle published by more than one profile is ambiguous and resolves to None."""
-        aliases = self._profile_aliases_for_handle(handle)
-        if len(aliases) > 1:
-            return None
-        if aliases:
-            return next(iter(aliases.values()))
-        bare = self._bare(handle)
-        fn = getattr(getattr(self.channel, "config", None), "peer_alias_for", None)
-        return fn(bare) if bare and callable(fn) else None
+        """The canonical alias for a bot's handle or alias, or None if unknown/ambiguous.
+
+        Uses the one shared resolver (#1082): published profiles first, then this bot's
+        configured identity and peers, then a configured peer lookup hook."""
+        from swarmly.telegram.bot_names import resolve_bot
+        resolved = resolve_bot(handle, store=self.store,
+                               config=getattr(self.channel, "config", None))
+        return resolved.alias if resolved.ok else None
 
     def _handles_of(self, alias: str) -> Set[str]:
         """The names an agent goes by, for comparing: its alias and its handle."""

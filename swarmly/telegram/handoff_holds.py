@@ -40,32 +40,14 @@ def _wall(channel: Any) -> float:
 
 
 def peer_alias(channel: Any, handle: str) -> str:
-    """The configured alias for a hand-off handle, else the handle itself."""
+    """The canonical alias for a hand-off handle, else the handle itself."""
+    from swarmly.telegram.bot_names import canonical_alias
     raw = str(handle or "").strip().lstrip("@")
-    want = _norm(raw)
-    if not want:
+    if not raw:
         return ""
-    for alias, target in (getattr(channel.config, "peers", {}) or {}).items():
-        if want in {_norm(alias), _norm(target)}:
-            return str(alias)
-    fn = getattr(channel.config, "peer_alias_for", None)
-    if callable(fn):
-        try:
-            alias = fn(raw)
-            if alias:
-                return str(alias)
-        except Exception:                          # noqa: BLE001
-            pass
-    state_link = getattr(channel, "state_link", None)
-    resolver = getattr(state_link, "agent_for_handle", None)
-    if callable(resolver):
-        try:
-            alias = resolver(raw)
-            if alias:
-                return str(alias)
-        except Exception:                          # noqa: BLE001
-            pass
-    return raw
+    store = getattr(getattr(channel, "state_link", None), "store", None)
+    return canonical_alias(raw, store=store,
+                           config=getattr(channel, "config", None))
 
 
 def _handle_for(channel: Any, alias: str) -> str:
@@ -195,12 +177,15 @@ def _label(entry: Dict[str, Any]) -> str:
     return str(entry.get("ref") or "the item")
 
 
-def _peer_matches(peer: str, handle: str, entry: Dict[str, Any]) -> bool:
+def _peer_matches(channel: Any, store: Any, peer: str, handle: str,
+                  entry: Dict[str, Any]) -> bool:
     agent = str(entry.get("agent") or "")
     if not agent:
         return False
-    names = {_norm(peer), _norm(handle)}
-    return bool(names & {agent})
+    from swarmly.telegram.bot_names import same_bot
+    config = getattr(channel, "config", None)
+    return any(same_bot(agent, name, store=store, config=config)
+               for name in (peer, handle) if str(name or "").strip())
 
 
 def tombstone_trusted(channel: Any, store: Any, alias: str, hold_id: str) -> bool:
@@ -304,7 +289,8 @@ async def after_reply(channel: Any, event: Any, text: str,
         match = next((entry for entry in entries if _entry_matches(entry, refs)), None)
         if match is None:
             match = next((entry for entry in entries
-                          if not refs and _peer_matches(peer, handle, entry)), None)
+                          if not refs and _peer_matches(channel, store, peer, handle, entry)),
+                         None)
         if match is None:
             continue
         held.append({"handle": handle, "peer": peer, "block": block,
@@ -352,6 +338,8 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
             targets.add(str(entry["agent"]))
     if not targets:
         return
+    from swarmly.telegram.bot_names import same_bot
+    config = getattr(channel, "config", None)
     seen: Set[Tuple[str, int]] = set()
     for entry in entries:
         repo = str(entry.get("repo") or "").lower()
@@ -364,8 +352,9 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
         rec = store.read(key)
         if not isinstance(rec, dict):
             continue
-        owner = _norm(rec.get("agent"))
-        if owner not in targets:
+        owner = rec.get("agent")
+        if not any(same_bot(owner, target, store=store, config=config)
+                   for target in targets):
             continue
         label = _label(entry)
         reason = str(entry.get("reason") or "line refused")
@@ -395,8 +384,10 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
             return False
     except Exception:                              # noqa: BLE001 - unknown is not ready
         return False
-    names = {_norm(record.get("peer")), _norm(record.get("handle"))}
-    names.discard("")
+    from swarmly.telegram.bot_names import same_bot
+    config = getattr(channel, "config", None)
+    names = [name for name in (record.get("peer"), record.get("handle"))
+             if str(name or "").strip()]
     for key in store.keys("topic/"):
         place = K.topic_of(key)
         if place is None or place[1] is not None:
@@ -418,14 +409,20 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
             if builds._link_item(link) != (repo, int(number)):
                 continue
             for row in link.get("assignees") or ():
-                if isinstance(row, dict) and _norm(row.get("agent")) in names:
+                if not isinstance(row, dict):
+                    continue
+                agent = row.get("agent")
+                if any(same_bot(agent, name, store=store, config=config)
+                       for name in names):
                     return True
     return False
 
 
 def _may_deliver(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
     """Only the bot that authored the hold (its key owner) may post and delete it."""
-    return _norm(channel.config.identity.alias) == _norm(record.get("by"))
+    from swarmly.telegram.bot_names import same_bot
+    return same_bot(channel.config.identity.alias, record.get("by"), store=store,
+                    config=getattr(channel, "config", None))
 
 
 async def deliver_ready(channel: Any, store: Any) -> int:
