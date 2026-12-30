@@ -12,6 +12,7 @@ developer hands it back, and on a reassignment.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -27,12 +28,71 @@ _REPO_HASH = re.compile(r"(?<![\w/.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,7}
 _BARE = re.compile(r"(?<![\w/])#(\d{1,7})\b")
 _PR_BRANCH = re.compile(r"(?:^|/)(\d{1,7})(?:-|_|$)")
 _PR_URL = re.compile(r"https?://github\.com/[^/\s]+/[^/\s]+/pull/(\d+)", re.I)
-_NONBUILD = re.compile(
-    r"(?i)\b(re-?review|review(?:s|ed|ing)?|qa|qa-tester|design|architect|research|audit|"
-    r"verify|test(?:ing)?|look at|comment on)\b")
-_BUILD = re.compile(
-    r"(?i)\b(build|builds|implement(?:s|ed|ing)?|fix(?:es|ed|ing)?|code|coding|patch|"
-    r"develop(?:s|ed|ing)?|work on|take|start|open (?:a )?pr|pull request|ship|push)\b")
+_HANDLE = re.compile(r"@([A-Za-z0-9_]+)")
+_START_REFUSAL = re.compile(r"\bnot started:\s")
+
+#: The request actions of each role, as worded in swarm messages (#1079). The bot's role in
+#: the request decides whether the build check runs: a review/QA/security/design ask is not
+#: a build whatever status words ("fixed", "the fix moves") sit around it.
+_REVIEW_VERB = (
+    r"(?:re-?(?:review|test|check|verify|run|audit)(?:s|ing)?|review(?:s|ing)?|"
+    r"code[- ]review|pr[- ]review|validate|validation|sign[ -]?off|"
+    r"qa(?:[- ]tester)?|run qa|do qa|quality assurance|security(?:[- ]review|[- ]reviewer)?|"
+    r"audit(?:s|ing)?|verify|verification|test(?:s|ing)?|check(?:s|ing)?|"
+    r"inspect(?:s|ing)?|assess(?:es|ing)?|evaluate|critique|design(?:s|ing)?|"
+    r"architect(?:ure)?|research|look at|look into|take a look(?: at)?|comment on)")
+#: Build request verbs are not their past-tense status forms (#1079): "findings are fixed"
+#: or "fixed and pushed" describe state, not an ask to build.
+_BUILD_VERB = (
+    r"(?:build(?:s|ing)?|implement(?:s|ing)?|fix(?:es|ing)?|code|coding|"
+    r"patch(?:es|ing)?|develop(?:s|ing)?|work on|"
+    r"open (?:a |the )?(?:pr|pull request)|create (?:a |the )?(?:pr|pull request)|"
+    r"push(?:es|ing)?|ship(?:s|ping)?|refactor(?:s|ing)?|debug(?:s|ging)?|"
+    r"writ(?:e|es|ing)|change(?:s|ing)?|edit(?:s|ing)?|update(?:s|ing)?|"
+    r"resolve(?:s|ing)?|take(?! a look)|start(?:s|ing)?|make the change)")
+#: A verb followed by a status word ("fix moves", "review is in") is a state, not an ask.
+_STATUS_AFTER = (
+    r"(?!\s+(?:is|are|was|were|has|have|had|will|would|can|could|should|may|might|must|"
+    r"done|pending|needed|ready|in|passed|failed|moves?|landed|merged|complete|completed|"
+    r"green|red|remaining)\b)")
+_REVIEW_START = re.compile(r"(?i)^" + _REVIEW_VERB + _STATUS_AFTER)
+_BUILD_START = re.compile(r"(?i)^" + _BUILD_VERB + _STATUS_AFTER)
+_TRIGGERED = re.compile(
+    r"(?i)\b(?:i need you to|we need you to|you need to|asking you to|asked you to|"
+    r"ask you to|need you to|would you|will you|could you|can you|go ahead and|"
+    r"help me|your job is to|please|kindly|mind|you to)\s+(?P<verb>"
+    + _REVIEW_VERB + r"|" + _BUILD_VERB + r")(?![a-z])")
+_REVIEW_FULL = re.compile(r"(?i)^" + _REVIEW_VERB + r"$")
+_AS_REVIEW = re.compile(
+    r"(?i)\bas\s+(?:the\s+|a\s+)?(?:reviewer|re-?review(?:er)?|qa(?:[- ]tester)?|"
+    r"security[- ]reviewer|architect|designer)\b")
+_AS_DEVELOPER = re.compile(r"(?i)\bas\s+(?:the\s+|a\s+)?developer\b")
+_REVIEW_PHRASE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:ready|up|good|done) for (?:a |the )?(?:re-?review|review|qa|security review|design)\b"
+    r"|\b(?:needs?|wants?|awaiting|for) (?:a |the |your )?"
+    r"(?:re-?review|review|qa|security review|design)\b"
+    r"|\byour (?:re-?review|review|qa|security review|design|verdict)\b"
+    r"|\b(?:re-?review|review|qa|security review|design) "
+    r"(?:needed|requested|pending|request)\b"
+    r"|\b(?:needs?|wants?) your (?:re-?review|review|qa|security review|design)\b"
+    r")")
+_REVIEW_ANY = re.compile(r"(?i)(?<![a-z])" + _REVIEW_VERB + r"(?![a-z])")
+_BUILD_ANY = re.compile(r"(?i)(?<![a-z])" + _BUILD_VERB + r"(?![a-z])")
+_LEAD_PART = re.compile(
+    r"(?i)^(?:"
+    r"[\s:;,.()\[\]\-\u2013\u2014\u2022*]+"
+    r"|@\w+[:,]?"
+    r"|\[[^\]\n]{1,40}\]"
+    r"|(?:start|begin|continue|proceed with|go ahead with|do|run|perform|carry out|give)"
+    r"\s+(?:the\s+|a\s+|an\s+)?(?=(?:re-?review(?:ing)?|(?:code|pr|security|"
+    r"pull[- ]request)[- ]review(?:ing)?|review(?:ing)?|qa|security|design|testing|"
+    r"verification|audit|test)\b)"
+    r"|(?:please|kindly|ok|okay|so|now|also|then|and|just|hi|hey|"
+    r"i need you to|we need you to|you need to|you should|you must|"
+    r"can you|could you|would you|will you|mind|go ahead and|help)(?=[\s,:]|$)"
+    r")")
+_CLAUSE_SPLIT = re.compile(r"(?<=[.!?])\s+|\s*[;\n]\s*|\s+[\u2014\u2013]\s+|\s+-\s+")
 def _norm(name: Any) -> str:
     return K.norm(str(name or "").strip().lstrip("@"))
 
@@ -169,18 +229,129 @@ def _resolve_ref(ref: str, links: List[Dict[str, Any]], default_repo: str
     return None
 
 
-def _is_nonbuild(text: str) -> bool:
+def _names_for(channel: Any) -> Tuple[List[str], List[str]]:
+    """This bot's names (alias/name/username) and every known bot name in the swarm."""
+    identity = channel.config.identity
+    mine: List[str] = []
+    for name in (identity.alias, identity.name, identity.username):
+        raw = str(name or "").strip().lstrip("@")
+        if raw and raw.lower() not in {one.lower() for one in mine}:
+            mine.append(raw)
+    known = list(mine)
+    for alias, target in (getattr(channel.config, "peers", {}) or {}).items():
+        for name in (alias, target):
+            raw = str(name or "").strip().lstrip("@")
+            if raw and raw.lower() not in {one.lower() for one in known}:
+                known.append(raw)
+    return mine, known
+
+
+def _addressed_text(channel: Any, text: str) -> str:
+    """Only the part of *text* addressed to this bot (#1079).
+
+    A multi-recipient message carries other bots' asks; their words decide their work, never
+    this bot's role. A message that names only this bot keeps its own words from its handle.
+    """
     body = str(text or "")
-    return bool(_NONBUILD.search(body)) and not _BUILD.search(body)
+    mine, known = _names_for(channel)
+    mine_l = {name.lower() for name in mine}
+    known_l = {name.lower() for name in known}
+    matches = [(m.start(), m.end(), m.group(1).lower())
+               for m in _HANDLE.finditer(body)]
+    my_matches = [m for m in matches if m[2] in mine_l]
+    if not my_matches:
+        names = "|".join(re.escape(name) for name in sorted(mine, key=len, reverse=True))
+        own = re.match(rf"(?i)^\s*(?:\[[^\]\n]{{1,40}}\]\s*)?(?:{names})\s*[:,]\s*",
+                       body) if names else None
+        return body[own.end():].strip() if own is not None else body
+    other_matches = [m for m in matches if m[2] in known_l and m[2] not in mine_l]
+    if not other_matches:
+        return body[my_matches[0][0]:].strip()
+    pieces: List[str] = []
+    from swarmly.telegram.handoff_split import handoff_blocks
+    for handle, block in handoff_blocks(body):
+        if handle.lower() in mine_l:
+            pieces.append(block)
+    for line in body.splitlines():
+        spots = [(m.start(), m.end(), m.group(1).lower())
+                 for m in _HANDLE.finditer(line)
+                 if m.group(1).lower() in known_l]
+        if not any(name in mine_l for _s, _e, name in spots):
+            continue
+        for idx, (start, _end, name) in enumerate(spots):
+            if name not in mine_l:
+                continue
+            stop = spots[idx + 1][0] if idx + 1 < len(spots) else len(line)
+            pieces.append(line[start:stop].strip())
+    joined = "\n".join(piece for piece in pieces if piece).strip()
+    return joined or body
+
+
+def _strip_request_lead(text: str) -> str:
+    body = str(text or "").strip()
+    while body:
+        match = _LEAD_PART.match(body)
+        if match is None or match.end() == 0:
+            break
+        body = body[match.end():].lstrip()
+    return body
+
+
+def _classify_request(text: str) -> str:
+    """The role *text* asks of the bot: "review", "build", or "unclear".
+
+    The first clause with a request action decides. An action is a verb at the clause's start
+    (after a handle/politeness prefix) or after a request trigger ("please", "can you", ...).
+    Words elsewhere are context, not the role: "check that findings are fixed" is review work.
+    """
+    mine = str(text or "")
+    for clause in _CLAUSE_SPLIT.split(mine):
+        head = _strip_request_lead(clause)
+        if not head:
+            continue
+        if _REVIEW_START.match(head):
+            return "review"
+        if _BUILD_START.match(head):
+            return "build"
+        match = _TRIGGERED.search(head)
+        if match is not None:
+            verb = match.group("verb")
+            return "review" if _REVIEW_FULL.match(verb) else "build"
+    if _AS_REVIEW.search(mine):
+        return "review"
+    if _AS_DEVELOPER.search(mine):
+        return "build"
+    if _REVIEW_PHRASE.search(mine):
+        return "review"
+    if _REVIEW_ANY.search(mine) and not _BUILD_ANY.search(mine):
+        return "review"
+    return "unclear"
+
+
+def request_role(channel: Any, text: str) -> str:
+    """This bot's role in the request: explicit ASSIGN role, else its addressed ask."""
+    assigned = _assigns_me(channel, str(text or ""))
+    roles = {str(line.role or "").lower() for line in assigned}
+    if assigned:
+        return "build" if "developer" in roles else "review"
+    return _classify_request(_addressed_text(channel, str(text or "")))
+
+
+def is_start_refusal(text: str) -> bool:
+    """Whether *text* is a build start refusal notice, not an answer (#1079)."""
+    return bool(_START_REFUSAL.search(str(text or "")))
 
 
 def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
     """The items this turn is about to build, or [] for any other turn (review, QA, design)."""
+    event.__dict__["_build_unclear"] = False
     if getattr(event, "self_task", False):
         return []
     text = str(getattr(event, "text", "") or "")
     if not text or getattr(event, "thread_id", None) is None:
         return []
+    if not getattr(event, "from_model", False) and is_start_refusal(text):
+        return []                                  # a refusal wake is not a new build ask
     me = channel.config.identity.alias
     default_repo = _default_repo(channel, event)
     links = _topic_links(channel, event.thread_id)
@@ -192,8 +363,12 @@ def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
     explicit_dev = "developer" in roles
     if not explicit_dev and config_role != "developer" and config_role != "":
         return []
-    if not explicit_dev and _is_nonbuild(text):
+    mine = _addressed_text(channel, text)
+    role = "build" if explicit_dev else _classify_request(mine)
+    if role == "review":
         return []
+    if role == "unclear":
+        event.__dict__["_build_unclear"] = True
     candidates: List[Tuple[str, int]] = []
     if explicit_dev:
         for line in assigned:
@@ -203,7 +378,7 @@ def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
             if item is not None and item not in candidates:
                 candidates.append(item)
     if not candidates:
-        for item in github_refs(text, default_repo, _topic_ids(channel)):
+        for item in github_refs(mine, default_repo, _topic_ids(channel)):
             if item not in candidates:
                 candidates.append(item)
     if not candidates:
@@ -847,6 +1022,98 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
     return await _guarded_claim(channel, event, store, repo, number, prs=prs)
 
 
+async def _has_open_pr_by_other(channel: Any, store: Any,
+                               items: Iterable[Tuple[str, int]]) -> bool:
+    """Whether any of *items* has an open PR owned by another bot (#1079)."""
+    client = github_client(channel)
+    for repo, number in items:
+        rec = store.read(K.build(repo, number))
+        rec_dict = rec if isinstance(rec, dict) else None
+        prs = await _open_prs(channel, store, repo, number, record=rec_dict, client=client)
+        for pr in prs or ():
+            whose = pr_author(pr, channel,
+                              fallback=str((rec_dict or {}).get("agent") or ""))
+            if not _is_me(whose, channel):
+                return True
+    return False
+
+
+def _sender_alias(channel: Any, event: Any) -> str:
+    """The peer bot that sent *event*, or "" when it was not a peer bot."""
+    if not getattr(event, "author_is_bot", False):
+        return ""
+    raw = str(getattr(event, "author_username", "") or "").strip().lstrip("@")
+    if not raw:
+        return ""
+    alias = _alias_for(channel, raw)
+    if _is_me(alias, channel):
+        return ""
+    peers = getattr(channel.config, "peers", {}) or {}
+    for name in peers:
+        if _norm(name) == _norm(alias):
+            return str(name)
+    for name, target in peers.items():
+        if _norm(target) == _norm(raw) or _norm(name) == _norm(raw):
+            return str(name)
+    return ""
+
+
+def _refusal_advice(notice: str) -> str:
+    body = notice.lower()
+    if "not approved" in body:
+        return "ask the admin to approve the item, then retry the hand-off."
+    if "already building" in body or "open pr" in body:
+        return ("wait for that build or reassign the item; if you wanted review or QA, "
+                "ask the reviewer directly.")
+    if "home has not placed" in body:
+        return "place it in a topic first (a plan or ROUTE line), then retry."
+    if "waits for" in body or "places it after" in body or "depends on" in body:
+        return "wait for the dependency or update the plan, then retry."
+    if "could not" in body or "failed" in body:
+        return "retry the hand-off once the shared store is readable."
+    return "fix the cause and retry the hand-off; the hand-off stays open."
+
+
+async def _wake_sender(channel: Any, event: Any, notice: str) -> None:
+    """Wake the peer bot whose hand-off was refused, once, at refusal time (#1079).
+
+    The notice itself is an answer-shaped post; without this the sender was not woken when
+    its request was refused and waited for a timer or a person. The same repeated request
+    maps to the same key, so an unchanged retry does not loop the sender.
+    """
+    sender = _sender_alias(channel, event)
+    if not sender:
+        return
+    peers = getattr(channel.config, "peers", {}) or {}
+    handle = str(peers.get(sender) or getattr(event, "author_username", "") or sender)
+    handle = handle.strip().lstrip("@")
+    if not handle:
+        return
+    request = str(getattr(event, "text", "") or "").strip()
+    key = (int(getattr(event, "chat_id", 0) or 0), getattr(event, "thread_id", None),
+           _norm(sender), hashlib.sha256(request.encode("utf-8")).hexdigest(), notice)
+    seen = getattr(channel, "_refusal_wakes", None)
+    if not isinstance(seen, dict):
+        seen = {}
+        channel._refusal_wakes = seen
+    if key in seen:
+        logger.info("build: repeated unchanged request from %s not woken twice", sender)
+        return
+    seen[key] = _wall_now(channel)
+    while len(seen) > 256:
+        seen.pop(next(iter(seen)))
+    reason = re.sub(r"^⚠️\s*", "", notice.strip()).rstrip(" .")
+    text = (f"@{handle}: your request was refused — {reason}. "
+            f"Next: {_refusal_advice(notice)}")
+    send = getattr(channel, "send", None)
+    if not callable(send):
+        return
+    try:
+        await send(text, chat_id=event.chat_id, thread_id=event.thread_id)
+    except Exception:                              # noqa: BLE001 - a wake never fails a turn
+        logger.warning("build: could not wake %s after a refusal", sender, exc_info=True)
+
+
 async def start_gate(channel: Any, event: Any) -> bool:
     """Before a developer turn starts: check, record, and say why if it must not start."""
     items = build_items_for_turn(channel, event)
@@ -864,6 +1131,13 @@ async def start_gate(channel: Any, event: Any) -> bool:
     except Exception:                              # noqa: BLE001 - unreadable store: old path
         logger.warning("build: store refresh failed before a start", exc_info=True)
         return True
+    if getattr(event, "_build_unclear", False):
+        try:
+            if await _has_open_pr_by_other(channel, store, items):
+                logger.info("build: unclear role on another bot's open PR: starting as reviewer")
+                return True
+        except Exception:                          # noqa: BLE001 - unknown keeps the old path
+            logger.debug("build: open-PR check for an unclear request failed", exc_info=True)
     claimed: List[Tuple[str, int]] = []
     for repo, number in items:
         try:
@@ -879,6 +1153,7 @@ async def start_gate(channel: Any, event: Any) -> bool:
                                  reason="another item in this turn was refused")
             if notice:
                 await _notice(channel, event.chat_id, event.thread_id, notice)
+                await _wake_sender(channel, event, notice)
             return False
         claimed.append((repo, number))
     event.__dict__["_build_items"] = list(items)
