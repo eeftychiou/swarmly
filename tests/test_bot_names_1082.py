@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from swarmly.state import keys as K
+from swarmly.telegram.bot_names import resolve_bot, same_bot
 from tests.aio import run
 from tests.test_build_record_1067 import (
     GROUP,
@@ -226,6 +228,81 @@ class BadNameTests(BotNameCase):
                 (T2, "Other work", ())))
             self.coordinator_lines("ASSIGN: @hermesbot #1067 as developer")
             self.assertEqual(self.assignees(), ["Hermes"])
+
+
+class ClaimedHandleTests(BotNameCase):
+    """A profile's handle is that bot's own claim: it never takes another bot's alias."""
+
+    def swarm(self, tmp):
+        self.start_swarm(tmp, topics=(
+            (T1, "Build 1067", (work_link(assignees=()),)),
+            (T2, "Other work", ())))
+
+    def assert_hermes_keeps_its_work(self):
+        self.coordinator_lines("ASSIGN: @Hermes #1067 as developer")
+        self.assertEqual(self.assignees(), ["Hermes"],
+                         "another bot's published handle took the alias")
+        self.handoff("Hermes", f"@HermesBot: build {ITEM}.", T1, 101)
+        self.assertEqual(len(self.adapters["Hermes"].prompts), 1,
+                         "the assigned bot refused its own work")
+        self.assertEqual(self.build_record().get("agent"), "Hermes")
+
+    def test_a_handle_equal_to_a_profiled_bots_alias_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.swarm(tmp)
+            self.publish("Hermes", "@HermesBot")
+            self.publish("Codex", "@Hermes")
+            self.assert_hermes_keeps_its_work()
+
+    def test_a_handle_equal_to_an_unprofiled_bots_alias_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.swarm(tmp)
+            self.publish("Codex", "@Hermes")
+            self.assert_hermes_keeps_its_work()
+
+
+class _Store:
+    def __init__(self, **handles):
+        self.rows = {K.agent(alias, "profile"): {"alias": alias, "handle": handle}
+                     for alias, handle in handles.items()}
+
+    def keys(self, prefix=""):
+        return [key for key in self.rows if key.startswith(prefix)]
+
+    def read(self, key):
+        return self.rows.get(key)
+
+
+class ResolverTests(unittest.TestCase):
+    @staticmethod
+    def config(**peers):
+        return SimpleNamespace(identity=SimpleNamespace(alias="Hermes", name="HermesBot"),
+                               peers=peers)
+
+    def test_no_profile_can_take_over_this_bots_own_identity(self):
+        for claimed in ("Hermes", "HermesBot"):
+            with self.subTest(claimed=claimed):
+                known = {"store": _Store(Codex=claimed), "config": self.config()}
+                self.assertEqual(resolve_bot("Hermes", **known).alias, "Hermes")
+                self.assertTrue(same_bot("Hermes", "Hermes", **known))
+                self.assertFalse(same_bot("Codex", "Hermes", **known))
+
+    def test_a_claimed_handle_does_not_take_a_peers_alias(self):
+        known = {"store": _Store(Codex="@DeepSeek"),
+                 "config": self.config(DeepSeek="DeepSeek_dd_bot")}
+        self.assertEqual(resolve_bot("DeepSeek", **known).alias, "DeepSeek")
+        self.assertEqual(resolve_bot("@DeepSeek_dd_bot", **known).alias, "DeepSeek")
+        self.assertFalse(same_bot("Codex", "DeepSeek", **known))
+
+    def test_a_peer_spelling_still_joins_the_profile_with_its_handle(self):
+        known = {"store": _Store(Claudebot="@Claude_obot"),
+                 "config": self.config(Claude="Claude_obot")}
+        for name in ("Claude", "@claude_obot", "Claudebot"):
+            self.assertEqual(resolve_bot(name, **known).alias, "Claudebot")
+
+    def test_a_lookup_with_lowercase_keys_finds_a_mixed_case_name(self):
+        config = SimpleNamespace(peer_alias_for={"codexbot": "Codex"}.get)
+        self.assertEqual(resolve_bot("@CodexBot", config=config).alias, "Codex")
 
 
 if __name__ == "__main__":

@@ -101,10 +101,11 @@ def _known_bots(store: Any, config: Any) -> Dict[str, Dict[str, Any]]:
                 bots[key_norm] = {"alias": alias, "source": "profile",
                                   "names": _entry_names(alias, record.get("handle"))}
 
-    def add_config(alias: Any, *names: Any) -> None:
+    def add_config(alias: Any, *names: Any, own: bool = False) -> None:
         display = str(alias or "").strip().lstrip("@")
         alias_key = _bare(display)
-        tokens = _entry_names(display, *names)
+        handles = _entry_names(*names)
+        tokens = _entry_names(display) | handles
         if not alias_key and not tokens:
             return
         # A profile that publishes this alias owns it (the bot's own chosen name wins).
@@ -112,8 +113,11 @@ def _known_bots(store: Any, config: Any) -> Dict[str, Dict[str, Any]]:
         if exact is not None and exact.get("source") == "profile":
             exact["names"] |= tokens
             return
-        profiles = [e for e in bots.values()
-                    if e.get("source") == "profile" and e["names"] & tokens]
+        # Another bot's profile may be this peer under a different spelling, but only its
+        # Telegram handle can show that. A profile's handle is that bot's own claim, so one
+        # that equals this *alias* proves nothing, and this bot is never another profile.
+        profiles = [] if own else [e for e in bots.values()
+                                   if e.get("source") == "profile" and e["names"] & handles]
         if len(profiles) == 1:
             profiles[0]["names"] |= tokens
             return
@@ -126,12 +130,12 @@ def _known_bots(store: Any, config: Any) -> Dict[str, Dict[str, Any]]:
 
     identity = getattr(config, "identity", None)
     if identity is not None:
-        add_config(getattr(identity, "alias", ""), getattr(identity, "alias", ""),
-                   getattr(identity, "name", ""), getattr(identity, "username", ""))
+        add_config(getattr(identity, "alias", ""), getattr(identity, "name", ""),
+                   getattr(identity, "username", ""), own=True)
     peers = getattr(config, "peers", None)
     if isinstance(peers, dict):
         for alias, target in peers.items():
-            add_config(alias, alias, target)
+            add_config(alias, target)
     return bots
 
 
@@ -141,12 +145,14 @@ def _legacy_alias(config: Any, name: Any) -> str:
         fn = getattr(config, attr, None)
         if not callable(fn):
             continue
-        try:
-            found = fn(str(name or "").strip().lstrip("@"))
-        except Exception:                          # noqa: BLE001 - try the next lookup
-            continue
-        if found:
-            return str(found).strip().lstrip("@")
+        raw = str(name or "").strip().lstrip("@")
+        for candidate in dict.fromkeys((raw, raw.lower())):
+            try:
+                found = fn(candidate)
+            except Exception:                      # noqa: BLE001 - try the next lookup
+                continue
+            if found:
+                return str(found).strip().lstrip("@")
     return ""
 
 
@@ -157,6 +163,10 @@ def resolve_bot(name: Any, *, store: Any = None, config: Any = None) -> BotResol
     if not token:
         return BotResolution(reason="an empty bot name cannot be resolved")
     bots = _known_bots(store, config)
+    exact = bots.get(token)
+    if exact is not None:
+        # An alias is its owner's; another bot's published handle cannot take or blur it.
+        return BotResolution(alias=str(exact["alias"]))
     matches: List[str] = []
     for entry in bots.values():
         if token in entry["names"]:
