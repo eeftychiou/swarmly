@@ -179,7 +179,7 @@ CONTROLS: Tuple[Control, ...] = (
             note="lets the home coordinator route approved issues and code open or reuse topics"),
     # #1096: clean written bot names into project members before they are stored.
     Control("project.clean_names", "Clean bot names", page_only=True,
-            typed="on|off", confirm=True, one_tap_values=("off",),
+            typed="on|off", confirm=True, one_tap_values=("on",),
             note="cleans written bot names into project members before storage, and "
                  "repairs old owed lines once"),
     # #1021: when the home coordinator may archive a closed/inactive topic.

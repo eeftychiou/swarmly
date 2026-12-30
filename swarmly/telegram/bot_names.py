@@ -16,7 +16,7 @@ from swarmly.state import keys as K
 
 
 #: Punctuation a sentence or list wraps around a written bot name, never part of an alias.
-_NAME_PUNCTUATION = " \t\r\n.,;:!?()[]{}<>\"'`\u2018\u2019\u201c\u201d\u2026"
+_NAME_PUNCTUATION = " \t\r\n.,;:!?*()[]{}<>\"'`\u2014\u2013\u2018\u2019\u201c\u201d\u2026"
 
 
 def clean_bot_name(name: Any) -> str:
@@ -36,7 +36,7 @@ def clean_bot_name(name: Any) -> str:
 
 
 def _bare(name: Any) -> str:
-    return K.norm(clean_bot_name(name))
+    return K.norm(str(name or "").strip().lstrip("@"))
 
 
 def _handle_name(value: Any) -> str:

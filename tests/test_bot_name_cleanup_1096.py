@@ -28,9 +28,10 @@ MEMBERS = {
 class WaitNameTests(unittest.TestCase):
     """WAIT lines clean the debtor to the project member before the row is stored."""
 
-    def channel(self, *, clean_names=True):
+    def channel(self, *, clean_names=True, members=None):
         config = make_config(
-            projects={"app": {"repo": "org/app", "topics": [307], "members": dict(MEMBERS)}},
+            projects={"app": {"repo": "org/app", "topics": [307],
+                              "members": dict(members if members is not None else MEMBERS)}},
             peers={"Antigravity": "AntigravityBot", "Codex": "CodexBot"})
         channel = make_channel(config)
         if not clean_names:
@@ -85,6 +86,14 @@ class WaitNameTests(unittest.TestCase):
         self.assertEqual([r.debtor for r in rows], ["Antigravity,"],
                          "a switched-off project still cleaned the name")
 
+    def test_a_known_bot_outside_the_roster_keeps_its_canonical_alias(self):
+        channel = self.channel(members={"Hermes": {"roles": ["coordinator"]},
+                                        "Antigravity": {"roles": ["qa-tester"]}})
+        self.say(channel, "WAIT progress #166 from Codex,")
+        rows = channel._test_table[1].load()
+        self.assertEqual([r.debtor for r in rows], ["Codex"],
+                         "a known non-member bot was refused at the wait line")
+
 
 class DashboardControlTests(unittest.TestCase):
     """AGENTS.md §6: the dashboard switch writes the same CONTROL line."""
@@ -116,17 +125,21 @@ class DashboardControlTests(unittest.TestCase):
                     "home_topic": None})
 
             run(seed())
+            # Turning cleaning off widens what is accepted, so off asks for a second tap;
+            # turning it on is the one-tap change.
             off = run(actions.act({"action": "project.clean_names",
                                    "target": "app", "value": "off"}))
-            self.assertTrue(off.get("ok"), off)
+            self.assertTrue(off.get("confirm"), off)
+            done = run(actions.act({"code": off["confirm"]}))
+            self.assertTrue(done.get("ok"), done)
             self.assertTrue(any("CONTROL project.clean_names" in n
                                 and "target=app" in n and "value=off" in n
                                 for n in notes), notes)
+            notes.clear()
             on = run(actions.act({"action": "project.clean_names",
                                   "target": "app", "value": "on"}))
-            self.assertTrue(on.get("confirm"), on)
-            done = run(actions.act({"code": on["confirm"]}))
-            self.assertTrue(done.get("ok"), done)
+            self.assertTrue(on.get("ok"), on)
+            self.assertNotIn("confirm", on)
             self.assertTrue(any("CONTROL project.clean_names" in n
                                 and "value=on" in n for n in notes), notes)
 
@@ -143,6 +156,30 @@ class AssignNameTests(BotNameCase):
                 self.coordinator_lines(f"ASSIGN: {raw} #1067 as developer")
                 self.assertEqual(self.assignees(), ["Antigravity"],
                                  f"{raw!r} was not stored as the member")
+
+    def test_the_switch_off_keeps_the_old_assign_parse(self):
+        from swarmly.state import keys as K
+        with TemporaryDirectory() as tmp:
+            self.start_swarm(tmp, topics=(
+                (T1, "Build 1067", (work_link(assignees=()),)),
+                (T2, "Other work", ())))
+            store = self.channels["Claudebot"].state_link.store
+
+            async def turn_off():
+                record = dict(store.read(K.project("app")) or {})
+                record["clean_names"] = False
+                await store.write(K.project("app"), record)
+                await store.refresh()
+                for ch in self.channels.values():
+                    await ch.state_link.store.refresh()
+                    ch._rebuild_router()
+
+            run(turn_off())
+            for raw in ("Antigravity,", "@antigravity."):
+                with self.subTest(raw=raw):
+                    self.coordinator_lines(f"ASSIGN: {raw} #1067 as developer")
+                    self.assertEqual(self.assignees(), [],
+                                     f"switched-off project cleaned {raw!r} into a member")
 
     def test_an_unknown_name_lists_the_members(self):
         with TemporaryDirectory() as tmp:
@@ -198,6 +235,36 @@ class PlanNameTests(PlanCase):
 
         run(go())
 
+    def test_the_switch_off_keeps_the_old_plan_parse(self):
+        from swarmly.state import keys as K
+        self.make_channel("Hermes")
+        self.make_channel("Codex")
+
+        async def go():
+            store = await self.seed(approvals=[(REPO, 101), (REPO, 102)])
+            record = dict(store.read(K.project("app")) or {})
+            record["clean_names"] = False
+            await store.write(K.project("app"), record)
+            await store.refresh()
+            for ch in self.channels.values():
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.send_lines(
+                "Codex",
+                "PLAN: #101\n#101 @Antigravity, as developer effort high",
+                thread_id=TOPIC, message_id=12)
+            self.assertIsNone(store.read(plan_key(REPO, 101)),
+                              "switched-off project parsed a comma plan item")
+            await self.send_lines(
+                "Codex",
+                "PLAN: #102\n#102 @antigravity. as developer effort high",
+                thread_id=TOPIC, message_id=13)
+            plan = store.read(plan_key(REPO, 102)) or {}
+            items = plan.get("items") or ()
+            self.assertEqual([it.get("agent") for it in items], ["antigravity."],
+                             "switched-off project cleaned the plan agent")
+
+        run(go())
 
 class RepairNameTests(unittest.TestCase):
     """The one-time repair fixes broken debtors in place and closes those that fit nobody."""
@@ -231,6 +298,9 @@ class RepairNameTests(unittest.TestCase):
             ow.Row(kind="handoff", item="#4", debtor="Antigravity,",
                    owes="an answer", topic=token, key_extra=token,
                    created_at=1000.0, updated_at=1000.0),
+            ow.Row(kind="verdict", item="#5", head="abcdef5", debtor="ANTIGRAVITY",
+                   owes="a review verdict", topic=token,
+                   created_at=1000.0, updated_at=1000.0),
         ])
 
     def test_repair_fixes_broken_names_closes_unfit_ones_and_is_idempotent(self):
@@ -262,6 +332,10 @@ class RepairNameTests(unittest.TestCase):
         good = by_id["verdict:#2@abcdef2:Codex"]
         self.assertTrue(good.is_open)
         self.assertEqual(good.updated_at, 1000.0)
+        # A case difference is already the same member: no close/reopen churn.
+        same = by_id["verdict:#5@abcdef5:ANTIGRAVITY"]
+        self.assertTrue(same.is_open)
+        self.assertEqual((same.debtor, same.updated_at), ("ANTIGRAVITY", 1000.0))
 
         before = sorted((r.id, r.state, r.closed_by, r.updated_at, r.debtor)
                         for r in channel._test_table[1].load())
@@ -279,6 +353,49 @@ class RepairNameTests(unittest.TestCase):
         self.assertTrue(by_id["verdict:#1@abcdef1:Antigravity,"].is_open,
                         "a switched-off project repaired the row")
 
+
+class HandoffNameTests(unittest.TestCase):
+    """Hand-offs keep their item when the written name is cleaned, and refuse unknown ones."""
+
+    def channel(self):
+        config = make_config(
+            projects={"app": {"repo": "org/app", "topics": [307],
+                              "members": dict(MEMBERS)}},
+            peers={"Antigravity": "AntigravityBot", "Codex": "CodexBot"})
+        channel = make_channel(config)
+        channel.bot = object()
+        channel._rebuild_router()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ow.OwedStore("Hermes", state_dir=Path(directory.name), clock=lambda: 1000.0)
+        channel.owed_store = lambda: store
+        channel._test_table = (directory, store)
+        channel.topics.remember(GROUP, 307, "work")
+        notices = []
+        channel._post_notice = lambda text, chat, thread: notices.append((text, chat, thread))
+        channel._test_notices = notices
+        return channel
+
+    def test_a_cleaned_peer_keeps_its_handoff_item(self):
+        channel = self.channel()
+        # The config peer key differs in case from the project roster spelling.
+        channel._note_owed_handoffs(["antigravity"], GROUP, 307,
+                                    items={"antigravity": "#166"})
+        rows = channel._test_table[1].load()
+        self.assertEqual([(r.debtor, r.item) for r in rows],
+                         [("Antigravity", "#166")],
+                         "cleaning the peer dropped the hand-off's item")
+
+    def test_an_unknown_peer_is_not_stored_and_the_sender_is_told_the_members(self):
+        channel = self.channel()
+        channel._note_owed_handoffs(["Ghost,"], GROUP, 307, items={"Ghost,": "#166"})
+        self.assertEqual(channel._test_table[1].load(), [],
+                         "an unknown hand-off peer opened a row")
+        self.assertTrue(channel._test_notices)
+        notice = channel._test_notices[0][0]
+        self.assertIn("Ghost", notice)
+        for member in MEMBERS:
+            self.assertIn(member, notice)
 
 class SwitchCommandTests(BotNameCase):
     """The per-project switch follows AGENTS.md §6: command, record and behaviour."""

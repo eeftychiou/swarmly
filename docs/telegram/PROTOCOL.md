@@ -860,7 +860,9 @@ list of valid members. A one-time, idempotent repair reopens an old owed row wit
 debtor under the canonical member alias (or closes it with a reason when no member fits) and
 leaves correct rows alone. The switch per project is `/project clean-names <key> on|off` and
 the dashboard's **Clean bot names** control (`CONTROL project.clean_names`); it is on by
-default and turning it off restores the old raw-name behaviour for that project.
+default and turning it off restores the old raw-name behaviour for that project. A known
+bot outside the project's roster keeps its canonical alias for back-compat (#653 still closes
+its owed rows as not a member).
 
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes

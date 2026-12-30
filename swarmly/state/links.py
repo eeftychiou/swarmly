@@ -128,7 +128,7 @@ def clean_subject(value: object, limit: int = SUBJECT_CAP) -> str:
 _LINK_LINE = re.compile(r"^[ \t]*LINK:[ \t]*(\S+)(?:[ \t]+as[ \t]+(\w+))?"
                         r"(?:[ \t]*[—–-]+[ \t]*([^\n]+?))?[ \t]*$", re.M)
 _ASSIGN_LINE = re.compile(
-    r"^[ \t]*ASSIGN:[ \t]*@?(\S+)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
+    r"^[ \t]*ASSIGN:[ \t]*@?([\w.-]+[^\s<>]*)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
     r"(?:[ \t]+effort[ \t]+([\w-]+))?[ \t]*$", re.M)
 _ASSIGN_EFFORTS = tuple(level for level in EFFORTS if level != "default")
 _PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)(?:[ \t]+(.*?))?[ \t]*$", re.M)

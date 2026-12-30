@@ -13681,7 +13681,8 @@ class AgentChannel:
         bots.discard("")
         return bots
 
-    def _project_for_owed_row(self, row: Any) -> Optional[Any]:
+    def _project_for_owed_row(self, row: Any, projects: Optional[List[Any]] = None
+                              ) -> Optional[Any]:
         """The project an owed row belongs to, from its topic or its repo (#1096)."""
         topic = str(getattr(row, "topic", "") or "").strip()
         if topic:
@@ -13695,7 +13696,8 @@ class AgentChannel:
             repo = str(self._owed_row_repo(row) or "").strip().lower()
         except Exception:                          # noqa: BLE001 - unknown repo
             repo = ""
-        projects = list(self.effective_projects().values())
+        if projects is None:
+            projects = list(self.effective_projects().values())
         if repo:
             for project in projects:
                 if str(getattr(project, "repo", "") or "").strip().lower() == repo:
@@ -13716,6 +13718,8 @@ class AgentChannel:
         if self.held():
             return []
         moment = time.time() if now is None else float(now)
+        if self.__dict__.get("_owed_repair_moment") == moment:
+            return []                              # once per tick, even across sweep/wake/guard
         try:
             store = self.owed_store()
             rows = store.open_rows(now=moment)
@@ -13723,21 +13727,28 @@ class AgentChannel:
             logger.warning("owed: could not read the table for bot-name repair", exc_info=True)
             return []
         if not rows:
+            self._owed_repair_moment = moment
             return []
         project_store = getattr(getattr(self, "state_link", None), "store", None)
+        projects = list(self.effective_projects().values())
+        found_cache: Dict[Tuple[str, str], Any] = {}
         changed: List[Any] = []
         done: List[str] = []
         for row in rows:
             debtor = str(row.debtor or "").strip()
             if not debtor or debtor.lower() in ("ci", "admin"):
                 continue
-            project = self._project_for_owed_row(row)
+            project = self._project_for_owed_row(row, projects)
             if project is None or not project_clean_names(project):
                 continue
-            found = resolve_member(debtor, project=project, store=project_store,
-                                   config=self.config)
-            if found.ok and found.alias == debtor:
-                continue                           # already the canonical member
+            cache_key = (str(getattr(project, "key", "") or ""), debtor)
+            found = found_cache.get(cache_key)
+            if found is None:
+                found = resolve_member(debtor, project=project, store=project_store,
+                                       config=self.config)
+                found_cache[cache_key] = found
+            if found.ok and found.alias.lower() == debtor.lower():
+                continue                           # already the member, any case
             if not found.ok and clean_bot_name(debtor) == debtor:
                 known = resolve_bot(debtor, store=project_store, config=self.config)
                 if known.ok:
@@ -13756,12 +13767,14 @@ class AgentChannel:
                 changed.append(old)
                 done.append(f"closed {row.id}: {debtor!r} fits no member")
         if not changed:
+            self._owed_repair_moment = moment
             return []
         try:
             store.save_all(changed)
         except Exception:                          # noqa: BLE001 - retried on the next beat
             logger.warning("owed: could not write repaired bot names", exc_info=True)
             return []
+        self._owed_repair_moment = moment
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
 
@@ -16252,18 +16265,23 @@ class AgentChannel:
                 from swarmly.telegram.bot_names import resolve_member
                 project_store = getattr(getattr(self, "state_link", None), "store", None)
                 clean_peers: List[str] = []
+                clean_items: Dict[str, str] = {}
                 for peer in asked:
                     found = resolve_member(peer, project=project, store=project_store,
                                            config=self.config)
                     if found.ok:
                         if found.alias not in clean_peers:
                             clean_peers.append(found.alias)
+                        item = str(items.get(peer, "") or "")
+                        if item or found.alias not in clean_items:
+                            clean_items[found.alias] = item
                     else:
                         logger.info("hand-off to %s not recorded: %s", peer, found.reason)
                         self._post_notice(
                             f"⚠️ hand-off to @{peer} not recorded: {found.reason}",
                             chat_id, thread_id)
                 asked = clean_peers
+                items = clean_items
                 resolver = lambda raw: resolve_member(
                     raw, project=project, store=project_store, config=self.config).alias
                 if not asked:
@@ -33080,6 +33098,11 @@ class AgentChannel:
                     continue
                 agent = found.alias
             else:
+                if re.fullmatch(r"[\w.-]+", raw_agent) is None:
+                    errors.append(
+                        f"#{number}: malformed PLAN item "
+                        f"`@<bot> as developer effort <effort>` (got @{raw_agent})")
+                    continue
                 agent = self._resolve_plan_agent(raw_agent)
             if not agent:
                 errors.append(f"#{number}: missing developer")
@@ -37384,10 +37407,14 @@ class AgentChannel:
             owed = self.owed_store()
             token = self._topic_token(target_chat, target_thread) or ""
             place = self._place_key(target_chat, target_thread) or ""
+            resolve_for_topic = self._clean_names_resolver(target_chat, target_thread)
+            resolve_handover = ((lambda raw: resolve_for_topic(raw)[0])
+                                if resolve_for_topic is not None else None)
             rows = handover_rows(
                 asked=[target], asker=sender, item=f"#{number}", topic=token, place=place,
                 opened_by=f"HANDOVER #{number}",
-                at=time.time(), deadline=time.time() + hm.HANDOVER_TIMEOUT_SECONDS)
+                at=time.time(), deadline=time.time() + hm.HANDOVER_TIMEOUT_SECONDS,
+                resolve=resolve_handover)
             owed.observe(rows)
             owed.save_all(rows)
         except Exception:                          # noqa: BLE001 - reported, not swallowed
