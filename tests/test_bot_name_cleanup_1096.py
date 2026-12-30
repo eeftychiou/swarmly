@@ -1,0 +1,231 @@
+"""Acceptance tests for #1096: clean bot names before storage, repair old rows, per-project switch.
+
+Driven through the transport paths (WAIT lines, ASSIGN lines, PLAN directives, the owed
+sweep and the /project command), so the parent commit fails on assertions.
+"""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from swarmly.telegram import owed as ow
+from swarmly.telegram import owed_guard as guard
+from tests.aio import run
+from tests.test_bot_names_1082 import BotNameCase
+from tests.test_build_record_1067 import T1, T2, work_link
+from tests.test_joint_plans_1069 import PlanCase, REPO, TOPIC, plan_key
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config
+
+MEMBERS = {
+    "Hermes": {"roles": ["coordinator"]},
+    "Antigravity": {"roles": ["qa-tester"]},
+    "Codex": {"roles": ["developer"]},
+}
+
+
+class WaitNameTests(unittest.TestCase):
+    """WAIT lines clean the debtor to the project member before the row is stored."""
+
+    def channel(self, *, clean_names=True):
+        config = make_config(
+            projects={"app": {"repo": "org/app", "topics": [307], "members": dict(MEMBERS)}},
+            peers={"Antigravity": "AntigravityBot", "Codex": "CodexBot"})
+        channel = make_channel(config)
+        if not clean_names:
+            channel.config.projects["app"].clean_names = False
+        channel.bot = object()
+        channel._rebuild_router()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ow.OwedStore("Hermes", state_dir=Path(directory.name), clock=lambda: 1000.0)
+        channel.owed_store = lambda: store
+        channel._test_table = (directory, store)
+        channel.topics.remember(GROUP, 307, "work")
+        return channel
+
+    def say(self, channel, line):
+        ev = event("anything", chat_id=GROUP, thread_id=307, message_id=90)
+        return channel.apply_wait_lines(line, ev)
+
+    def test_every_spelling_is_stored_as_the_same_member(self):
+        channel = self.channel()
+        for raw in ("Antigravity,", "@antigravity.", "ANTIGRAVITY", "@Antigravity,"):
+            with self.subTest(raw=raw):
+                self.say(channel, f"WAIT progress #166 from {raw}")
+                rows = channel._test_table[1].load()
+                self.assertEqual([r.debtor for r in rows], ["Antigravity"],
+                                 f"{raw!r} was not stored as the member")
+        self.assertEqual(len(channel._test_table[1].load()), 1,
+                         "spellings of one member opened several rows")
+
+    def test_a_comma_line_earns_its_normal_reminder(self):
+        channel = self.channel()
+        self.say(channel, "WAIT progress #166 from Antigravity,")
+        row = channel._test_table[1].load()[0]
+        stalled = guard.stalls([row], now=1000.0 + 31 * 60, minutes=30)
+        self.assertEqual([(s.step, s.debtor) for s in stalled],
+                         [("reminder", "Antigravity")],
+                         "the comma line got no normal reminder")
+
+    def test_an_unknown_name_is_refused_and_lists_the_members(self):
+        channel = self.channel()
+        said = self.say(channel, "WAIT progress #166 from @Nobody,")
+        self.assertEqual(channel._test_table[1].load(), [],
+                         "an unknown name was stored")
+        self.assertIn("WAIT refused", said)
+        for member in MEMBERS:
+            self.assertIn(member, said, f"valid member {member} missing from the refusal")
+
+    def test_the_switch_off_keeps_the_written_name(self):
+        channel = self.channel(clean_names=False)
+        self.say(channel, "WAIT progress #166 from Antigravity,")
+        rows = channel._test_table[1].load()
+        self.assertEqual([r.debtor for r in rows], ["Antigravity,"],
+                         "a switched-off project still cleaned the name")
+
+
+class AssignNameTests(BotNameCase):
+    """ASSIGN uses the same member resolution and tells the sender the valid names."""
+
+    def test_spellings_store_the_same_member(self):
+        for raw in ("Antigravity,", "@antigravity.", "ANTIGRAVITY"):
+            with self.subTest(raw=raw), TemporaryDirectory() as tmp:
+                self.start_swarm(tmp, topics=(
+                    (T1, "Build 1067", (work_link(assignees=()),)),
+                    (T2, "Other work", ())))
+                self.coordinator_lines(f"ASSIGN: {raw} #1067 as developer")
+                self.assertEqual(self.assignees(), ["Antigravity"],
+                                 f"{raw!r} was not stored as the member")
+
+    def test_an_unknown_name_lists_the_members(self):
+        with TemporaryDirectory() as tmp:
+            self.start_swarm(tmp, topics=(
+                (T1, "Build 1067", (work_link(assignees=()),)),
+                (T2, "Other work", ())))
+            self.coordinator_lines("ASSIGN: @Nobody, #1067 as developer")
+            self.assertEqual(self.assignees(), [], "an unknown name was stored")
+            notice = self.notices()
+            for member in ("Antigravity", "Codex", "Hermes", "Claudebot"):
+                self.assertIn(member, notice,
+                              f"valid member {member} missing from the refusal")
+
+
+class PlanNameTests(PlanCase):
+    """PLAN item lines clean the developer to the project member."""
+
+    def test_a_plan_item_with_comma_stores_the_member(self):
+        self.make_channel("Hermes")
+        self.make_channel("Codex")
+
+        async def go():
+            store = await self.seed(approvals=[(REPO, 101)])
+            await self.send_lines(
+                "Codex",
+                "PLAN: #101\n#101 @Antigravity, as developer effort high",
+                thread_id=TOPIC, message_id=10)
+            plan = store.read(plan_key(REPO, 101)) or {}
+            items = plan.get("items") or ()
+            self.assertEqual([it.get("agent") for it in items], ["Antigravity"], plan)
+            self.assertIn("Antigravity", "\n".join(self.sent_texts("Codex")))
+
+        run(go())
+
+    def test_a_plan_item_with_an_unknown_agent_is_refused_with_the_members(self):
+        self.make_channel("Hermes")
+        self.make_channel("Codex")
+
+        async def go():
+            store = await self.seed(approvals=[(REPO, 102)])
+            await self.send_lines(
+                "Codex",
+                "PLAN: #102\n#102 @Nobody, as developer effort high",
+                thread_id=TOPIC, message_id=11)
+            self.assertIsNone(store.read(plan_key(REPO, 102)),
+                              "a plan naming an unknown bot was stored")
+            notice = "\n".join(self.sent_texts("Codex"))
+            for member in ("Antigravity", "Codex", "Hermes", "Reasonix"):
+                self.assertIn(member, notice,
+                              f"valid member {member} missing from the refusal")
+
+        run(go())
+
+
+class RepairNameTests(unittest.TestCase):
+    """The one-time repair fixes broken debtors in place and closes those that fit nobody."""
+
+    def channel(self, *, clean_names=True):
+        config = make_config(
+            projects={"app": {"repo": "org/app", "topics": [307], "members": dict(MEMBERS)}},
+            peers={"Antigravity": "AntigravityBot", "Codex": "CodexBot"})
+        channel = make_channel(config)
+        if not clean_names:
+            channel.config.projects["app"].clean_names = False
+        channel.bot = object()
+        channel._rebuild_router()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ow.OwedStore("Hermes", state_dir=Path(directory.name), clock=lambda: 1000.0)
+        channel.owed_store = lambda: store
+        channel._test_table = (directory, store)
+        channel.topics.remember(GROUP, 307, "work")
+        return channel
+
+    def seed(self, channel):
+        token = channel.topics.context(GROUP, 307)
+        channel._test_table[1].save_all([
+            ow.Row(kind="verdict", item="#1", head="abcdef1", debtor="Antigravity,",
+                   owes="a review verdict", topic=token, created_at=1000.0, updated_at=1000.0),
+            ow.Row(kind="verdict", item="#2", head="abcdef2", debtor="Codex",
+                   owes="a QA verdict", topic=token, created_at=1000.0, updated_at=1000.0),
+            ow.Row(kind="progress", item="#3", debtor="Ghost,",
+                   owes="progress on #3", topic=token, created_at=1000.0, updated_at=1000.0),
+        ])
+
+    def test_repair_fixes_broken_names_closes_unfit_ones_and_is_idempotent(self):
+        channel = self.channel()
+        self.seed(channel)
+        channel.owed_sweep(now=2000.0)
+        rows = channel._test_table[1].load()
+        by_id = {r.id: r for r in rows}
+        # The comma debtor was repaired to the member, keeping its fields.
+        self.assertIn("verdict:#1@abcdef1:Antigravity", by_id, sorted(by_id))
+        fixed = by_id["verdict:#1@abcdef1:Antigravity"]
+        self.assertTrue(fixed.is_open)
+        self.assertEqual((fixed.created_at, fixed.updated_at), (1000.0, 1000.0))
+        # The old broken row is closed with the reason.
+        old = by_id.get("verdict:#1@abcdef1:Antigravity,")
+        self.assertIsNotNone(old, "the broken row vanished instead of closing")
+        self.assertFalse(old.is_open)
+        self.assertIn("Antigravity", old.closed_by)
+        # A name fitting no member is closed with a reason and not reopened.
+        ghost = by_id.get("progress:#3@next:Ghost,") or by_id.get("progress:#3:Ghost,")
+        self.assertIsNotNone(ghost, sorted(by_id))
+        self.assertFalse(ghost.is_open)
+        self.assertIn("Ghost", ghost.closed_by)
+        self.assertIn("member", ghost.closed_by.lower())
+        # A correct line was left exactly alone.
+        good = by_id["verdict:#2@abcdef2:Codex"]
+        self.assertTrue(good.is_open)
+        self.assertEqual(good.updated_at, 1000.0)
+
+        before = sorted((r.id, r.state, r.closed_by, r.updated_at, r.debtor)
+                        for r in channel._test_table[1].load())
+        channel.owed_sweep(now=3000.0)
+        after = sorted((r.id, r.state, r.closed_by, r.updated_at, r.debtor)
+                       for r in channel._test_table[1].load())
+        self.assertEqual(after, before, "the second repair changed rows")
+
+    def test_the_switch_off_skips_the_repair(self):
+        channel = self.channel(clean_names=False)
+        self.seed(channel)
+        channel.owed_sweep(now=2000.0)
+        by_id = {r.id: r for r in channel._test_table[1].load()}
+        self.assertIn("verdict:#1@abcdef1:Antigravity,", by_id)
+        self.assertTrue(by_id["verdict:#1@abcdef1:Antigravity,"].is_open,
+                        "a switched-off project repaired the row")
+
+
+if __name__ == "__main__":
+    unittest.main()
