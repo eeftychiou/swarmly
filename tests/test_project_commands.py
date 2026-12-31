@@ -45,7 +45,7 @@ CURRENT_USAGE = (
     "/project archive-after <key> [<closed-hours> <inactive-days>] | "
     "/project effort-max <key> [<level>|clear] | "
     "/project rules <key> [<text>|clear] | "
-    "/project memory <key> [show <n>|restore <n>] | /project pause <key> | "
+    "/project memory <key> [show <n>|restore <n>|reject <L1> ...] | /project pause <key> | "
     "/project resume <key> | /project archive <key> | /project restore <key> | "
     "/project disable <key> | /project enable <key> | "
     "/project assign <key> <bot> <role>[,<role>...] | "

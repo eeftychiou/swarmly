@@ -51,6 +51,7 @@ key                        only writer
 ``home-card-issued/<alias>/<id>`` that agent's own transport (a card it issued as successor, #983)
 ``plan/<repo>#<n>``         any bot updating the one plan record for an item (#1069)
 ``placement/<repo>#<n>/<topic>`` any bot recording an admin placement request (#1069)
+``memory-inbox/<key>``       any bot recording a project lesson candidate (#1116)
 =========================  =====================================================
 """
 
@@ -94,6 +95,7 @@ HOME_ACTION_PREFIX = "home-action/"
 HOME_ACTION_ACKS = "home-action-acks"
 PLAN_PREFIX = "plan/"
 PLACEMENT_PREFIX = "placement/"
+MEMORY_INBOX_PREFIX = "memory-inbox/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
@@ -146,6 +148,7 @@ _HOME_CARD_ISSUED = re.compile(
 _PLAN = re.compile(r"^plan/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _PLACEMENT = re.compile(
     r"^placement/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)/(\d+)\Z")
+_MEMORY_INBOX = re.compile(r"^memory-inbox/([A-Za-z0-9_.-]+)\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -327,6 +330,17 @@ def request_of(key: str) -> Optional[Tuple[str, str]]:
 
 def project(key: str) -> str:
     return f"project/{str(key or '').strip()}"
+
+
+def memory_inbox(key: str) -> str:
+    """A project's lesson inbox (#1116): any bot may record a pending candidate."""
+    return f"{MEMORY_INBOX_PREFIX}{str(key or '').strip()}"
+
+
+def memory_inbox_of(key: str) -> Optional[str]:
+    """Project key for a ``memory-inbox/<key>`` store key, else None."""
+    found = _MEMORY_INBOX.match(str(key or ''))
+    return found.group(1) if found else None
 
 
 def account(account_id: str) -> str:
@@ -587,7 +601,7 @@ def owner(key: str) -> str:
             or _LOOP.match(key) or _REPORT.match(key) \
             or _ROUTE_ANSWER.match(key) or _FILED.match(key) \
             or _HOME_CARD.match(key) or _PLAN.match(key) \
-            or _PLACEMENT.match(key):
+            or _PLACEMENT.match(key) or _MEMORY_INBOX.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS, HOME_ACTION_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \

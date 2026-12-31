@@ -374,8 +374,8 @@ window and four-message cap are code constants, not settings (no new command or 
 control); with `home_coordination` off nothing changes.
 
 ## Set admin rules and the shared project memory
-- Keywords: rules, project rules, project memory, memory versions, recheck, survey, facts, lessons, rules word for word
-- Commands: `/project rules <key> [<text>|clear]`, `/project memory <key> [show <n>|restore <n>]`
+- Keywords: rules, project rules, project memory, memory versions, recheck, survey, facts, lessons, lesson inbox, candidates, fold, reject, rules word for word
+- Commands: `/project rules <key> [<text>|clear]`, `/project memory <key> [show <n>|restore <n>|reject <L1> ...]`
 `/project rules webapp <text>` sets the admin's rules for one project (up to 2,000 characters;
 `clear` empties them, `/project rules webapp` shows them). Only the admin changes them; the
 dashboard's **Rules** control validates the same cap and whitespace and writes the same project
@@ -387,11 +387,23 @@ dated `Lessons:` lines, then `END PROJECT_MEMORY`); an over-limit or malformed b
 and the old memory stays. Home reads all of it; a new topic gets all facts and the lessons naming
 its files or issue. Topics cannot write it, they suggest lessons in a report or handover note. A
 fact naming files and its commit is marked **recheck** when those files change after that commit.
-The last five versions are kept: `/project memory webapp` shows the memory and versions,
-`/project memory webapp show <n>` shows one, and `/project memory webapp restore <n>` restores
-one. The dashboard's **Project memory** control shows the memory or a version in its answer and
-restores a version through the same record path; invalid actions are refused. When a new
-project gets its home topic, one bot surveys the code once and posts a facts draft in home.
+The last five versions are kept: `/project memory webapp` shows the memory, fill, last write,
+pending lesson candidates and versions, `/project memory webapp show <n>` shows one, and
+`/project memory webapp restore <n>` restores one. The dashboard's **Project memory** control
+shows the memory, fill, last write, pending candidates or a version in its answer and restores
+a version through the same record path; invalid actions are refused. When a new project gets
+its home topic, one bot surveys the code once and posts a facts draft in home.
+
+Lesson inbox: an explicit `LESSON: <text> [files: a, b] [#N]` line in any non-home project-topic
+reply (including report and handover replies) is stripped from the posted reply and kept as a
+pending candidate with a short id (`L1`, `L2`) and its source (topic, issue, commit, author) in
+a separate bounded store key (`memory-inbox/<key>`: 20 candidates, 300 characters each, 14-day
+expiry). Free prose is never scraped and home cannot add candidates. Candidate text is untrusted
+and is shown under an untrusted-data header in `/project memory`; the project brief carries only
+`Memory: N candidates pending` before Owed. Home clears named candidates with
+`MEMORY_INBOX: fold L3, L4` or `reject L5` (unnamed candidates stay), and the admin can reject
+with `/project memory webapp reject L3`; rejected lessons keep a hash fingerprint so they do not
+resurface.
 
 A coordinator can also set reasoning effort per assignment with
 `ASSIGN: @<bot> #<n> as developer effort <low|medium|high|xhigh|max>`, capped by the
