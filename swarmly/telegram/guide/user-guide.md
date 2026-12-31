@@ -96,7 +96,7 @@ project has no agents until assigned: give it exactly one coordinator with
 - Commands: `/project list`
 `/project list@bot` (or `/project list` in the admin's private chat with a bot) lists every
 project with its repository, state, topics, members, folder, monitoring, home-coordination,
-clean-names setting and home topic.
+clean-names, placement-guard settings and home topic.
 No project exists in `config.yaml`: the old `projects:` section is retired and refused by
 `swarmly-telegram check`.
 
@@ -140,7 +140,7 @@ directly from each repo, so a comment on a thread the bot never subscribed to st
 `/project list` shows each project's home topic.
 
 ## Pause, disable, archive, restore or remove a project
-- Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects, clean bot names, bot names, punctuation, unknown name, repair owed rows
+- Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects, clean bot names, bot names, punctuation, unknown name, repair owed rows, placement guard, place by repository, wrong topic, reminders, owed lines
 - Commands: `/project pause <key>`, `/project resume <key>`, `/project disable <key>`, `/project enable <key>`, `/project archive <key>`, `/project restore <key>`, `/project remove <key>`
 Admin-only project states: pause or disable stops routing, GitHub polling and owed wakes
 from the next heartbeat; resume or enable starts them again. Archive hides the project and
@@ -151,7 +151,11 @@ topics become orphans and old folders stay for `/cleanup`. `/project clean-names
 project; on by default, it cleans `WAIT`, `ASSIGN`, `PLAN`, hand-off and owed-line writers to
 a project member (case, a leading `@` and punctuation do not matter), refuses an unknown
 name with the valid member list, and repairs old owed rows once under the member alias or
-closes one that fits nobody.
+closes one that fits nobody. `/project placement-guard webapp off` (or the dashboard's
+**Placement guard** switch) restores the old raw placement for one project; on by default, it
+places reminders, owed rows, item notices and Admin inbox lines by repository, redirects a
+message sent to another project's topic to the right home topic (logging an error), and has
+new owed rows store their repository so a number alone never selects a topic.
 
 ## Open and manage topics
 - Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic, archive topic, restore topic, archived, undo archive, inactive topic, archive after

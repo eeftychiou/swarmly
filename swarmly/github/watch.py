@@ -31,7 +31,8 @@ from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
 from swarmly.telegram.merge_gate import is_docs_only
 from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
-                                       project_home_topic, project_members)
+                                       project_home_topic, project_members,
+                                       project_placement_guard)
 from swarmly.github.monitor_text import fenced_excerpt, fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
@@ -1510,7 +1511,10 @@ class GitHubWatcher:
                              exc_info=True)
                 found = None
             if isinstance(found, tuple) and len(found) == 2:
-                return int(found[0]), found[1]
+                place = (int(found[0]), found[1])
+                if self._placement_guard_on(repo) and self._foreign_topic(repo, place):
+                    return None                # another project's open link is not linked here
+                return place
             if inspect.ismethod(lookup):
                 # A real registry answered: no open link means none. Never fall through to
                 # channel.topic_for_text, which must not route a closed link unchecked (#886).
@@ -1531,7 +1535,10 @@ class GitHubWatcher:
                              exc_info=True)
                 return None
             if isinstance(found, tuple) and len(found) == 2:
-                return int(found[0]), found[1]
+                place = (int(found[0]), found[1])
+                if self._placement_guard_on(repo) and self._foreign_topic(repo, place):
+                    return None                # another project's open link is not linked here
+                return place
         return None
 
     def _closed_linked_topic(self, repo: str, number: Optional[int], *,
@@ -1628,8 +1635,23 @@ class GitHubWatcher:
             return False                               # the CLI path, or a test double
         return bool(self.channel.foreign_topic(repo, place))
 
+    def _placement_guard_on(self, repo: str) -> bool:
+        """Whether the project owning *repo* has the placement guard on (#1097)."""
+        want = str(repo or "").strip().lower()
+        if not want:
+            return True
+        try:
+            projects = self._effective_projects()
+        except Exception:                              # noqa: BLE001 - default on
+            return True
+        for project in projects.values():
+            if str(getattr(project, "repo", "") or "").strip().lower() == want:
+                return project_placement_guard(project)
+        return True
+
     async def _ci_wake_place(self, project: Any, repo: str, number: int,
-                             place: Tuple[int, Optional[int]]) -> Tuple[int, Optional[int]]:
+                             place: Tuple[int, Optional[int]]
+                             ) -> Optional[Tuple[int, Optional[int]]]:
         """Where a CI result goes, decided when it arrives and not when the watch was stored.
 
         A watch keeps the place of the message that named the PR, which may be Swarm pulse
@@ -1643,7 +1665,13 @@ class GitHubWatcher:
             return int(found[0]), found[1]
         if project is None:
             return place
-        return await self._event_place(project, repo, number)
+        if not project_placement_guard(project):
+            # The switch off restores the pre-#1097 fallback (project topic else General).
+            return await self._event_place(project, repo, number)
+        # The project owns the repository but has no home topic or single topic to take the
+        # result: None sends it to the Admin inbox with the project's name (#1097), never
+        # General.
+        return None
 
     def _swarm_logins(self) -> set:
         """Every GitHub login this swarm's bots act as, lower case, ``@`` stripped."""
@@ -3470,19 +3498,10 @@ class GitHubWatcher:
             logger.info("skipping CI wake for %s#%s: project %s is disabled",
                         watch["repo"], checks.number, project.key)
             return
-        chat_id, thread_id = await self._ci_wake_place(
+        place = await self._ci_wake_place(
             project, str(watch["repo"]), checks.number,
             (int(watch.get("chat_id") or self.config.identity.home_channel_id or 0),
              watch.get("thread_id")))
-        # The same guard the notification turns use (issue #24 review): a topic with no
-        # context id is refused rather than run into the shared General session. The watch
-        # is already spent by now, so a refused wake is reported once and not retried.
-        blocked = self._refused_topic(chat_id, thread_id)
-        if blocked:
-            outcome.errors.append(
-                f"CI wake for {watch['repo']}#{checks.number}: refused: {blocked}")
-            logger.error("CI wake for %s#%s refused: %s", watch["repo"], checks.number, blocked)
-            return
         text = (f"CI finished on {watch['repo']}#{checks.number}"
                 f"{f' ({checks.title[:80]})' if checks.title else ''}: {checks.summary()}.")
         if checks.state == "failure":
@@ -3493,6 +3512,41 @@ class GitHubWatcher:
                      "already on this head.")
         if checks.url:
             text += f"\n{checks.url}"
+        if place is None:
+            poster = getattr(self.channel, "post_admin_inbox_notice", None)
+            if callable(poster):
+                try:
+                    sent = await poster(
+                        str(getattr(project, "key", "") or ""),
+                        f"CI result for {watch['repo']}#{checks.number}: {checks.summary()}."
+                        + (f"\n{checks.url}" if checks.url else ""))
+                except Exception as exc:               # noqa: BLE001 - report, never crash poll
+                    outcome.errors.append(
+                        f"CI result for {watch['repo']}#{checks.number}: {exc}")
+                    logger.warning("CI result for %s#%s could not reach the Admin inbox: %s",
+                                   watch["repo"], checks.number, exc)
+                    return
+                if sent is None:
+                    outcome.errors.append(
+                        f"CI result for {watch['repo']}#{checks.number}: no Admin inbox is "
+                        f"bound to receive it (project {getattr(project, 'key', '')})")
+                    logger.error("CI result for %s#%s has no Admin inbox to land in: "
+                                 "project %s has no home topic", watch["repo"],
+                                 checks.number, getattr(project, "key", ""))
+                    return
+                outcome.ci_wakes += 1
+                return
+            place = (int(self.config.identity.home_channel_id or 0), None)
+        chat_id, thread_id = place
+        # The same guard the notification turns use (issue #24 review): a topic with no
+        # context id is refused rather than run into the shared General session. The watch
+        # is already spent by now, so a refused wake is reported once and not retried.
+        blocked = self._refused_topic(chat_id, thread_id)
+        if blocked:
+            outcome.errors.append(
+                f"CI wake for {watch['repo']}#{checks.number}: refused: {blocked}")
+            logger.error("CI wake for %s#%s refused: %s", watch["repo"], checks.number, blocked)
+            return
         if project is None and router is not None:
             project = router.project_for(chat_id, thread_id)
         if self._wants_claude_review(checks):

@@ -138,6 +138,7 @@ from swarmly.telegram.projects import (
     project_fallback_topic,
     project_home_coordination,
     project_clean_names,
+    project_placement_guard,
     project_home_topic,
     project_monitoring,
     project_members,
@@ -910,6 +911,10 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                  "_project_clean_names"),
     "clean_names": ProjectAction("/project clean_names <key> on|off",
                                  "_project_clean_names", alias=True),
+    "placement-guard": ProjectAction("/project placement-guard <key> on|off",
+                                     "_project_placement_guard"),
+    "placement_guard": ProjectAction("/project placement_guard <key> on|off",
+                                     "_project_placement_guard", alias=True),
     "archive-after": ProjectAction(
         "/project archive-after <key> [<closed-hours> <inactive-days>]",
         "_project_archive_after"),
@@ -8540,8 +8545,9 @@ class AgentChannel:
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
         if note.action in ("project.monitor", "project.home_coordination",
-                           "project.clean_names", "project.archive_after",
-                           "project.effort_max", "project.rules", "project.memory"):
+                           "project.clean_names", "project.placement_guard",
+                           "project.archive_after", "project.effort_max",
+                           "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
         elif target not in ("*", me.lower()):
@@ -8632,8 +8638,8 @@ class AgentChannel:
             # command writes it directly too).
             return f"accepted: {action} -- audit only; the record was written directly"
         if action in ("project.monitor", "project.home_coordination",
-                      "project.clean_names", "project.archive_after",
-                      "project.effort_max"):
+                      "project.clean_names", "project.placement_guard",
+                      "project.archive_after", "project.effort_max"):
             # #827 / #980 / #1021 / #1070 / #1096: a project setting from the desk/page.
             # Only the coordinator writes the shared record (the setting is swarm-wide,
             # not per bot).
@@ -8649,6 +8655,8 @@ class AgentChannel:
                 setter = self._home_coordination_set
             elif action == "project.clean_names":
                 setter = self._clean_names_set
+            elif action == "project.placement_guard":
+                setter = self._placement_guard_set
             elif action == "project.effort_max":
                 setter = self._effort_max_set
             else:
@@ -9040,7 +9048,8 @@ class AgentChannel:
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
                 "item.nudge", "topic.new", "project.monitor",
                 "project.home_coordination", "project.clean_names",
-                "project.archive_after", "project.effort_max", "project.rules",
+                "project.placement_guard", "project.archive_after",
+                "project.effort_max", "project.rules",
                 "project.memory", "schedule.add", "schedule.cancel")
 
     #: The controls that only *report*, read off the one table in
@@ -10444,6 +10453,8 @@ class AgentChannel:
             return await self._home_coordination_set(target, value)
         if action == "project.clean_names":
             return await self._clean_names_set(target, value)
+        if action == "project.placement_guard":
+            return await self._placement_guard_set(target, value)
         if action == "project.archive_after":
             return await self._archive_after_set(target, value)
         if action == "project.effort_max":
@@ -13823,6 +13834,7 @@ class AgentChannel:
         # Round 5.5 (#164): the items this round still has open, so the orphan invariant can
         # name the ones no row owes -- #146 at 09:13, where nothing said the round was stuck.
         open_items: List[Any] = []
+        item_repos: Dict[str, str] = {}
         heads: Dict[str, str] = {}
         # An item is tracked under its issue (#227) but its rows are often written under its
         # PR (#230: "WAIT merge #230 at <sha>"). The facts are said under both, or a merged PR
@@ -13891,18 +13903,22 @@ class AgentChannel:
                     # A new head answers the old head's verdicts and opens the new head's debts.
                     facts.append(Fact(kind="head", item=label, head=head))
                     fresh.extend(head_rows(item=label, head=head, roles=roles, at=moment,
-                                           opened_by=f"head {head} on {label}"))
+                                           opened_by=f"head {head} on {label}", repo=repo))
                     fresh.extend(fix_rows(item=label, head=head,
                                           developer=roles.get("developer", ""),
-                                          verdicts=verdicts, at=moment))
+                                          verdicts=verdicts, at=moment, repo=repo))
                     if green:
                         merge = merge_row(item=label, head=head,
                                           coordinator=roles.get("coordinator", ""),
-                                          ci_green=True, verdicts=verdicts, at=moment)
+                                          ci_green=True, verdicts=verdicts, at=moment,
+                                          repo=repo)
                         if merge is not None:
                             fresh.append(merge)
-                fresh.extend(progress_rows(items=[{**item, "key": item_key}], at=moment))
+                fresh.extend(progress_rows(items=[{**item, "key": item_key}], at=moment,
+                                           repo=repo))
                 open_items.append((item_key, item))
+                if repo:
+                    item_repos[str(item_key).lstrip("#")] = repo
                 if str(item.get("waits_on") or "").strip().lower() in ("admin", "owner", "human"):
                     fresh.append(admin_row(
                         question=str(item.get("note") or f"waiting on the admin on {label}"),
@@ -13976,6 +13992,10 @@ class AgentChannel:
         live_now = [row for row in table.values() if not _next_actor_row(row)]
         orphaned = orphans(open_items, live_now,
                            coordinator=roles.get("coordinator", ""), roles=roles, at=moment)
+        for row in orphaned:
+            repo_orphan = item_repos.get(str(row.item).lstrip("#"), "")
+            if repo_orphan:
+                row.repo = repo_orphan
         fresh.extend(orphaned)
         keeping = {row.id for row in orphaned}
         covered = {f"#{str(key).lstrip('#')}" for key, _item in open_items}
@@ -14208,6 +14228,9 @@ class AgentChannel:
         the item; then the one repo configured. A guess is never made: a row read in the
         wrong repo would be closed by another repo's PR, for good. Lower case: GitHub's is.
         """
+        stored = str(getattr(row, "repo", "") or "").strip().lower()
+        if stored:
+            return stored
         named = _OWED_WAKE_REPO.search(str(row.opened_by or "")) \
             if str(row.key_extra or "").startswith("wake#") else None
         if named:
@@ -15182,6 +15205,9 @@ class AgentChannel:
         record = store.read(K.topic(int(target_tid)))
         parsed_ref = self._parse_issue_ref(str(ref or ""))
         start_repo = str(parsed_ref[0]) if parsed_ref is not None else ""
+        if not start_repo:
+            start_project = self._project_for_topic_any(target_chat, target_tid)
+            start_repo = str(getattr(start_project, "repo", "") or "").strip().lower()
         existing = (self._work_link_for_item(record, f"#{int(number)}", start_repo)
                     if isinstance(record, dict) else None)
         if existing is not None and not self._work_link_needs_owner(existing):
@@ -15213,7 +15239,7 @@ class AgentChannel:
         repo_tag = f" repo={parsed_ref[0]}" if parsed_ref is not None else ""
         owed = self.owed_store()
         row = start_row(
-            item=f"#{int(number)}", debtor=coord, topic=token,
+            item=f"#{int(number)}", debtor=coord, topic=token, repo=start_repo,
             opened_by=(f"#{int(number)} routed to topic {int(target_tid)}"
                        + (f": {reason}" if reason else "") + repo_tag),
             at=time.time())
@@ -15768,13 +15794,27 @@ class AgentChannel:
                     deferred.add(wake.row)
                 done.append(f"{wake.row}: held: the tick's wake budget is spent")
                 continue
-            target = self._place_target(wake.topic)
-            if target is None:
+            row_obj = by_id.get(wake.row)
+            place = (self._owed_row_place(row_obj, keep_own=True) if row_obj is not None
+                     else (self._place_target(wake.topic) or (None, None)))
+            if place[0] is None and not str(wake.topic or "").strip() \
+                    and (row_obj is None or not self._owed_row_explicit_repo(row_obj)):
+                fallback = self._place_target("")
+                if fallback is not None:
+                    place = fallback
+            if place[0] is None:
                 if wake.adopted:
                     deferred.add(wake.row)
                 done.append(f"{wake.row}: held: no discussion to wake in")
                 continue
-            key = (int(target[0]), target[1])
+            key = (int(place[0]), place[1])
+            if self._is_admin_inbox_place(key):
+                self._post_notice(self._owed_wake_note(wake, row_obj), key[0], key[1],
+                                  **self._item_context_kwargs(row_obj))
+                fired.add(key)
+                acted.append(wake)
+                done.append(f"{wake.row}: woke {wake.debtor} (Admin inbox)")
+                continue
             foreign_project = self._nonmember_topic(key[0], key[1])
             if foreign_project:
                 # §6.4: never wake a non-member into the project's topic.
@@ -15807,9 +15847,10 @@ class AgentChannel:
                         fired.add(key)
                     continue
                 budget.spend(round_key, now=moment)
-            self._run_owed_task(self._owed_wake_note(wake, by_id.get(wake.row)),
+            self._run_owed_task(self._owed_wake_note(wake, row_obj),
                                 key[0], key[1],
-                                self.topics.name(key[0], key[1]))
+                                self.topics.name(key[0], key[1]),
+                                **self._item_context_kwargs(row_obj))
             fired.add(key)
             turned += 1
             acted.append(wake)
@@ -15854,7 +15895,9 @@ class AgentChannel:
 
     # -- the frozen head (issue #183) ----------------------------------------------------
 
-    def _post_notice(self, text: str, chat_id: int, thread_id: Optional[int]) -> None:
+    def _post_notice(self, text: str, chat_id: int, thread_id: Optional[int], *,
+                     item_repo: Optional[str] = None,
+                     item_number: Any = None) -> None:
         """Post a machine notice without starting a turn, scheduled like every other task.
 
         Separated so the checks above stay testable without an event loop: a claim check runs on
@@ -15866,7 +15909,8 @@ class AgentChannel:
             logger.info("head freeze: %s", text)
             return
         self._self_tasks.add(asyncio.create_task(
-            self.send(text, chat_id=int(chat_id), thread_id=thread_id, notice=True)))
+            self.send(text, chat_id=int(chat_id), thread_id=thread_id, notice=True,
+                      item_repo=item_repo, item_number=item_number)))
         logger.debug("head freeze: posted a notice via %s", loop)
 
     def _round_facts(self) -> Dict[str, Dict[str, str]]:
@@ -15948,11 +15992,16 @@ class AgentChannel:
             key = f"{rewrite.item}:{rewrite.head}:{rewrite.now}"
             if not seen.first(key, now=now):
                 continue
-            target = self._place_target(getattr(by_id.get(rewrite.row), "topic", ""))
-            if target is None:
+            row_obj = by_id.get(rewrite.row)
+            place = (self._owed_row_place(row_obj, keep_own=True)
+                     if row_obj is not None
+                     else (self._place_target(getattr(rewrite, "topic", ""))
+                           or (None, None)))
+            if place[0] is None:
                 done.append(f"{rewrite.row}: held: nowhere to say it")
                 continue
-            self._post_notice(rewrite_notice(rewrite), target[0], target[1])
+            self._post_notice(rewrite_notice(rewrite), int(place[0]), place[1],
+                              **self._item_context_kwargs(row_obj))
             done.append(f"{rewrite.row}: flagged: head moved under review")
         if done:
             logger.info("head freeze: %s", "; ".join(done[:8]))
@@ -16172,11 +16221,21 @@ class AgentChannel:
             elif not coordinating:
                 done.append(f"{stall.row}: held: only the coordinator climbs this rung")
                 continue
-            target = self._place_target(row.topic)
-            if target is None:
+            place = self._owed_row_place(row, keep_own=True)
+            if place[0] is None and not str(getattr(row, "topic", "") or "").strip() \
+                    and not self._owed_row_explicit_repo(row):
+                place = self._place_target("") or place
+            if place[0] is None:
                 done.append(f"{stall.row}: held: nowhere to say it")
                 continue
-            key = (int(target[0]), target[1])
+            key = (int(place[0]), place[1])
+            if self._is_admin_inbox_place(key):
+                self._post_notice(stall.text, key[0], key[1],
+                                  **self._item_context_kwargs(row))
+                fired.add(key)
+                climbed.append(stall)
+                done.append(f"{stall.row}: {stall.step} (Admin inbox)")
+                continue
             foreign_project = self._nonmember_topic(key[0], key[1])
             if foreign_project:
                 # §6.4: a non-member is never woken into the project's topic.
@@ -16185,7 +16244,9 @@ class AgentChannel:
             if key in self._busy_since or key in fired:
                 done.append(f"{stall.row}: held: turn running")
                 continue
-            self._run_owed_task(stall.text, key[0], key[1], self.topics.name(key[0], key[1]))
+            self._run_owed_task(stall.text, key[0], key[1],
+                                self.topics.name(key[0], key[1]),
+                                **self._item_context_kwargs(row))
             fired.add(key)
             climbed.append(stall)
             done.append(f"{stall.row}: {stall.step}{' (admin)' if stall.step == STALL_ADMIN else ''}")
@@ -16269,6 +16330,9 @@ class AgentChannel:
             return
         items = items or {}
         project = self._project_for_topic_any(chat_id, thread_id)
+        handoff_repo = str(getattr(project, "repo", "") or "").strip().lower()
+        if not handoff_repo:
+            handoff_repo = self._owed_only_repo()
         resolver = None
         if project is not None:
             from swarmly.telegram.projects import project_clean_names
@@ -16305,7 +16369,7 @@ class AgentChannel:
                 rows.extend(handoff_rows(asked=[peer], asker=self.config.identity.alias,
                                          item=items.get(peer, ""), topic=topic, place=place,
                                          opened_by=f"hand-off in {topic or 'a topic'}",
-                                         resolve=resolver))
+                                         repo=handoff_repo, resolve=resolver))
             store.observe(rows)
             store.save_all(rows)               # one push for the whole reply, not one per peer
         except Exception:                          # noqa: BLE001 - reported, not swallowed
@@ -21881,6 +21945,36 @@ class AgentChannel:
         cfg_tid = int(getattr(self.config.limits, "admin_inbox_topic_id", 0) or 0)
         return cfg_tid if cfg_tid > 0 else None
 
+    def _admin_inbox_place(self) -> Optional[Tuple[int, Optional[int]]]:
+        """The Admin inbox as a ``(chat_id, thread_id)`` place, or None when unbound."""
+        inbox = self._admin_inbox_topic()
+        home = self.config.identity.home_channel_id
+        if not inbox or not home:
+            return None
+        return int(home), int(inbox)
+
+    def _is_admin_inbox_place(self, place: Optional[Tuple[int, Any]]) -> bool:
+        if not place or place[1] is None:
+            return False
+        try:
+            return self._is_admin_inbox(int(place[0]), int(place[1]))
+        except (TypeError, ValueError):
+            return False
+
+    def _project_key_for_row(self, row: Any) -> str:
+        """The project key an owed row belongs to, from its repo or its topic."""
+        repo = ""
+        try:
+            repo = self._owed_row_repo(row)
+        except Exception:                          # noqa: BLE001 - unknown project
+            repo = ""
+        project = self._project_of_repo(repo) if repo else None
+        if project is None and str(getattr(row, "topic", "") or "").strip():
+            target = self._place_target(str(row.topic))
+            if target is not None:
+                project = self._topic_owner(target)
+        return str(getattr(project, "key", "") or "").strip() if project is not None else ""
+
     def _validate_admin_inbox_target(self, chat_id: Optional[int],
                                      thread_id: Optional[int]) -> Optional[str]:
         """Return a refusal message if *thread_id* cannot be bound as Admin inbox, else None."""
@@ -24718,6 +24812,66 @@ class AgentChannel:
             return candidate
         return None
 
+    _ITEM_REPO_TEXT = re.compile(r"(?<![\w.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
+    _ITEM_REPO_URL = re.compile(
+        r"https?://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)")
+
+    def _item_from_text(self, text: Any) -> Optional[Tuple[str, int]]:
+        """The first ``(repo, number)`` a message names explicitly, or None (text order)."""
+        if not isinstance(text, str) or not text:
+            return None
+        found: List[Tuple[int, str, int]] = []
+        for pattern in (self._ITEM_REPO_URL, self._ITEM_REPO_TEXT):
+            match = pattern.search(text)
+            if match is not None:
+                found.append((match.start(), match.group(1).lower(), int(match.group(2))))
+        if not found:
+            return None
+        _at, repo, number = min(found, key=lambda item: item[0])
+        return repo, number
+
+    def _check_item_place(self, text: Any, destination: int,
+                          thread_id: Optional[int], *,
+                          item_repo: Optional[str] = None,
+                          item_number: Any = None,
+                          notice: bool = False,
+                          token: bool = False) -> Tuple[int, Optional[int]]:
+        """Last check before sending (#1097): never post an item in another project's topic.
+
+        The item's repository decides; a topic of another project is redirected to the right
+        home/linked topic (or the Admin inbox) and the mistake is logged as an error. Text
+        detection runs only on transport notices (not a model/token reply); callers with an
+        item pass *item_repo*/*item_number* explicitly.
+        """
+        repo = str(item_repo or "").strip().lower()
+        number = item_number
+        if not repo and item_number is None and notice and not token:
+            found = self._item_from_text(text)
+            if found is not None:
+                repo, number = found
+        if not repo:
+            return destination, thread_id
+        project = self._project_of_repo(repo)
+        if project is None or not project_placement_guard(project):
+            return destination, thread_id
+        place = (destination, thread_id)
+        if not self.foreign_topic(repo, place):
+            return destination, thread_id
+        right = self.repo_item_place(repo, number, place)
+        if right is None:
+            right = self._admin_inbox_place()
+        if right is None:
+            home = self.config.identity.home_channel_id
+            right = (int(home), None) if home else None
+        if right is None:
+            return destination, thread_id
+        wanted = (int(right[0]), right[1])
+        if wanted == (int(destination) if destination is not None else 0, thread_id):
+            return destination, thread_id
+        logger.error("placement: %s%s sent to foreign topic %s; redirected to %s",
+                     repo, f"#{number}" if number is not None else "", place, wanted)
+        return wanted
+
     def _approval_pr_topic(self, request: Any) -> Optional[Tuple[int, Optional[int]]]:
         """The open work topic linked to the card's PR, when the card itself has none."""
         if not request.number or not request.repo:
@@ -25157,13 +25311,15 @@ class AgentChannel:
             monitoring = "on" if project_monitoring(proj) else "off"
             coordination = "on" if project_home_coordination(proj) else "off"
             clean_names = "on" if project_clean_names(proj) else "off"
+            placement_guard = "on" if project_placement_guard(proj) else "off"
             effort_max = project_effort_max(proj) or "unset"
             home = project_home_topic(proj)
             home_text = str(home) if home is not None else "none"
             lines.append(
                 f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text} "
                 f"monitoring={monitoring} home_coordination={coordination} "
-                f"clean_names={clean_names} effort_max={effort_max} home={home_text}"
+                f"clean_names={clean_names} placement_guard={placement_guard} "
+                f"effort_max={effort_max} home={home_text}"
             )
         return "\n".join(lines)
 
@@ -26635,6 +26791,67 @@ class AgentChannel:
                 ref=self._alias_ref()), line))
         return reply
 
+    async def _project_placement_guard(self, call: _ProjectCall) -> str:
+        """``/project placement-guard <key> on|off``: placement check by repo (#1097)."""
+        event, args, store = call.event, call.args, call.store
+        from swarmly.state.records import now_iso
+        usage = "Usage: /project placement-guard <key> on|off"
+        if len(args) not in (2, 3):
+            return usage
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            record = None
+            try:
+                record = store.read(K.project(pkey)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                record = None
+            project = (self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if record is None and project is None:
+                return f"Unknown project '{pkey}'."
+            source = record if isinstance(record, dict) else project
+            state = "on" if project_placement_guard(source) else "off"
+            return f"Placement guard for '{pkey}' is {state}."
+        state = str(args[2] or "").strip().lower()
+        if state not in ("on", "off"):
+            return usage
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                project = (self.effective_projects().get(pkey)
+                           or self.config.projects.get(pkey))
+                if project is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_placement_guard(base)
+            if was == want:
+                return False, None, (
+                    f"Placement guard for '{pkey}' is already {state}.")
+            base["placement_guard"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Placement guard for '{pkey}' is now {state}."
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.placement_guard", pkey, author, time.time(),
+                done=True, value=state)
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
     async def _project_archive_after(self, call: _ProjectCall) -> str:
         """``/project archive-after <key> [<closed-hours> <inactive-days>]`` (#1021)."""
         event, args, store = call.event, call.args, call.store
@@ -26909,6 +27126,51 @@ class AgentChannel:
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, f"Clean bot names for '{pkey}' is now {state}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def _placement_guard_set(self, target: str, value: str) -> str:
+        """Set one project's placement guard on/off from the dashboard CONTROL (#1097)."""
+        key = str(target or "").strip().lstrip("@")
+        state = str(value or "").strip().lower()
+        usage = "Usage: /project placement-guard <key> on|off"
+        if state not in ("on", "off") or not key:
+            return usage
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_placement_guard(base)
+            if was == want:
+                return False, None, (
+                    f"Placement guard for '{pkey}' is already {state}.")
+            base["placement_guard"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Placement guard for '{pkey}' is now {state}."
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply
@@ -27987,11 +28249,15 @@ class AgentChannel:
         return "Swarm pulse" if self._is_pulse(int(home), thread_id) else None
 
     def token_barred(self, chat_id: Optional[int], thread_id: Optional[int]) -> Optional[str]:
-        """"General" or "Swarm pulse" when text from token space -- a model's reply, a peer's
-        bus answer, an agent's own post -- may not be posted there: they are transport-only
-        (admin, 25 Oct: "a code block of posting token space posts in General, pulse").
-        None: it may be posted."""
-        return self._home_place(chat_id, thread_id) if self._transport_only_on() else None
+        """"General", "Swarm pulse" or "Admin inbox" when text from token space -- a model's
+        reply, a peer's bus answer, an agent's own post -- may not be posted there: they are
+        transport-only (admin, 25 Oct: "a code block of posting token space posts in General,
+        pulse"). None: it may be posted."""
+        if not self._transport_only_on():
+            return None
+        if self._is_admin_inbox(chat_id, thread_id):
+            return "Admin inbox"
+        return self._home_place(chat_id, thread_id)
 
     # -- admin inbox topic (#950) ---------------------------------------------------------
     OWED_REFRESH_COOLDOWN = 5.0
@@ -28097,6 +28363,19 @@ class AgentChannel:
     def _inbox_link_record(self, action: str) -> Optional[Dict[str, Any]]:
         rec = self._inbox_links.get(str(action or "").strip())
         return rec if isinstance(rec, dict) else None
+
+    async def post_admin_inbox_notice(self, project_key: str, text: str) -> Optional[int]:
+        """Post one transport notice in the Admin inbox naming its project (#1097)."""
+        place = self._admin_inbox_place()
+        if place is None:
+            return None
+        body = str(text or "").strip()
+        if not body:
+            return None
+        key = str(project_key or "").strip()
+        if key:
+            body = f"{key}: {body}"
+        return await self._send_inbox_message(body)
 
     async def _send_inbox_message(self, text: str) -> Optional[int]:
         """Post one persistent message in the Admin inbox; None when unbound or refused."""
@@ -28488,7 +28767,10 @@ class AgentChannel:
                 if getattr(card.request, "conflict", False) else "✅ Done.")
             return
         url = inbox_links.message_link(card.chat_id, card.thread_id, card.message_id)
-        text = inbox_links.approval_action_text(card.request, url)
+        project = self._project_of_repo(card.request.repo)
+        project_key = (str(getattr(project, "key", "") or "")
+                       if project is not None and project_placement_guard(project) else "")
+        text = inbox_links.approval_action_text(card.request, url, project=project_key)
         await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
                                    target_thread=card.thread_id,
                                    target_message=card.message_id)
@@ -28594,8 +28876,48 @@ class AgentChannel:
             summary = f"{item}: {owes}"
         return summary
 
-    def _owed_row_place(self, row: Any) -> Tuple[Optional[int], Optional[int]]:
-        """The ``(chat_id, thread_id)`` where an admin owed row is needed, if known."""
+    def _owed_row_explicit_repo(self, row: Any) -> str:
+        """The repo a row itself records (#1097 field, WAKE --repo or WAIT repo= tag)."""
+        stored = str(getattr(row, "repo", "") or "").strip().lower()
+        if stored:
+            return stored
+        named = _OWED_WAKE_REPO.search(str(getattr(row, "opened_by", "") or "")) \
+            if str(getattr(row, "key_extra", "") or "").startswith("wake#") else None
+        if named:
+            return named.group(1).lower()
+        from swarmly.telegram.wait_line import row_repo
+        recorded = row_repo(row)
+        return recorded.lower() if recorded else ""
+
+    def _owed_row_context(self, row: Any) -> Tuple[str, Optional[int]]:
+        """The ``(repo, number)`` an owed row names, for item placement and notices."""
+        if row is None:
+            return "", None
+        repo = ""
+        try:
+            repo = self._owed_row_explicit_repo(row) or self._owed_row_repo(row)
+        except Exception:                          # noqa: BLE001 - unknown repo
+            repo = ""
+        item = str(getattr(row, "item", "") or "").strip()
+        number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else None
+        return str(repo or "").strip().lower(), number
+
+    def _item_context_kwargs(self, row: Any) -> Dict[str, Any]:
+        """Item context kwargs for notices/tasks only when the row names a repo."""
+        repo, number = self._owed_row_context(row)
+        return {"item_repo": repo, "item_number": number} if repo else {}
+
+    def _row_placement_guard_on(self, row: Any) -> bool:
+        repo, _number = self._owed_row_context(row)
+        project = self._project_of_repo(repo) if repo else None
+        if project is None and str(getattr(row, "topic", "") or "").strip():
+            target = self._place_target(str(row.topic))
+            if target is not None:
+                project = self._topic_owner(target)
+        return True if project is None else project_placement_guard(project)
+
+    def _owed_row_place_legacy(self, row: Any) -> Tuple[Optional[int], Optional[int]]:
+        """The pre-#1097 placement, restored when a project's placement guard is off."""
         home = self.config.identity.home_channel_id
         if not home:
             return None, None
@@ -28610,12 +28932,56 @@ class AgentChannel:
         item = str(getattr(row, "item", "") or "").strip()
         if item:
             try:
-                # The row's own repo, so #N never finds another project's #N.
                 found = self._linked_topic(item, repo=self._owed_row_repo(row) or None)
             except Exception:                      # noqa: BLE001
                 found = None
             if found is not None:
                 return int(found[0]), int(found[1])
+        return None, None
+
+    def _owed_row_place(self, row: Any, *, keep_own: bool = False
+                        ) -> Tuple[Optional[int], Optional[int]]:
+        """The ``(chat_id, thread_id)`` where an owed row's item belongs (#1097).
+
+        The repository decides for a new row (it stores ``repo``): the item's linked topic,
+        else its project's home topic, else a topic that project owns when the bot waits
+        there (*keep_own*), else the Admin inbox. A number alone never selects a topic. An
+        old row with no recorded repo keeps its own topic place when it has one. Turning the
+        project's placement guard off restores the old raw placement.
+        """
+        repo = self._owed_row_explicit_repo(row)
+        target: Optional[Tuple[int, Optional[int]]] = None
+        raw_topic = str(getattr(row, "topic", "") or "").strip()
+        if raw_topic:
+            target = self._place_target(raw_topic)
+        guard_repo = repo
+        if not guard_repo:
+            try:
+                guard_repo = self._owed_row_repo(row)
+            except Exception:                      # noqa: BLE001 - unknown repo
+                guard_repo = ""
+        guard_project = self._project_of_repo(guard_repo) if guard_repo else None
+        if guard_project is None and target is not None:
+            guard_project = self._topic_owner(target)
+        if guard_project is not None and not project_placement_guard(guard_project):
+            return self._owed_row_place_legacy(row)
+        if not repo and target is not None:
+            return int(target[0]), target[1]
+        if not repo:
+            repo = guard_repo
+        if repo:
+            item = str(getattr(row, "item", "") or "").strip()
+            number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else None
+            found = self.repo_item_place(repo, number, target, keep_own=keep_own)
+            if found is not None:
+                return int(found[0]), found[1]
+            if self._project_of_repo(repo) is not None:
+                inbox = self._admin_inbox_place()
+                if inbox is not None:
+                    return inbox
+                return None, None
+        if target is not None:
+            return int(target[0]), target[1]
         return None, None
 
     async def _sync_admin_owed_card(self, *, now: Optional[float] = None) -> None:
@@ -28653,10 +29019,14 @@ class AgentChannel:
             if action.startswith("owed:") and action not in wanted:
                 await self._retire_inbox_link(action, "✅ Closed.")
         for action, row in wanted.items():
-            target_chat, target_thread = self._owed_row_place(row)
+            target_chat, target_thread = self._owed_row_place(row, keep_own=True)
             url = inbox_links.message_link(target_chat, target_thread, None) \
-                if target_chat else ""
-            body = inbox_links.owed_text(self._owed_row_summary(row), url)
+                if target_chat and not self._is_admin_inbox_place(
+                    (target_chat, target_thread)) else ""
+            project_key = (self._project_key_for_row(row)
+                           if self._row_placement_guard_on(row) else "")
+            body = inbox_links.owed_text(self._owed_row_summary(row), url,
+                                         project=project_key)
             await self._put_inbox_link(
                 action, body,
                 target_chat=(int(target_chat) if target_chat else 0),
@@ -35771,8 +36141,14 @@ class AgentChannel:
             apply_role(adapter, self.config)
 
     def _run_owed_task(self, text: str, chat_id: int, thread_id: Optional[int],
-                       name: Optional[str]) -> None:
+                       name: Optional[str], *, item_repo: Optional[str] = None,
+                       item_number: Any = None) -> None:
         """An owed-row reminder or wake as an own brief that the loop brake counts (#520)."""
+        if item_repo:
+            allowed = self._check_item_place(
+                text, chat_id, thread_id, item_repo=item_repo,
+                item_number=item_number, notice=True)
+            chat_id, thread_id = allowed
         self._next_own_task_owed = True
         try:
             self._run_own_task(text, chat_id, thread_id, name)
@@ -37498,7 +37874,7 @@ class AgentChannel:
                                 if resolve_for_topic is not None else None)
             rows = handover_rows(
                 asked=[target], asker=sender, item=f"#{number}", topic=token, place=place,
-                opened_by=f"HANDOVER #{number}",
+                opened_by=f"HANDOVER #{number}", repo=repo,
                 at=time.time(), deadline=time.time() + hm.HANDOVER_TIMEOUT_SECONDS,
                 resolve=resolve_handover)
             owed.observe(rows)
@@ -39325,7 +39701,8 @@ class AgentChannel:
                    on_attempt=None, return_message_id: bool = False,
                    allow_when_frozen: bool = False, silent: bool = False,
                    notice: bool = False, address_peers: bool = True, token: bool = False,
-                   reroute: bool = True):
+                   reroute: bool = True, item_repo: Optional[str] = None,
+                   item_number: Any = None):
         """Post to the home channel, paced, escaped, and split when it is too long.
 
         A split message goes out as consecutive parts under one hold of the send lock, so
@@ -39354,27 +39731,37 @@ class AgentChannel:
             logger.warning("%s is transport-only: a post from token space is not posted "
                            "there: %r", barred, (text if isinstance(text, str) else "")[:120])
             return None
-        if not callable(text):
+        if callable(text):
+            # Resolve the text once its pacing slot is free, then send it through the same
+            # placement and token checks as a plain message (a redirect may change the place).
+            async with self._send_lock_for((destination, thread_id)):
+                await self._wait_for_slot((destination, thread_id))
+                resolved = text()
+                if not resolved or not drop_stray_silence(resolved).strip():
+                    return None
+                text = drop_stray_silence(resolved)
+        else:
             text = drop_stray_silence(text)          # the sentinel never reaches the group
-            if not text.strip():
+        if not text.strip():
+            return None
+        original = (int(destination) if destination is not None else 0, thread_id)
+        placed_chat, placed_thread = self._check_item_place(
+            text, destination, thread_id, item_repo=item_repo, item_number=item_number,
+            notice=notice, token=token)
+        redirected = ((int(placed_chat) if placed_chat is not None else 0, placed_thread)
+                      != original)
+        destination, thread_id = placed_chat, placed_thread
+        if token:
+            barred = self.token_barred(destination, thread_id)
+            if barred is not None:
+                logger.warning("%s is transport-only: a post from token space is not "
+                               "posted there: %r", barred, text[:120])
                 return None
-            self._watch_ci(text, destination, thread_id)
-            if token:
-                text = mark_model_text(text, self.config.limits.model_mark)
+        self._watch_ci(text, destination, thread_id)
+        if token:
+            text = mark_model_text(text, self.config.limits.model_mark)
         topic = (destination, thread_id)
         async with self._send_lock_for(topic):
-            if callable(text):
-                await self._wait_for_slot(topic)
-                text = text()
-                if not text or not drop_stray_silence(text).strip():
-                    return None
-                text = drop_stray_silence(text)
-                # The resolved text is what goes out, so it is what may name a PR: a watch
-                # taken from the callable's source would miss the link it renders
-                # (issue #24 review).
-                self._watch_ci(text, destination, thread_id)
-                if token:
-                    text = mark_model_text(text, self.config.limits.model_mark)
             parts = self.split_outgoing(strip_autolinks(str(text)),
                                         mark=bool(token and self.config.limits.model_mark))
             first = None
@@ -39382,14 +39769,16 @@ class AgentChannel:
             for index, part in enumerate(parts):
                 if thread_id is not None and topic in self._gone_topics:
                     # One lock for the bot: the first part was rerouted in place.
-                    await self._send_rest_in_general(parts[index:], index, chat_id,
+                    await self._send_rest_in_general(parts[index:], index, destination,
                                                      return_message_id, allow_when_frozen,
                                                      silent, notice=notice,
                                                      address_peers=address_peers)
                     break
                 try:
                     result = await self._send_locked(
-                        part, reply_to_message_id if index == 0 else None, chat_id,
+                        part,
+                        None if (redirected or index) else reply_to_message_id,
+                        destination,
                         on_attempt if index == 0 else None, return_message_id,
                         allow_when_frozen, address_peers=address_peers and index == 0,
                         thread_id=thread_id,
@@ -39411,8 +39800,8 @@ class AgentChannel:
                     # The topic went away mid-reply: the rest goes to General, from this part
                     # to the last under General's own lock, so nothing interleaves there.
                     result = await self._send_rest_in_general(
-                        parts[index:], index, chat_id, return_message_id, allow_when_frozen,
-                        silent, gone_from=thread_id, notice=notice,
+                        parts[index:], index, destination, return_message_id,
+                        allow_when_frozen, silent, gone_from=thread_id, notice=notice,
                         address_peers=address_peers)
                     if index == 0:
                         first = result

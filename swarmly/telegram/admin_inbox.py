@@ -99,7 +99,7 @@ def action_link_text(project: str, action: str, what: str, url: str) -> str:
     return f"{body}\n{url}" if url else body
 
 
-def approval_action_text(request: Any, url: str) -> str:
+def approval_action_text(request: Any, url: str, *, project: str = "") -> str:
     """The inbox line for a protected-path approval card."""
     repo = str(getattr(request, "repo", "") or "").strip()
     number = int(getattr(request, "number", 0) or 0)
@@ -114,13 +114,19 @@ def approval_action_text(request: Any, url: str) -> str:
     sha = str(getattr(request, "short", "") or "")
     if sha:
         head = f"{head} ({sha})"
+    proj = safe_title(str(project or "").strip())
+    if proj:
+        head = f"{proj} {head}"
     return f"{head}\n{url}" if url else head
 
 
-def owed_text(summary: str, url: str = "") -> str:
-    """The inbox line for one admin owed row, linking to where it is needed."""
+def owed_text(summary: str, url: str = "", *, project: str = "") -> str:
+    """The inbox line for one admin owed row, naming its project and linking to where needed."""
     clean = safe_title(str(summary or "").strip())
     body = f"Admin action: {clean}" if clean else "Admin action"
+    proj = safe_title(str(project or "").strip())
+    if proj:
+        body = f"{proj} {body}"
     return f"{body}\n{url}" if url else body
 
 

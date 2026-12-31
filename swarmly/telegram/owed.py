@@ -319,6 +319,9 @@ class Row:
     #: A CI result on the row's head answers the row whatever check it names.
     check: str = ""
     topic: str = ""                 # the discussion it belongs to (a tg- token)
+    #: The GitHub repository (owner/name, lower case) the item lives in (#1097). A number
+    #: alone never selects a topic; rows written before this field fall back to the old lookups.
+    repo: str = ""
     deadline: float = 0.0           # absolute; 0 means "no deadline"
     state: str = OPEN
     closed_by: str = ""             # the fact that closed it
@@ -376,6 +379,7 @@ class Row:
         self.escalated = bool(self.escalated)
         self.stalls = int(self.stalls or 0)
         self.key_extra = str(self.key_extra or "").strip()
+        self.repo = str(self.repo or "").strip().lower()
         self.flag = str(self.flag or "").strip()
         self.writer = _alias(self.writer)
         self.state = str(self.state or OPEN).strip().lower()
@@ -394,8 +398,16 @@ class Row:
     # -- identity --------------------------------------------------------------------
     @property
     def id(self) -> str:
-        """``<kind>:<item>[@<head>][@<key_extra>]:<debtor>`` -- the settlement rule, in a string."""
+        """``<kind>:<item>[@<head>][@<key_extra>]:<debtor>`` -- the settlement rule, in a string.
+
+        A row with a repository puts it in its item (``owner/repo#N``), so the same number
+        open in two projects is two rows; a row written before the field keeps its old id.
+        """
         item = self.item or "-"
+        if self.repo and item != "-":
+            raw = item.lstrip("#")
+            if "/" not in raw:
+                item = f"{self.repo}#{raw}"
         if self.head:
             item = f"{item}@{self.head}"
         if self.key_extra:
@@ -441,7 +453,8 @@ class Row:
             "debtor": self.debtor, "owes": self.owes, "waiting_on": self.waiting_on,
             "opened_by": self.opened_by, "observed": self.observed, "head": self.head,
             "check": self.check,
-            "topic": self.topic, "key_extra": self.key_extra, "flag": self.flag,
+            "topic": self.topic, "repo": self.repo,
+            "key_extra": self.key_extra, "flag": self.flag,
             "woken": self.woken, "wakes": int(self.wakes),
             "lifetime_wakes": int(self.lifetime_wakes),
             "woken_at": float(self.woken_at), "escalated": bool(self.escalated),
@@ -467,7 +480,8 @@ class Row:
             opened_by=str(data.get("opened_by") or ""),
             observed=str(data.get("observed") or ""), head=str(data.get("head") or ""),
             check=str(data.get("check") or ""),
-            topic=str(data.get("topic") or ""), key_extra=str(data.get("key_extra") or ""),
+            topic=str(data.get("topic") or ""), repo=str(data.get("repo") or ""),
+            key_extra=str(data.get("key_extra") or ""),
             flag=str(data.get("flag") or ""),
             woken=str(data.get("woken") or ""), wakes=int(data.get("wakes") or 0),
             lifetime_wakes=int(data.get("lifetime_wakes") or 0),
@@ -498,7 +512,7 @@ def _duration(seconds: float) -> str:
 
 def handoff_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic: str = "",
                  place: str = "", opened_by: str = "", at: Optional[float] = None,
-                 deadline: float = 0.0,
+                 deadline: float = 0.0, repo: str = "",
                  resolve: Optional[Callable[[str], str]] = None) -> List[Row]:
     """A peer mentioned with a request owes an answer -- **each** peer, not just the first.
 
@@ -520,14 +534,14 @@ def handoff_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic
             continue                        # a bot does not owe itself an answer
         rows.append(Row(kind="handoff", item=item, debtor=alias, owes="an answer",
                         waiting_on=who, opened_by=opened_by or f"hand-off in {topic or 'a topic'}",
-                        topic=topic, key_extra=place or topic, deadline=deadline,
-                        created_at=moment, updated_at=moment))
+                        topic=topic, repo=repo, key_extra=place or topic,
+                        deadline=deadline, created_at=moment, updated_at=moment))
     return rows
 
 
 def handover_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic: str = "",
                   place: str = "", opened_by: str = "", at: Optional[float] = None,
-                  deadline: float = 0.0,
+                  deadline: float = 0.0, repo: str = "",
                   resolve: Optional[Callable[[str], str]] = None) -> List[Row]:
     """A topic coordinator owes home a handover note for an issue (#982).
 
@@ -545,14 +559,14 @@ def handover_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topi
             continue
         rows.append(Row(kind="handover", item=item, debtor=alias, owes="a handover note",
                         waiting_on=who, opened_by=opened_by or f"HANDOVER {item or 'a topic'}",
-                        topic=topic, key_extra=place or topic, deadline=deadline,
-                        created_at=moment, updated_at=moment))
+                        topic=topic, repo=repo, key_extra=place or topic,
+                        deadline=deadline, created_at=moment, updated_at=moment))
     return rows
 
 
 def head_rows(*, item: str, head: str, roles: Mapping[str, str],
               opened_by: str = "", at: Optional[float] = None,
-              deadline: float = 0.0) -> List[Row]:
+              deadline: float = 0.0, repo: str = "") -> List[Row]:
     """A new head on a round item: CI owes a result, and the reviewer and QA owe verdicts.
 
     All three are bound to *that* head, and the head is required: a result or a verdict on
@@ -571,21 +585,23 @@ def head_rows(*, item: str, head: str, roles: Mapping[str, str],
         return []
     rows = [Row(kind="ci", item=item, head=head, debtor=CI, owes=f"a result on {head or item}",
                 opened_by=opened_by or f"head {head} pushed" if head else "item opened",
-                observed="pending", deadline=deadline, created_at=moment, updated_at=moment)]
+                repo=repo, observed="pending", deadline=deadline,
+                created_at=moment, updated_at=moment)]
     for role, what in (("review", "a review verdict"), ("qa", "a QA verdict")):
         alias = _alias(roles.get(role))
         if not alias:
             continue
         rows.append(Row(kind="verdict", item=item, head=head, debtor=alias,
                         owes=f"{what} on {head or item}",
-                        opened_by=opened_by or f"head {head} pushed",
+                        opened_by=opened_by or f"head {head} pushed", repo=repo,
                         deadline=deadline, created_at=moment, updated_at=moment))
     logger.debug("owed: %s opens %d row(s)", where, len(rows))
     return rows
 
 
 def fix_rows(*, item: str, head: str, developer: str, verdicts: Mapping[str, str],
-             at: Optional[float] = None, deadline: float = 0.0) -> List[Row]:
+             at: Optional[float] = None, deadline: float = 0.0,
+             repo: str = "") -> List[Row]:
     """A fix-first verdict or a QA fail means the developer owes a new head.
 
     Nothing else does: a merge verdict and a pass open no work for the developer, which is what
@@ -602,12 +618,13 @@ def fix_rows(*, item: str, head: str, developer: str, verdicts: Mapping[str, str
     return [Row(kind="fix", item=item, head=head, debtor=alias,
                 owes=f"a new head on {item}" + (f" after {head}" if head else ""),
                 waiting_on=", ".join(sorted(failed)), opened_by=f"{', '.join(sorted(failed))} "
-                f"on {head or item}", deadline=deadline, created_at=moment, updated_at=moment)]
+                f"on {head or item}", repo=repo, deadline=deadline,
+                created_at=moment, updated_at=moment)]
 
 
 def merge_row(*, item: str, head: str, coordinator: str, ci_green: bool,
               verdicts: Mapping[str, str], at: Optional[float] = None,
-              deadline: float = 0.0) -> Optional[Row]:
+              deadline: float = 0.0, repo: str = "") -> Optional[Row]:
     """CI green, a merge verdict and a QA pass on the same head: the coordinator owes a merge.
 
     All three on *this* head, or nothing: an approval on older code is not an approval of the
@@ -625,11 +642,11 @@ def merge_row(*, item: str, head: str, coordinator: str, ci_green: bool,
     return Row(kind="merge", item=item, head=head, debtor=alias,
                owes=f"a merge of {item}" + (f" at {head}" if head else ""),
                opened_by=f"CI green, review merge and QA pass on {head or item}",
-               deadline=deadline, created_at=moment, updated_at=moment)
+               repo=repo, deadline=deadline, created_at=moment, updated_at=moment)
 
 
 def progress_rows(*, items: Iterable[Mapping[str, Any]], at: Optional[float] = None,
-                  deadline: float = 0.0) -> List[Row]:
+                  deadline: float = 0.0, repo: str = "") -> List[Row]:
     """An unticked round item with an owner means that owner owes progress.
 
     A ticked item, or one with no owner, opens nothing: an item nobody holds is the
@@ -649,12 +666,13 @@ def progress_rows(*, items: Iterable[Mapping[str, Any]], at: Optional[float] = N
             continue
         rows.append(Row(kind="progress", item=f"#{key}", debtor=alias,
                         owes=f"progress on #{key}", opened_by="the round item is open",
+                        repo=str(entry.get("repo") or repo or ""),
                         deadline=deadline, created_at=moment, updated_at=moment))
     return rows
 
 
 def start_row(*, item: str, debtor: str, topic: str = "", opened_by: str = "",
-              at: Optional[float] = None) -> Row:
+              at: Optional[float] = None, repo: str = "") -> Row:
     """The row a routed item opens in its topic: its coordinator owes "assign or hold #N".
 
     It is a ``progress`` row with its own key so it never collides with the developer's
@@ -665,7 +683,7 @@ def start_row(*, item: str, debtor: str, topic: str = "", opened_by: str = "",
     label = str(item or "").strip()
     return Row(kind="progress", item=label, debtor=debtor,
                owes=f"assign or hold {label}" if label else "assign or hold the work",
-               topic=topic, key_extra=START_KEY, observed="unassigned",
+               topic=topic, repo=repo, key_extra=START_KEY, observed="unassigned",
                opened_by=opened_by or f"{label or 'the item'} routed to a topic",
                created_at=moment, updated_at=moment)
 
@@ -689,7 +707,7 @@ def admin_row(*, question: str, item: str = "", topic: str = "", asked_by: str =
     return Row(kind="admin", item=item, debtor=ADMIN, owes="an answer",
                key_extra=f"{topic or '-'}#q{digest}" if digest else "",
                waiting_on=_alias(asked_by), opened_by=opened_by, topic=topic,
-               deadline=deadline, created_at=moment, updated_at=moment)
+               repo=repo, deadline=deadline, created_at=moment, updated_at=moment)
 
 
 def self_step_row(*, debtor: str, step: str, topic: str = "", at: Optional[float] = None) -> Row:

@@ -22,6 +22,7 @@ from tests.test_telegram_channel import ADMIN_ID, event
 CURRENT_ACTIONS = [
     "list", "new", "add", "bind", "unbind", "home", "home-coordination",
     "home_coordination", "clean-names", "clean_names",
+    "placement-guard", "placement_guard",
     "archive-after", "effort-max", "max-effort", "effort_max",
     "rules", "memory",
     "pause", "resume",
@@ -34,6 +35,7 @@ CURRENT_USAGE = (
     "/project bind <key> | /project unbind <key> | /project home <key> | "
     "/project home-coordination <key> on|off | "
     "/project clean-names <key> on|off | "
+    "/project placement-guard <key> on|off | "
     "/project archive-after <key> [<closed-hours> <inactive-days>] | "
     "/project effort-max <key> [<level>|clear] | "
     "/project rules <key> [<text>|clear] | "

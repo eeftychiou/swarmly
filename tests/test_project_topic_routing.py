@@ -175,12 +175,12 @@ class OwedRowPlaceTests(RoutingCase):
             self.assertEqual(channel._owed_row_place(beta_row), (GROUP, B_WORK))
             self.assertEqual(channel._owed_row_place(alpha_row), (GROUP, A_WORK))
 
-    def test_an_unresolved_repo_keeps_the_old_unscoped_lookup(self):
+    def test_an_unresolved_repo_does_not_select_a_topic_by_number_alone(self):
         with TemporaryDirectory() as tmp:
             channel = self.channel(tmp, links={("", str(PR)): A_WORK})
             row = self.row()
             self.assertEqual(channel._owed_row_repo(row), "")
-            self.assertEqual(channel._owed_row_place(row), (GROUP, A_WORK))
+            self.assertEqual(channel._owed_row_place(row), (None, None))
 
 
 class NoHomeTopicTests(RoutingCase):
