@@ -212,7 +212,7 @@ class TestSupersededHeadsAndClosedPRs(unittest.TestCase):
         store.save_all([fix, ci])
 
         done = run(channel.owed_settle_from_github(now=NOW))
-        self.assertTrue(any("merge:#25@111aaaa:Hermes" in line for line in done), done)
+        self.assertTrue(any(f"merge:{REPO}#25@111aaaa:Hermes" in line for line in done), done)
         self.assertTrue(any("ci:#25@111aaaa:CI" in line for line in done), done)
         self.assertTrue(any("fix:#25@111aaaa:Codex" in line for line in done), done)
         self.assertEqual(store.open_rows(now=NOW), [])
@@ -226,7 +226,7 @@ class TestSupersededHeadsAndClosedPRs(unittest.TestCase):
         run(channel.owed_settle_from_github(now=NOW + 1000))
         channel.owed_sweep(now=NOW + 1000)
         open_ids = {r.id for r in store.open_rows(now=NOW + 1000)}
-        self.assertIn("merge:#25@111aaaa:Hermes", open_ids)
+        self.assertIn(f"merge:{REPO}#25@111aaaa:Hermes", open_ids)
 
 
 class TestUnreachableParking(unittest.TestCase):

@@ -15809,9 +15809,8 @@ class AgentChannel:
                 continue
             key = (int(place[0]), place[1])
             if self._is_admin_inbox_place(key):
-                wake_repo, wake_number = self._owed_row_context(row_obj)
                 self._post_notice(self._owed_wake_note(wake, row_obj), key[0], key[1],
-                                  item_repo=wake_repo or None, item_number=wake_number)
+                                  **self._item_context_kwargs(row_obj))
                 fired.add(key)
                 acted.append(wake)
                 done.append(f"{wake.row}: woke {wake.debtor} (Admin inbox)")
@@ -15848,12 +15847,10 @@ class AgentChannel:
                         fired.add(key)
                     continue
                 budget.spend(round_key, now=moment)
-            wake_repo, wake_number = self._owed_row_context(row_obj)
             self._run_owed_task(self._owed_wake_note(wake, row_obj),
                                 key[0], key[1],
                                 self.topics.name(key[0], key[1]),
-                                item_repo=wake_repo or None,
-                                item_number=wake_number)
+                                **self._item_context_kwargs(row_obj))
             fired.add(key)
             turned += 1
             acted.append(wake)
@@ -16003,10 +16000,8 @@ class AgentChannel:
             if place[0] is None:
                 done.append(f"{rewrite.row}: held: nowhere to say it")
                 continue
-            rewrite_repo, rewrite_number = self._owed_row_context(row_obj)
             self._post_notice(rewrite_notice(rewrite), int(place[0]), place[1],
-                              item_repo=rewrite_repo or None,
-                              item_number=rewrite_number)
+                              **self._item_context_kwargs(row_obj))
             done.append(f"{rewrite.row}: flagged: head moved under review")
         if done:
             logger.info("head freeze: %s", "; ".join(done[:8]))
@@ -16235,9 +16230,8 @@ class AgentChannel:
                 continue
             key = (int(place[0]), place[1])
             if self._is_admin_inbox_place(key):
-                stall_repo, stall_number = self._owed_row_context(row)
                 self._post_notice(stall.text, key[0], key[1],
-                                  item_repo=stall_repo or None, item_number=stall_number)
+                                  **self._item_context_kwargs(row))
                 fired.add(key)
                 climbed.append(stall)
                 done.append(f"{stall.row}: {stall.step} (Admin inbox)")
@@ -16250,11 +16244,9 @@ class AgentChannel:
             if key in self._busy_since or key in fired:
                 done.append(f"{stall.row}: held: turn running")
                 continue
-            stall_repo, stall_number = self._owed_row_context(row)
             self._run_owed_task(stall.text, key[0], key[1],
                                 self.topics.name(key[0], key[1]),
-                                item_repo=stall_repo or None,
-                                item_number=stall_number)
+                                **self._item_context_kwargs(row))
             fired.add(key)
             climbed.append(stall)
             done.append(f"{stall.row}: {stall.step}{' (admin)' if stall.step == STALL_ADMIN else ''}")
@@ -28909,6 +28901,11 @@ class AgentChannel:
         item = str(getattr(row, "item", "") or "").strip()
         number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else None
         return str(repo or "").strip().lower(), number
+
+    def _item_context_kwargs(self, row: Any) -> Dict[str, Any]:
+        """Item context kwargs for notices/tasks only when the row names a repo."""
+        repo, number = self._owed_row_context(row)
+        return {"item_repo": repo, "item_number": number} if repo else {}
 
     def _row_placement_guard_on(self, row: Any) -> bool:
         repo, _number = self._owed_row_context(row)
