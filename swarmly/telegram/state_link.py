@@ -4574,7 +4574,7 @@ class StateLink:
 
     async def sync_owed(self, store: Any, now: float) -> bool:
         """Write ``agent/<alias>/owed`` when this bot's rows changed. True if written."""
-        from swarmly.telegram.owed import Row, fold
+        from swarmly.telegram.owed import Row, fold, reopen_window_seconds
         key = K.agent(store.alias, "owed")
         own = store.read(key)
         # A malformed own key is replaced, never a reason to stop publishing (#298 review).
@@ -4617,13 +4617,13 @@ class StateLink:
         if callable(prune):
             keep_github = self.OWED_KEEP_CLOSED_SECONDS
             days_fn = getattr(self.channel, "max_age_days", None)
+            days = 7.0
             if callable(days_fn):
                 try:
-                    keep_github = max(keep_github, float(days_fn()) * 86400.0)
+                    days = days_fn()
                 except Exception:                      # noqa: BLE001 - keep a 7d default
-                    keep_github = max(keep_github, 7.0 * 86400.0)
-            else:
-                keep_github = max(keep_github, 7.0 * 86400.0)
+                    days = 7.0
+            keep_github = max(keep_github, reopen_window_seconds(days))
             try:
                 await asyncio.to_thread(prune, now=now,
                                         keep_seconds=self.OWED_KEEP_CLOSED_SECONDS,

@@ -182,6 +182,30 @@ class TestTopicGoneAutoClose(unittest.TestCase):
             self.assertFalse(saved.is_open, saved)
             self.assertEqual(saved.closed_by, "auto: tg-77 archived")
 
+    def test_an_archived_close_remembers_the_place_key_when_the_topic_token_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flags = {"ready": False}
+            row = ow.Row(kind="progress", item="#12", debtor="DeepSeek",
+                         owes="progress", topic="gen", created_at=1000.0,
+                         updated_at=1000.0)
+
+            def not_ready():
+                raise RuntimeError("the state store is not ready")
+
+            channel = make_channel()
+            channel.owed_store = lambda: ow.OwedStore(
+                "Hermes", state_dir=Path(tmp) / "state",
+                shared=(lambda: [row]) if flags["ready"] else not_ready)
+            channel._topic_token = lambda chat_id, thread_id: ""
+            channel._place_key = lambda chat_id, thread_id: "gen"
+            self.assertEqual(channel.close_owed_for_archived_topic(GROUP, 77), [])
+            self.assertEqual(channel._pending_gone_closes(), {"gen": 77})
+            flags["ready"] = True
+            self.assertEqual(len(channel.retry_gone_topic_closes()), 1)
+            saved = channel.owed_store().load(include_gone=True)[0]
+            self.assertFalse(saved.is_open, saved)
+            self.assertEqual(saved.closed_by, "auto: gen archived")
+
 
 class TestWaitDeduplication(unittest.TestCase):
     def channel(self, tmp):
@@ -325,6 +349,32 @@ class TestClosedRowsLeaveTheStore(unittest.TestCase):
             async def go():
                 await claude.store.start()
                 await deepseek.store.start()
+                closed = store_row("#12", "deepseek", "claudebot", state="closed")
+                closed.closed_by = "auto: org/app#12 closed"
+                closed.created_at = clock() - 7200
+                closed.updated_at = clock()
+                claude_store().save(closed)
+                await claude.sync_owed(claude.store, clock())
+                clock.t += 2 * 3600.0
+                await claude.store.refresh()
+                await claude.sync_owed(claude.store, clock())
+                published = claude.store.read("agent/claudebot/owed")["rows"]
+                local = [r for r in claude_store().load(include_gone=True)
+                         if r.item == "#12"]
+                return published, [(r.state, r.closed_by) for r in local]
+            published, local = asyncio.run(go())
+        self.assertEqual(published, [])
+        self.assertEqual(local, [("closed", "auto: org/app#12 closed")])
+
+    def test_max_age_days_zero_keeps_a_github_closed_row_local_after_the_prune(self):
+        base = _store_tests.StoreModeLinkTests()
+        clock, claude, deepseek = base.links()
+        claude.channel.max_age_days = lambda: 0.0
+        with tempfile.TemporaryDirectory() as tmp:
+            claude_store = base.holding(claude, tmp, "c")
+
+            async def go():
+                await claude.store.start()
                 closed = store_row("#12", "deepseek", "claudebot", state="closed")
                 closed.closed_by = "auto: org/app#12 closed"
                 closed.created_at = clock() - 7200

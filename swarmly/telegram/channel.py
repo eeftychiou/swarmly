@@ -5458,21 +5458,24 @@ class AgentChannel:
         gone-topic retry memory so the next beat closes the rows with the archived reason.
         """
         token = ""
+        memory_token = ""
         try:
             token = str(self._topic_token(chat_id, thread_id) or "")
-            if not token and not self._place_key(chat_id, thread_id):
+            place = str(self._place_key(chat_id, thread_id) or "")
+            memory_token = token or place
+            if not memory_token:
                 return []
             closed = self._close_rows_keyed_to_topic(chat_id, thread_id, "archived",
                                                      now=now, token=token)
-            if token:
-                self._forget_gone_topic_close(token)
+            self._forget_gone_topic_close(memory_token)
             return closed
         except Exception:                          # noqa: BLE001 - archive must not fail
             logger.warning("owed: could not close the rows of archived topic %s", thread_id,
                            exc_info=True)
-            if token:
+            if memory_token:
                 try:
-                    self._remember_gone_topic_close(token, thread_id, action="archived")
+                    self._remember_gone_topic_close(memory_token, thread_id,
+                                                    action="archived")
                 except Exception:                  # noqa: BLE001 - retry memory is best effort
                     logger.warning("owed: could not remember the archived topic %s",
                                    thread_id, exc_info=True)
@@ -5514,13 +5517,15 @@ class AgentChannel:
         if pending is None:
             pending = {}
             saved = load_state(_state_file(self.config, "gone-topic-closes"),
-                               "gone topic closes").get("tokens") or {}
-            for token, thread_id in saved.items():
-                if isinstance(thread_id, int):
-                    pending[str(token)] = int(thread_id)
+                               "gone topic closes")
+            saved = saved if isinstance(saved, dict) else {}
+            tokens = saved.get("tokens") or {}
+            if isinstance(tokens, dict):
+                for token, thread_id in tokens.items():
+                    if isinstance(thread_id, int):
+                        pending[str(token)] = int(thread_id)
             self._gone_topic_closes = pending
-            actions = load_state(_state_file(self.config, "gone-topic-closes"),
-                                 "gone topic closes").get("actions") or {}
+            actions = saved.get("actions") or {}
             self.__dict__["_gone_topic_action_map"] = {
                 str(token): str(action) for token, action in actions.items()
                 if str(action) in ("closed", "archived")
@@ -15046,7 +15051,8 @@ class AgentChannel:
         here: the caller does that once the rows are saved, so a failed save or a stop between
         the two writes lets the next listing act on the revert again (Codex, #629)."""
         from swarmly.telegram.owed import MERGE_CLOSES_KINDS, OPEN, closing_refs, reverted_prs
-        window = float(self.max_age_days() or 7.0) * 86400.0
+        from swarmly.telegram.owed import reopen_window_seconds
+        window = reopen_window_seconds(self.max_age_days())
         settled = [row for row in rows
                    if not row.is_open and row.kind in MERGE_CLOSES_KINDS
                    and _OWED_ITEM.fullmatch(row.item or "")
@@ -15133,7 +15139,8 @@ class AgentChannel:
 
         Only those are read again after their rows close, so a reopen is seen; the window is
         ``owed.max_age_days``, beyond which a row would have expired anyway."""
-        window = float(self.max_age_days() or 7.0) * 86400.0
+        from swarmly.telegram.owed import reopen_window_seconds
+        window = reopen_window_seconds(self.max_age_days())
         keys: Set[Tuple[str, str]] = set()
         for row in rows:
             if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):

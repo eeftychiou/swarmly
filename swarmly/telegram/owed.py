@@ -191,6 +191,15 @@ def auto_reason(ref: Any, action: str) -> str:
     return f"auto: {str(ref or '').strip()} {str(action or '').strip()}".strip()
 
 
+def reopen_window_seconds(max_age_days: Any) -> float:
+    """The window reopen/revert read closed rows for (#622/#1112).
+
+    ``owed.max_age_days == 0`` means never expire open rows, and the reopen/revert readers
+    keep their existing 7-day fallback for it; one helper so prune and readers cannot drift.
+    """
+    return float(max_age_days or 7.0) * 86400.0
+
+
 def github_auto_close(value: Any) -> str:
     """How GitHub's auto-close ended a row or its ``closed_by`` text: merged/closed/"" (#1112).
 
