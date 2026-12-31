@@ -18,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from swarmly.github.watch import GitHubPollOutcome, GitHubWatcher
 from swarmly.state import keys as K
@@ -1185,6 +1186,102 @@ class OwedClockTests(QueueCase):
                 if row.kind == "admin" and row.item == f"#{PR}"]
         self.assertEqual(len(rows), 1, [row.line() for row in rows])
         self.assertEqual(rows[0].closed_by, "")
+
+
+class FollowUpTests(QueueCase):
+    """#1114: real card age in /approve list, one GitHub read per PR per beat, no idle writes."""
+
+    def _report(self, channel, head, at):
+        return channel.drift.make(
+            "protected_path_unapproved", "refused push #1114", at=at,
+            data={"repo": REPO, "number": PR, "head": head,
+                  "branch": "deepseek/fix", "subject": "Fix the gate",
+                  "title": "Fix the gate", "author": "DeepSeek",
+                  "files": [PROTECTED]})
+
+    def test_approve_list_shows_the_real_card_age_on_the_monotonic_clock(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        channel._clock = lambda: 1234.0           # monotonic uptime clock in production
+        wall = float(time.time())
+        run(channel._approval_check_pr(REPO, PR, now=wall))
+        channel._wall = lambda: wall + 30.0
+        lines = channel._approval_waiting_lines(now=channel._clock(), states={})
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("30s old", lines[0])
+        reply = run(channel._handle_approve(event(
+            "/approve list", author_id=ADMIN_ID, username="admin", is_bot=False,
+            thread_id=TOPIC, message_id=12)))
+        self.assertIn("30s old", reply)
+
+    def test_one_beat_reads_github_once_for_a_pr_checked_by_a_report_and_the_tick(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        github.calls.clear()
+        github.gate = gate_view(head=HEAD2, checks="pending")
+        channel.drift.rows.append(self._report(channel, HEAD2, 1010.0))
+        self.tick(channel, 1010.0)
+        self.assertEqual(len(github.calls), 1, github.calls)
+        self.assertEqual(self.record(channel).get("head"), HEAD2)
+        self.assertEqual(len(self.cards(self.chat)), 1, self.chat.messages)
+
+        # The cache lives only for that beat: the next one sees check results turn green.
+        github.calls.clear()
+        review2 = f"Verdict: merge at {HEAD2[:7]}\n\n— Antigravity"
+        qa2 = f"QA: pass at {HEAD2[:7]}\n— Reasonix"
+        sec2 = f"Security: pass at {HEAD2[:7]}\n— Antigravity"
+        github.gate = gate_view(head=HEAD2, comments=(review2, qa2, sec2),
+                                checks="green")
+        self.tick(channel, 1020.0)
+        self.assertEqual(len(github.calls), 1, github.calls)
+        self.assertEqual(self.record(channel).get("state"), "ready")
+
+    def test_unchanged_beats_write_neither_the_request_nor_the_owed_row(self):
+        from swarmly.telegram.owed import OwedStore
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+
+        writes = []
+        orig_write = channel.state_link.store.write
+
+        async def counting_write(key, value, **kw):
+            writes.append(key)
+            return await orig_write(key, value, **kw)
+
+        channel.state_link.store.write = counting_write
+        owed_calls = []
+        orig_save = OwedStore.save_all
+
+        def counting_save(self, rows):
+            owed_calls.append([row.id for row in rows])
+            return orig_save(self, rows)
+
+        with mock.patch.object(OwedStore, "save_all", counting_save):
+            self.tick(channel, 1010.0)
+            self.tick(channel, 1020.0)
+        self.assertEqual(writes, [], writes)
+        self.assertEqual(owed_calls, [], owed_calls)
+
+        # A real change still saves both: the request becomes ready and the owed row updates.
+        github.gate = gate_view(comments=(REVIEW, QA, SECURITY), checks="green")
+        with mock.patch.object(OwedStore, "save_all", counting_save):
+            self.tick(channel, 1100.0)
+        self.assertIn(REQUEST_KEY, writes)
+        self.assertTrue(owed_calls, "a changed owed row must be saved")
+        self.assertEqual(self.record(channel).get("state"), "ready")
+
+        # And a later idle beat again writes nothing.
+        writes.clear()
+        owed_calls.clear()
+        with mock.patch.object(OwedStore, "save_all", counting_save):
+            self.tick(channel, 1110.0)
+        self.assertEqual(writes, [], writes)
+        self.assertEqual(owed_calls, [], owed_calls)
 
 
 if __name__ == "__main__":

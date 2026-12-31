@@ -23079,7 +23079,8 @@ class AgentChannel:
 
     async def _approval_shared_gate(self, repo: str, number: int, *,
                                     client: Any = None,
-                                    view: Any = None
+                                    view: Any = None,
+                                    cache: Optional[Dict[Tuple[str, int], Any]] = None
                                     ) -> Tuple[Dict[str, Any], bool, bool]:
         """Read the merge-gate view one PR: ``(gate, checks_read, read_ok)``.
 
@@ -23087,7 +23088,17 @@ class AgentChannel:
         back to ``pr_view`` + ``pr_checks`` for clients/tests that only know those. *read_ok*
         is False when GitHub could not be read at all, so a request keeps its earlier state
         and says why it waits instead of closing or approving on an empty read.
+
+        *cache* is a per-beat map shared by every check in one ``_approvals_tick``: the same
+        PR read twice in that beat costs one GitHub call, and nothing outlives the beat, so a
+        new commit or verdict is still seen on the next one (#1114 S4).
         """
+        cache_key = (str(repo or "").strip().lower(), int(number or 0))
+        if cache is not None:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                gate_c, checks_c, read_c = cached
+                return dict(gate_c), bool(checks_c), bool(read_c)
         reader = client if client is not None else self._github_client()
         gate: Optional[Dict[str, Any]] = None
         fn = getattr(reader, "pr_gate", None)
@@ -23158,6 +23169,8 @@ class AgentChannel:
         if not isinstance(gate.get("statusCheckRollup"), list):
             gate["statusCheckRollup"] = []
         read_ok = bool(head)
+        if cache is not None:
+            cache[cache_key] = (dict(gate), bool(checks_ok), read_ok)
         return gate, bool(checks_ok), read_ok
 
     def _approval_readiness_for(self, gate: Mapping[str, Any], *, repo: str,
@@ -23205,7 +23218,8 @@ class AgentChannel:
                                         now: Optional[float] = None,
                                         client: Any = None,
                                         fallback_request: Optional[approval_mod.Request] = None,
-                                        revive_at: Optional[float] = None
+                                        revive_at: Optional[float] = None,
+                                        gate_cache: Optional[Dict[Tuple[str, int], Any]] = None
                                         ) -> Optional[approval_mod.Card]:
         """The shared-queue entry point for any trigger checking one PR (#1091)."""
         if not self._approval_queue_ready(repo):
@@ -23213,14 +23227,16 @@ class AgentChannel:
         async with self._approval_queue_lock:
             return await self._approval_shared_check_pr_locked(
                 repo, number, view=view, place=place, asked_by=asked_by, now=now,
-                client=client, fallback_request=fallback_request, revive_at=revive_at)
+                client=client, fallback_request=fallback_request, revive_at=revive_at,
+                gate_cache=gate_cache)
 
     async def _approval_shared_check_pr_locked(
             self, repo: str, number: int, *, view: Any = None,
             place: Optional[Tuple[int, Optional[int]]] = None, asked_by: str = "",
             now: Optional[float] = None, client: Any = None,
             fallback_request: Optional[approval_mod.Request] = None,
-            revive_at: Optional[float] = None
+            revive_at: Optional[float] = None,
+            gate_cache: Optional[Dict[Tuple[str, int], Any]] = None
     ) -> Optional[approval_mod.Card]:
         """Create/update the one request for this PR and head; caller holds the queue lock."""
         moment = self._approval_now(now)
@@ -23244,7 +23260,7 @@ class AgentChannel:
             return None
         from swarmly.telegram import governance as gov
         gate, checks_ok, read_ok = await self._approval_shared_gate(
-            repo, number_i, client=client, view=view)
+            repo, number_i, client=client, view=view, cache=gate_cache)
         meta = self._approval_pr_meta(gate)
         head = str(meta.get("head") or "").strip()
         if not read_ok and fallback_request is not None:
@@ -23374,6 +23390,7 @@ class AgentChannel:
             revive: bool = False
     ) -> Optional[approval_mod.Card]:
         me = K.norm(self.config.identity.alias)
+        before_record = json.dumps(record, sort_keys=True, default=str)
         entry = entry if entry is not None else approval_queue_mod.entry_for(record, head)
         existing = (entry if entry is not None
                     and (approval_queue_mod.is_live(entry) or revive) else None)
@@ -23438,12 +23455,19 @@ class AgentChannel:
             entry = existing
             entry["request"] = approval_mod.request_to_dict(request)
         old_state = approval_queue_mod.entry_state(entry)
+        prev_missing = list(entry.get("missing") or [])
+        prev_wait = str(entry.get("wait_reason") or "")
+        prev_request = entry.get("request")
         entry["missing"] = list(missing)
         entry["wait_reason"] = str(wait_reason or request.wait_reason or "")
         entry["state"] = state
         if old_state != state:
             entry["state_at"] = moment
-        entry["updated_at"] = moment
+        if (existing is None or old_state != state
+                or entry["missing"] != prev_missing
+                or entry["wait_reason"] != prev_wait
+                or entry["request"] != prev_request):
+            entry["updated_at"] = moment
         card = entry.get("card")
         if not isinstance(card, dict):
             card = approval_queue_mod.blank_card()
@@ -23537,8 +23561,9 @@ class AgentChannel:
         record["state"] = state
         record["owner"] = me
         record["closed_reason"] = ""
-        if not await self._approval_shared_save(record, now=moment):
-            return None
+        if json.dumps(record, sort_keys=True, default=str) != before_record:
+            if not await self._approval_shared_save(record, now=moment):
+                return None
         local = await self._approval_shared_apply_card(
             record, entry, request, now=moment, existing_card=local_card)
         await self._approval_shared_sync_inbox(record, entry, request, now=moment)
@@ -23658,6 +23683,7 @@ class AgentChannel:
         local.request = request_local
         local.chat_id = int(card.get("chat_id") or local.chat_id or 0)
         local.thread_id = card.get("thread_id")
+        local.posted_at = float(card.get("posted_at") or local.posted_at or 0.0)
         local.message_id = (int(card["message_id"])
                             if card.get("message_id") is not None else None)
         local.extra["shared_request"] = {"repo": request.repo,
@@ -23706,6 +23732,7 @@ class AgentChannel:
                             card["thread_id"] = int(thread)
                         card["pending"] = ""
                         card["posted_at"] = float(card.get("posted_at") or now)
+                        local.posted_at = float(card["posted_at"])
                         local.message_id = mid
                         local.chat_id = int(card.get("chat_id") or local.chat_id)
                         local.thread_id = card.get("thread_id")
@@ -23743,6 +23770,7 @@ class AgentChannel:
                     card["ready_card"] = ready
                     card["ready_at"] = float(now) if ready else 0.0
                     local.message_id = int(mid)
+                    local.posted_at = float(now)
                     local.extra["queued"] = False
                     local.extra["last_error"] = ""
                     self._save_approval_cards()
@@ -23780,6 +23808,7 @@ class AgentChannel:
                     card["ready_card"] = ready
                     card["ready_at"] = float(now) if ready else 0.0
                     local.message_id = int(mid)
+                    local.posted_at = float(now)
                     local.extra["queued"] = False
                     self._save_approval_cards()
                     await self._approval_shared_save(record, now=now)
@@ -23824,6 +23853,7 @@ class AgentChannel:
                             and old_mid not in card["old_message_ids"]:
                         card["old_message_ids"].append(old_mid)
                     local.message_id = int(mid)
+                    local.posted_at = float(now)
                     local.extra["queued"] = False
                     self._save_approval_cards()
                     await self._approval_shared_save(record, now=now)
@@ -24399,6 +24429,19 @@ class AgentChannel:
             return True
         return str(getattr(row, "kind", "") or "").strip().lower() == "merge"
 
+    @staticmethod
+    def _approval_owed_same(row: Any, wanted: Any, *, reopen: bool = False) -> bool:
+        """Whether a stored owed row already says exactly what *wanted* says."""
+        fields = ("kind", "item", "debtor", "owes", "head", "repo", "topic",
+                  "opened_by", "state", "closed_by", "key_extra")
+        for name in fields:
+            if str(getattr(row, name, "") or "") != str(getattr(wanted, name, "") or ""):
+                return False
+        if reopen:
+            return float(getattr(row, "created_at", 0.0) or 0.0) == float(
+                getattr(wanted, "created_at", 0.0) or 0.0)
+        return True
+
     def _approval_owed_open(self, record: Dict[str, Any], entry: Dict[str, Any],
                             request: approval_mod.Request, *, now: float,
                             reopen: bool = False) -> None:
@@ -24407,11 +24450,24 @@ class AgentChannel:
         owned = self._approval_owed_row(record, entry, request, now=now)
         if reopen:
             owned.created_at = float(self._wall())
-        changed = [owned]
         try:
             rows = store.load(include_gone=True)
         except Exception:                          # noqa: BLE001 - cannot link old rows
             rows = []
+        existing = next((row for row in rows if row.id == owned.id), None)
+        changed: List[Any] = []
+        if existing is None or not self._approval_owed_same(existing, owned, reopen=reopen):
+            if existing is not None and existing.is_open and not reopen:
+                # The row already lives: keep what earlier beats learned about it and its
+                # creation time, so an unchanged row is not rewritten every beat (#1114 S4).
+                owned.created_at = existing.created_at
+                owned.woken = existing.woken
+                owned.wakes = existing.wakes
+                owned.lifetime_wakes = existing.lifetime_wakes
+                owned.woken_at = existing.woken_at
+                owned.escalated = existing.escalated
+                owned.stalls = existing.stalls
+            changed.append(owned)
         for row in rows:
             if not row.is_open or row.id == owned.id:
                 continue
@@ -24427,11 +24483,12 @@ class AgentChannel:
             row.closed_by = "linked to the approval card"
             row.updated_at = float(now)
             changed.append(row)
-        try:
-            store.save_all(changed)
-        except Exception:                          # noqa: BLE001 - card still works
-            logger.warning("approval cards: could not save the owned owed row",
-                           exc_info=True)
+        if changed:
+            try:
+                store.save_all(changed)
+            except Exception:                      # noqa: BLE001 - card still works
+                logger.warning("approval cards: could not save the owned owed row",
+                               exc_info=True)
 
     async def _approval_close_owed_for(self, repo: str, number: int, record: Dict[str, Any],
                                  *, now: float, reason: str,
@@ -24597,7 +24654,9 @@ class AgentChannel:
                     request, reason),
                 remove=True)
 
-    async def _approval_shared_tick_records(self, *, now: Optional[float] = None) -> int:
+    async def _approval_shared_tick_records(
+            self, *, now: Optional[float] = None,
+            gate_cache: Optional[Dict[Tuple[str, int], Any]] = None) -> int:
         """Refresh every live shared request this bot owns as coordinator (#1091)."""
         moment = self._approval_now(now)
         store = getattr(getattr(self, "state_link", None), "store", None)
@@ -24634,7 +24693,8 @@ class AgentChannel:
                     continue
                 result = await self._approval_shared_check_pr_locked(
                     repo, number, now=moment,
-                    fallback_request=approval_queue_mod.request_from_entry(current))
+                    fallback_request=approval_queue_mod.request_from_entry(current),
+                    gate_cache=gate_cache)
                 if result is not None:
                     acted += 1
         return acted
@@ -25098,6 +25158,7 @@ class AgentChannel:
         for pruned in self._prune_approval_cards():
             await self._sync_approval_inbox_link(pruned)
         posted = 0
+        gate_cache: Dict[Tuple[str, int], Any] = {}
         for row in list(getattr(self.drift, "rows", ())):
             if getattr(row, "kind", "") not in ("protected_path_unapproved",
                                                 "merge_gate_refused"):
@@ -25121,7 +25182,8 @@ class AgentChannel:
                     shared_card = await self._approval_shared_check_pr(
                         request.repo, request.number, now=now or moment,
                         asked_by=request.asked_by, fallback_request=request,
-                        revive_at=float(getattr(row, "at", 0.0) or 0.0))
+                        revive_at=float(getattr(row, "at", 0.0) or 0.0),
+                        gate_cache=gate_cache)
                     if shared_card is not None:
                         posted += 1
                     continue
@@ -25159,7 +25221,8 @@ class AgentChannel:
                 logger.warning("approval cards: could not post for %r", row.data,
                                exc_info=True)
         try:
-            posted += await self._approval_shared_tick_records(now=now)
+            posted += await self._approval_shared_tick_records(
+                now=now, gate_cache=gate_cache)
         except Exception:                          # noqa: BLE001 - shared refresh is best effort
             logger.warning("approval cards: shared request tick failed", exc_info=True)
         # #1025: a one-tap approval whose Undo window ended is recorded now, after any new
@@ -26373,8 +26436,15 @@ class AgentChannel:
         self, now: float,
         states: Optional[Dict[Tuple[str, int], Optional[str]]] = None,
     ) -> List[str]:
-        """Every card still awaiting a press, with its short head and age (#674 criterion 7)."""
+        """Every card still awaiting a press, with its short head and age (#674 criterion 7).
+
+        A shared-queue card's ``posted_at`` is wall time (#1091) while ``now`` is the
+        channel's uptime clock (monotonic in production); age a wall-time stamp against the
+        wall clock so it shows the real age instead of clamping a negative to 0s (#1114 S9).
+        """
         lines: List[str] = []
+        wall = self._wall()
+        mono = float(now) if now is not None else float(self._clock())
         waiting = [card for card in self._approval_cards.values()
                    if not card.extra.get("approved_at")
                    and not card.extra.get("closed_shared")]
@@ -26392,8 +26462,13 @@ class AgentChannel:
             if request.kind != approval_mod.RELEASE_KIND and request.number and request.repo:
                 if self._approval_pr_state(request.repo, request.number, states) is None:
                     unknown = " (state unknown)"
+            stamp = float(card.posted_at or 0.0)
+            if stamp <= 0.0:
+                age_now = stamp
+            else:
+                age_now = wall if stamp >= 1_000_000_000.0 else mono
             lines.append(f"- {where} head {request.short} ({state} card, "
-                         f"{self._age_seconds(now - card.posted_at)} old{moved}){unknown}")
+                         f"{self._age_seconds(age_now - stamp)} old{moved}){unknown}")
         return lines
 
     async def _handle_approve(self, event: ChannelEvent) -> Optional[str]:
