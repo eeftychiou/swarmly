@@ -5374,15 +5374,14 @@ class AgentChannel:
 
     def close_owed_for_gone_topic(self, chat_id: int, thread_id: Optional[int],
                                   context: Optional[str] = None) -> int:
-        """A deleted topic answers its hand-offs: nobody can reply there any more, so its open
-        hand-off rows close (live, 25 Oct: deleting finished topics left orphan debts, and
-        their reminders fired for hours). Returns how many closed.
+        """A closed or deleted topic ends every open owed row keyed to it (#1112).
 
-        A close that could not read the whole table closes nothing it can only guess at, and
-        the topic is remembered instead (#331): with the table on the state store, a deletion
-        during a restart read only this bot's own rows, so every hand-off the other bots
-        published stayed open and kept reminding. The memory survives a restart, and
-        :meth:`retry_gone_topic_closes` tries again on every beat until it succeeds.
+        Returns how many closed. A close that could not read the whole table closes nothing
+        it can only guess at, and the topic is remembered instead (#331): with the table on
+        the state store, a deletion during a restart read only this bot's own rows, so every
+        row the other bots published stayed open and kept reminding. The memory survives a
+        restart, and :meth:`retry_gone_topic_closes` tries again on every beat until it
+        succeeds.
         """
         if thread_id is None:
             return 0
@@ -5453,27 +5452,43 @@ class AgentChannel:
 
     def close_owed_for_archived_topic(self, chat_id: int, thread_id: int, *,
                                       now: Optional[float] = None) -> List[Any]:
-        """A topic was archived: close every open owed row keyed to it (#1112)."""
+        """A topic was archived: close every open owed row keyed to it (#1112).
+
+        If the table cannot be read yet (start/restart), the close is remembered in the
+        gone-topic retry memory so the next beat closes the rows with the archived reason.
+        """
+        token = ""
         try:
-            token = self._topic_token(chat_id, thread_id)
+            token = str(self._topic_token(chat_id, thread_id) or "")
             if not token and not self._place_key(chat_id, thread_id):
                 return []
-            return self._close_rows_keyed_to_topic(chat_id, thread_id, "archived",
-                                                   now=now, token=token)
+            closed = self._close_rows_keyed_to_topic(chat_id, thread_id, "archived",
+                                                     now=now, token=token)
+            if token:
+                self._forget_gone_topic_close(token)
+            return closed
         except Exception:                          # noqa: BLE001 - archive must not fail
             logger.warning("owed: could not close the rows of archived topic %s", thread_id,
                            exc_info=True)
+            if token:
+                try:
+                    self._remember_gone_topic_close(token, thread_id, action="archived")
+                except Exception:                  # noqa: BLE001 - retry memory is best effort
+                    logger.warning("owed: could not remember the archived topic %s",
+                                   thread_id, exc_info=True)
             return []
 
-    def _close_gone_topic_rows(self, token: str, thread_id: int) -> Optional[int]:
-        """Close the open rows keyed to gone/closed topic *token*; ``None`` when the store
-        could not be read, so the caller knows to try again rather than to call it done."""
+    def _close_gone_topic_rows(self, token: str, thread_id: int,
+                               action: str = "closed") -> Optional[int]:
+        """Close the open rows keyed to gone/closed/archived topic *token*; ``None`` when
+        the store could not be read, so the caller knows to try again rather than call it
+        done."""
         store = self.owed_store()
         rows = store.load(include_gone=True)
         if _store_unreadable(store):
             # Missing is not empty (#86): a table that could not be read is never "nothing is
             # owed here", so a close on it would be a guess (#331).
-            logger.info("owed: gone topic %s: the table is not readable yet; will retry",
+            logger.info("owed: topic %s: the table is not readable yet; will retry",
                         thread_id)
             return None
         from swarmly.telegram.owed import CLOSED, auto_reason
@@ -5482,10 +5497,11 @@ class AgentChannel:
                 if row.is_open and self._owed_row_keyed_to_place(row, token)]
         for row in done:
             row.state, row.closed_by, row.updated_at = (
-                CLOSED, auto_reason(token, "closed"), moment)
+                CLOSED, auto_reason(token, action), moment)
         if done:
             store.save_all(done)
-            logger.info("owed: topic %s is gone; closed %d row(s)", thread_id, len(done))
+            logger.info("owed: topic %s %s; closed %d row(s)", thread_id, action,
+                        len(done))
         return len(done)
 
     def _pending_gone_closes(self) -> Dict[str, int]:
@@ -5503,27 +5519,55 @@ class AgentChannel:
                 if isinstance(thread_id, int):
                     pending[str(token)] = int(thread_id)
             self._gone_topic_closes = pending
+            actions = load_state(_state_file(self.config, "gone-topic-closes"),
+                                 "gone topic closes").get("actions") or {}
+            self.__dict__["_gone_topic_action_map"] = {
+                str(token): str(action) for token, action in actions.items()
+                if str(action) in ("closed", "archived")
+            } if isinstance(actions, dict) else {}
         return pending
 
-    def _remember_gone_topic_close(self, token: str, thread_id: int) -> None:
-        """Keep a gone topic for the next beat: its close could not read the whole table."""
+    def _gone_topic_actions(self) -> Dict[str, str]:
+        self._pending_gone_closes()
+        actions = self.__dict__.get("_gone_topic_action_map")
+        if actions is None:
+            actions = {}
+            self.__dict__["_gone_topic_action_map"] = actions
+        return actions
+
+    def _gone_topic_state(self) -> None:
+        save_state(_state_file(self.config, "gone-topic-closes"),
+                   {"tokens": self._pending_gone_closes(),
+                    "actions": self._gone_topic_actions()},
+                   "gone topic closes")
+
+    def _remember_gone_topic_close(self, token: str, thread_id: int,
+                                   action: str = "closed") -> None:
+        """Keep a gone/archived topic for the next beat: its close could not read the table."""
+        token = str(token)
         pending = self._pending_gone_closes()
-        if pending.get(token) == int(thread_id):
+        actions = self._gone_topic_actions()
+        action = "archived" if str(action) == "archived" else "closed"
+        if pending.get(token) == int(thread_id) and actions.get(token, "closed") == action:
             return
         pending[token] = int(thread_id)
-        save_state(_state_file(self.config, "gone-topic-closes"), {"tokens": pending},
-                   "gone topic closes")
+        actions[token] = action
+        self._gone_topic_state()
 
     def _forget_gone_topic_close(self, token: str) -> None:
         """A close that read the table is done: a remembered topic is not retried (#331)."""
         pending = self._pending_gone_closes()
-        if pending.pop(str(token), None) is None:
+        actions = self._gone_topic_actions()
+        token = str(token)
+        removed = pending.pop(token, None)
+        actions.pop(token, None)
+        if removed is None:
             return
-        save_state(_state_file(self.config, "gone-topic-closes"), {"tokens": pending},
-                   "gone topic closes")
+        self._gone_topic_state()
 
     def retry_gone_topic_closes(self, *, now: Optional[float] = None) -> List[str]:
-        """Try the closes a deletion could not finish, once per beat, until they work (#331).
+        """Try the closes a deletion/archive could not finish, once per beat, until they
+        work (#331).
 
         Each is forgotten the moment its close read the whole table; one that still cannot be
         read stays remembered and costs the next beat one read.
@@ -5533,16 +5577,17 @@ class AgentChannel:
             return []
         said: List[str] = []
         for token, thread_id in list(pending.items()):
+            action = self._gone_topic_actions().get(token, "closed")
             try:
-                closed = self._close_gone_topic_rows(token, thread_id)
+                closed = self._close_gone_topic_rows(token, thread_id, action=action)
             except Exception:                          # noqa: BLE001 - the next beat tries
-                logger.warning("owed: could not close the hand-offs of gone topic %s",
-                               thread_id, exc_info=True)
+                logger.warning("owed: could not close the rows of %s topic %s",
+                               action, thread_id, exc_info=True)
                 continue
             if closed is None:
                 continue                               # still unreadable: kept for later
             self._forget_gone_topic_close(token)
-            said.append(f"gone topic {thread_id}: closed {closed} hand-off row(s)")
+            said.append(f"{action} topic {thread_id}: closed {closed} row(s)")
         if said:
             logger.info("owed: %s", "; ".join(said))
         return said
@@ -14308,9 +14353,11 @@ class AgentChannel:
         A WAIT that names the same owner, ref and kind as an open row updates that row
         instead of opening a second one. The row's own identity (item/head/key_extra) makes
         an exact re-WAIT the same row already; this also catches the cases the id alone missed
-        (a legacy row without a repo, a new head, a re-worded admin question on an item). The
-        oldest row's learned state is kept, and a retired identity is saved closed so no
-        writer's stale open copy resurrects it.
+        (a legacy row without a repo, a new head). A same-identity WAIT keeps the row's
+        learned state; a retired identity is saved closed and a new head starts fresh, so no
+        writer's stale open copy resurrects it and a parked row does not stay parked on new
+        work. Admin questions keep their question key (#209/#1048): two different questions
+        on one item stay two rows.
         """
         from swarmly.telegram.owed import OPEN, item_of
         from swarmly.telegram.wait_line import row_repo
@@ -14348,6 +14395,9 @@ class AgentChannel:
                 old_repo, new_repo = repo_of(old), repo_of(new)
                 if old_repo and new_repo and old_repo != new_repo:
                     return False
+                if old.kind == "admin" \
+                        and str(old.key_extra or "") != str(new.key_extra or ""):
+                    return False             # two different questions on one item (#209/#1048)
                 if old.kind in ("handoff", "handover") \
                         and str(old.topic or "") != str(new.topic or ""):
                     return False
@@ -14385,17 +14435,6 @@ class AgentChannel:
             old.deadline = new.deadline
             old.state, old.closed_by = OPEN, ""
 
-        def inherit(old: Any, new: Any) -> None:
-            new.created_at = old.created_at
-            new.observed = old.observed or new.observed
-            new.woken = old.woken
-            new.wakes = int(old.wakes or 0)
-            new.lifetime_wakes = int(old.lifetime_wakes or 0)
-            new.woken_at = float(old.woken_at or 0.0)
-            new.escalated = bool(old.escalated)
-            new.stalls = int(old.stalls or 0)
-            new.flag = old.flag
-
         pool = list(existing)
         out: Dict[str, Any] = {}
         closed: List[Any] = []
@@ -14422,7 +14461,6 @@ class AgentChannel:
                                        else f"deduplicated by WAIT ({new.id})")
                 candidate.updated_at = moment
                 closed.append(candidate)
-            inherit(candidate, new)
             out.pop(candidate.id, None)
             out[new.id] = new
         return closed, list(out.values())
@@ -14697,18 +14735,9 @@ class AgentChannel:
 
     @staticmethod
     def _github_auto_close(row: Any) -> str:
-        """How GitHub's auto-close ended *row*: ``"merged"``, ``"closed"`` or ``""`` (#1112).
-
-        Also reads the older ``... on GitHub`` reasons so rows closed before the upgrade
-        keep their reopen/revert behaviour. A topic's auto-close names no ``#N`` and answers
-        ``""``.
-        """
-        import re as _re
-        text = str(getattr(row, "closed_by", "") or "")
-        if text.endswith(" on GitHub"):
-            return "merged" if text.startswith("merged") else "closed"
-        found = _re.match(r"^auto:\s+\S*#\d+\s+(merged|closed)$", text)
-        return found.group(1) if found else ""
+        """How GitHub's auto-close ended *row*: ``"merged"``, ``"closed"`` or ``""`` (#1112)."""
+        from swarmly.telegram.owed import github_auto_close
+        return github_auto_close(row)
 
     def _owed_merged_path(self) -> Optional[Path]:
         from swarmly.telegram.wake import wake_dir_for

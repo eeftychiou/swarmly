@@ -14,6 +14,8 @@ from pathlib import Path
 
 from swarmly.state import keys as K
 from swarmly.telegram import owed as ow
+from swarmly.telegram.channel import OWED_GITHUB_RECHECK_SECONDS
+from swarmly.telegram.state_link import StateLink
 import tests.test_owed_on_store as _store_tests
 import tests.test_topic_archive_1021 as _archive_tests
 from tests.test_owed_github_settle import NOW, REPO, channel_with, progress
@@ -73,6 +75,16 @@ class TestAutoCloseOnGitHubEnds(unittest.TestCase):
             self.assertEqual(row.closed_by, f"auto: {REF}#983 closed", row.closed_by)
         pr_row = next(row for row in closed.values() if row.item == "#999")
         self.assertEqual(pr_row.closed_by, f"auto: {REF}#999 merged", pr_row.closed_by)
+
+    def test_a_fact_with_no_repo_closes_no_admin_row_that_names_a_repo(self):
+        one = admin_question(item="#12", repo="owner/one")
+        two = admin_question(item="#12", repo="owner/two")
+        ambiguous = ow.Fact(kind="close", item="#12")
+        self.assertIsNone(ow.closes(one, ambiguous))
+        self.assertIsNone(ow.closes(two, ambiguous))
+        named = ow.Fact(kind="close", item="#12", repo="owner/one")
+        self.assertIsNotNone(ow.closes(one, named))
+        self.assertIsNone(ow.closes(two, named))
 
 
 class TestTopicArchiveAutoClose(_archive_tests.ArchiveCase):
@@ -145,6 +157,31 @@ class TestTopicGoneAutoClose(unittest.TestCase):
                 self.assertEqual(saved[row.id].closed_by, "auto: tg-77 closed")
             self.assertTrue(saved[rows[3].id].is_open)
 
+    def test_an_archived_close_on_an_unreadable_store_is_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flags = {"ready": False}
+            row = ow.Row(kind="progress", item="#12", debtor="DeepSeek",
+                         owes="progress", topic="tg-77", created_at=1000.0,
+                         updated_at=1000.0)
+
+            def not_ready():
+                raise RuntimeError("the state store is not ready")
+
+            channel = make_channel()
+            channel.owed_store = lambda: ow.OwedStore(
+                "Hermes", state_dir=Path(tmp) / "state",
+                shared=(lambda: [row]) if flags["ready"] else not_ready)
+            channel._topic_token = lambda chat_id, thread_id: "tg-77"
+            channel._place_key = lambda chat_id, thread_id: "tg-77"
+            self.assertEqual(channel.close_owed_for_archived_topic(GROUP, 77), [])
+            self.assertEqual(channel._pending_gone_closes(), {"tg-77": 77})
+            flags["ready"] = True
+            said = channel.retry_gone_topic_closes()
+            self.assertEqual(len(said), 1, said)
+            saved = channel.owed_store().load(include_gone=True)[0]
+            self.assertFalse(saved.is_open, saved)
+            self.assertEqual(saved.closed_by, "auto: tg-77 archived")
+
 
 class TestWaitDeduplication(unittest.TestCase):
     def channel(self, tmp):
@@ -182,16 +219,37 @@ class TestWaitDeduplication(unittest.TestCase):
             # same owner, ref and kind, so it must replace that debt rather than add one.
             earlier = ow.Row(kind="verdict", item="#191", head="e326779",
                              debtor="Reasonix", owes="a review verdict",
-                             created_at=900.0, updated_at=900.0)
+                             created_at=900.0, updated_at=900.0,
+                             flag="unreachable", wakes=2, lifetime_wakes=2,
+                             stalls=1, escalated=True, woken="old", observed="no")
             store.save_all([earlier])
             channel.apply_wait_lines(
                 "New head.\nWAIT review #191 head a1b2c3d from Reasonix", self.event())
             open_rows = store.open_rows()
             self.assertEqual(len(open_rows), 1, open_rows)
             self.assertEqual(open_rows[0].head, "a1b2c3d")
+            self.assertEqual(open_rows[0].flag, "")
+            self.assertEqual((open_rows[0].wakes, open_rows[0].stalls,
+                              open_rows[0].escalated, open_rows[0].woken),
+                             (0, 0, False, ""))
             saved = {row.id: row for row in store.load(include_gone=True)}
             self.assertFalse(saved[earlier.id].is_open)
             self.assertTrue(open_rows[0].is_open)
+
+    def test_two_different_admin_questions_on_one_item_stay_two_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, store = self.channel(tmp)
+            channel.apply_wait_lines(
+                "Two questions.\nWAIT answer on approval of #12\n"
+                "WAIT answer on which name for #12", self.event())
+            open_rows = store.open_rows()
+            self.assertEqual(len(open_rows), 2, open_rows)
+            self.assertEqual({r.item for r in open_rows}, {"#12"})
+            self.assertEqual(len({r.id for r in open_rows}), 2)
+            # The same question asked again is one debt (#209).
+            channel.apply_wait_lines(
+                "Again.\nWAIT answer on approval of #12", self.event())
+            self.assertEqual(len(store.open_rows()), 2)
 
     def test_a_legacy_row_without_a_repo_is_updated_by_a_wait_that_names_one(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,6 +315,52 @@ class TestClosedRowsLeaveTheStore(unittest.TestCase):
         self.assertEqual(claude_rows, [])
         self.assertEqual(deepseek_rows, [])
 
+    def test_a_github_closed_row_leaves_the_snapshot_but_stays_local_for_reopen(self):
+        base = _store_tests.StoreModeLinkTests()
+        clock, claude, deepseek = base.links()
+        with tempfile.TemporaryDirectory() as tmp:
+            claude_store = base.holding(claude, tmp, "c")
+            deepseek_store = base.holding(deepseek, tmp, "d")
+
+            async def go():
+                await claude.store.start()
+                await deepseek.store.start()
+                closed = store_row("#12", "deepseek", "claudebot", state="closed")
+                closed.closed_by = "auto: org/app#12 closed"
+                closed.created_at = clock() - 7200
+                closed.updated_at = clock()
+                claude_store().save(closed)
+                await claude.sync_owed(claude.store, clock())
+                clock.t += 2 * 3600.0
+                await claude.store.refresh()
+                await claude.sync_owed(claude.store, clock())
+                published = claude.store.read("agent/claudebot/owed")["rows"]
+                local = [r for r in claude_store().load(include_gone=True)
+                         if r.item == "#12"]
+                return published, [(r.state, r.closed_by) for r in local]
+            published, local = asyncio.run(go())
+        self.assertEqual(published, [])
+        self.assertEqual(local, [("closed", "auto: org/app#12 closed")])
+
+    def test_a_row_closed_on_github_reopens_after_the_short_retention_prune(self):
+        channel, store = channel_with([progress("#610", "Codex"),
+                                       ow.Row(kind="handoff", item="#610",
+                                              debtor="Codex", owes="an answer",
+                                              created_at=NOW - 86400,
+                                              updated_at=NOW - 86400)],
+                                      {"#610": "closed"})
+        run(channel.owed_settle_from_github(now=NOW))
+        self.assertEqual(store.open_rows(now=NOW), [])
+        store.prune_closed(now=NOW + 2 * 3600.0,
+                           keep_seconds=StateLink.OWED_KEEP_CLOSED_SECONDS)
+        channel.owed_item_reader.states["#610"] = "open"
+        later = NOW + 2 * OWED_GITHUB_RECHECK_SECONDS
+        run(channel.owed_settle_from_github(now=later))
+        self.assertEqual(sorted(row.id for row in store.open_rows(now=later)),
+                         sorted([progress("#610", "Codex").id,
+                                 ow.Row(kind="handoff", item="#610", debtor="Codex",
+                                        owes="an answer").id]))
+
 
 class TestManualCloseReply(unittest.TestCase):
     def case(self, reply, rows):
@@ -284,6 +388,19 @@ class TestManualCloseReply(unittest.TestCase):
     def test_the_alias_form_without_the_handle_sign_closes_the_row(self):
         channel, store, admin_event, peer_event = self.case(
             "OWED CLOSE: owner/app#513 Reasonix — done", [self.progress()])
+        run(channel.handle_event(peer_event("@HermesBot tidy #513")))
+        self.assertEqual(store.open_rows(), [])
+
+    def test_the_reversed_debtor_then_item_form_closes_the_row(self):
+        channel, store, admin_event, peer_event = self.case(
+            "OWED CLOSE: @Reasonix #513 — done", [self.progress()])
+        run(channel.handle_event(peer_event("@HermesBot tidy #513")))
+        self.assertEqual(store.open_rows(), [])
+
+    def test_a_handle_resolving_to_the_row_alias_closes_the_row(self):
+        channel, store, admin_event, peer_event = self.case(
+            "OWED CLOSE: owner/app#513 @ReasonixBot — done", [self.progress()])
+        channel.config.peers["Reasonix"] = "ReasonixBot"
         run(channel.handle_event(peer_event("@HermesBot tidy #513")))
         self.assertEqual(store.open_rows(), [])
 

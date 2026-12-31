@@ -4597,10 +4597,10 @@ class StateLink:
                     own_states = {}
                     for data in published:
                         try:
-                            own = Row.from_dict(data)
+                            own_row = Row.from_dict(data)
                         except Exception:              # noqa: BLE001 - one bad row
                             continue
-                        own_states[own.id] = own.state
+                        own_states[own_row.id] = own_row.state
                     await asyncio.to_thread(reconcile, closed_by_id, own_states)
             except Exception:                          # noqa: BLE001 - a sync still runs
                 logger.debug("state: could not reconcile owed closures", exc_info=True)
@@ -4615,9 +4615,19 @@ class StateLink:
         # own-key copy (if another key still holds the row open) survives through `published`.
         prune = getattr(owed_store, "prune_closed", None)
         if callable(prune):
+            keep_github = self.OWED_KEEP_CLOSED_SECONDS
+            days_fn = getattr(self.channel, "max_age_days", None)
+            if callable(days_fn):
+                try:
+                    keep_github = max(keep_github, float(days_fn()) * 86400.0)
+                except Exception:                      # noqa: BLE001 - keep a 7d default
+                    keep_github = max(keep_github, 7.0 * 86400.0)
+            else:
+                keep_github = max(keep_github, 7.0 * 86400.0)
             try:
                 await asyncio.to_thread(prune, now=now,
-                                        keep_seconds=self.OWED_KEEP_CLOSED_SECONDS)
+                                        keep_seconds=self.OWED_KEEP_CLOSED_SECONDS,
+                                        keep_github_seconds=keep_github)
             except Exception:                          # noqa: BLE001 - pruning waits a beat
                 logger.debug("state: could not prune closed owed rows", exc_info=True)
         return not unchanged

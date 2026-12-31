@@ -191,6 +191,19 @@ def auto_reason(ref: Any, action: str) -> str:
     return f"auto: {str(ref or '').strip()} {str(action or '').strip()}".strip()
 
 
+def github_auto_close(value: Any) -> str:
+    """How GitHub's auto-close ended a row or its ``closed_by`` text: merged/closed/"" (#1112).
+
+    Also reads the older ``... on GitHub`` reasons so rows closed before the upgrade keep
+    their reopen/revert behaviour. A topic's auto-close names no ``#N`` and gives ``""``.
+    """
+    text = str(getattr(value, "closed_by", value) or "")
+    if text.endswith(" on GitHub"):
+        return "merged" if text.startswith("merged") else "closed"
+    found = re.match(r"^auto:\s+\S*#\d+\s+(merged|closed)$", text)
+    return found.group(1) if found else ""
+
+
 def github_ref(repo: Any, item: Any) -> str:
     """``owner/repo#N`` when the repo is known, else ``#N`` (the ref auto closes name)."""
     text = str(item or "").strip()
@@ -213,11 +226,13 @@ def _admin_repo_allows(row: Any, fact: "Fact") -> bool:
     it by its resolved repo.
     """
     wanted = str(getattr(fact, "repo", "") or "").strip().lower()
-    if not wanted:
-        return True
     if is_approval_wait(row):
         return _approval_wait_repo_matches(row, fact)
     recorded = _row_repo(row)
+    if not wanted:
+        # A fact with no repository is ambiguous across projects: close only a row that
+        # names none either. (An approval wait keeps its #1048 rule above.)
+        return not recorded
     return not recorded or recorded == wanted
 
 
@@ -1379,23 +1394,32 @@ class OwedStore:
                 logger.warning("owed: could not record the close of %s locally", row.id)
         return changed
 
-    def prune_closed(self, *, now: float, keep_seconds: float) -> int:
-        """Delete closed row files older than *keep_seconds* from this bot's state (#1112).
+    def prune_closed(self, *, now: float, keep_seconds: float,
+                     keep_github_seconds: Optional[float] = None) -> int:
+        """Delete closed row files past their retention from this bot's state (#1112).
 
-        The closure is already an op in the store's log, so the local copy is only needed
-        while retention or another writer's stale open copy can still fold against it.
+        Ordinary closed rows leave after *keep_seconds*. Rows GitHub's own facts closed
+        (``merged``/``closed`` on an item) are kept locally for *keep_github_seconds* (the
+        channel's ``owed.max_age_days`` window): ``_owed_reopenable_keys`` / ``_owed_revert_scan``
+        read them to owe the rows again when an issue reopens or a merge is reverted. They
+        still leave the published snapshot after *keep_seconds*; only the local copy stays.
         """
         directory = self.directory
         if directory is None or not directory.is_dir():
             return 0
-        cutoff = float(now) - max(0.0, float(keep_seconds))
+        keep = max(0.0, float(keep_seconds))
+        keep_github = max(keep, float(keep_github_seconds if keep_github_seconds is not None
+                                      else 7.0 * 86400.0))
         removed = 0
         for path in sorted(directory.glob("*.json")):
             try:
                 row = Row.from_dict(json.loads(path.read_text(encoding="utf-8")))
             except Exception:                    # noqa: BLE001 - leave what cannot be read
                 continue
-            if row.is_open or float(row.updated_at or 0.0) > cutoff:
+            if row.is_open:
+                continue
+            limit = keep_github if github_auto_close(row) else keep
+            if float(row.updated_at or 0.0) >= float(now) - limit:
                 continue
             try:
                 path.unlink()

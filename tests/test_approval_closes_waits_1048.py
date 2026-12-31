@@ -69,10 +69,13 @@ class ApprovalFactTests(unittest.TestCase):
         question = approval_wait(text="on the ruling", extra="tg-81#q2")
         for kind in ("merge", "close"):
             with self.subTest(kind=kind):
-                fact = ow.Fact(kind=kind, item=f"#{ISSUE}")
+                fact = ow.Fact(kind=kind, item=f"#{ISSUE}", repo=REPO)
                 self.assertIsNotNone(ow.closes(approval, fact))
                 # #1112: the end of the work closes every row keyed to the item, admin too.
                 self.assertIsNotNone(ow.closes(question, fact))
+                # A fact with no repository cannot tell two repos' questions apart.
+                self.assertIsNone(ow.closes(question, ow.Fact(kind=kind,
+                                                              item=f"#{ISSUE}")))
         fact = ow.Fact(kind="item_done", item=f"#{ISSUE}")
         self.assertIsNotNone(ow.closes(approval, fact))
         self.assertIsNone(ow.closes(question, fact))

@@ -934,8 +934,10 @@ what it closed.
 **The owed table closes, de-duplicates and prunes itself (#1112).** When an issue closes, a
 PR merges or closes, or a topic is archived or closed, every open owed row keyed to it closes
 with the reason `auto: <ref> closed`, `auto: <ref> merged` or `auto: <ref> archived` — admin
-rows included — recorded like a manual `OWED CLOSE:`. A new `WAIT` that matches an open row's
-owner, ref and kind updates that row instead of opening a second one. Closed rows leave the
+rows included — recorded like a manual `OWED CLOSE:`. For a topic archive/close that is every
+open row carrying its topic/place, including item rows whose `topic` names it. A new `WAIT`
+that matches an open row's owner, ref and kind updates that row instead of opening a second
+one (admin questions keep their question key). Closed rows leave the
 published snapshot after one hour (`OWED_KEEP_CLOSED_SECONDS`; the close stays in the op log),
 unless another bot's key still holds the row open. An `OWED CLOSE:` line that matches no row
 says `no open row matched` and lists the candidate rows; the handle form (`#N @debtor`), the
