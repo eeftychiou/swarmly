@@ -5401,26 +5401,91 @@ class AgentChannel:
         self._forget_gone_topic_close(token)
         return closed
 
-    def _close_gone_topic_rows(self, token: str, thread_id: int) -> Optional[int]:
-        """Close the open hand-off rows of gone topic *token*; ``None`` when the store could
-        not be read, so the caller knows to try again rather than to call it done."""
+    @staticmethod
+    def _owed_row_keyed_to_place(row: Any, token: str, place: str = "") -> bool:
+        """Whether *row* belongs to the discussion named by *token* / *place* (#1112)."""
+        places = {str(token or "").strip(), str(place or "").strip()}
+        places.discard("")
+        if not places:
+            return False
+        topic = str(getattr(row, "topic", "") or "").strip()
+        if topic and topic in places:
+            return True
+        extra = str(getattr(row, "key_extra", "") or "").strip()
+        if not extra:
+            return False
+        if extra in places:
+            return True
+        prefix = extra.split("#q", 1)[0].strip() if "#q" in extra else extra
+        return bool(prefix) and prefix in places
+
+    def _close_rows_keyed_to_topic(self, chat_id: int, thread_id: int, action: str, *,
+                                   now: Optional[float] = None,
+                                   token: Optional[str] = None) -> List[Any]:
+        """Close every open owed row keyed to a topic (#1112).
+
+        Used when the topic is archived or closed/deleted: every row that carries the topic
+        or its place closes with ``auto: <ref> <action>``, admin rows included.
+        """
+        from swarmly.telegram.owed import CLOSED, auto_reason
+        token = str(token if token is not None else self._topic_token(chat_id, thread_id) or "")
+        ref = token or f"topic-{int(thread_id)}"
+        place = ""
+        try:
+            place = str(self._place_key(chat_id, thread_id) or "")
+        except Exception:                          # noqa: BLE001 - the token still scopes it
+            place = ""
         store = self.owed_store()
-        rows = store.load()
+        rows = store.load(include_gone=True)
+        if _store_unreadable(store):
+            raise RuntimeError("the owed table is not readable yet")
+        moment = time.time() if now is None else float(now)
+        done = [row for row in rows
+                if row.is_open and self._owed_row_keyed_to_place(row, token, place)]
+        for row in done:
+            row.state, row.closed_by, row.updated_at = (
+                CLOSED, auto_reason(ref, action), moment)
+        if done:
+            store.save_all(done)
+            logger.info("owed: topic %s %s; closed %d row(s): %s", thread_id, action,
+                        len(done), ", ".join(row.id for row in done[:8]))
+        return done
+
+    def close_owed_for_archived_topic(self, chat_id: int, thread_id: int, *,
+                                      now: Optional[float] = None) -> List[Any]:
+        """A topic was archived: close every open owed row keyed to it (#1112)."""
+        try:
+            token = self._topic_token(chat_id, thread_id)
+            if not token and not self._place_key(chat_id, thread_id):
+                return []
+            return self._close_rows_keyed_to_topic(chat_id, thread_id, "archived",
+                                                   now=now, token=token)
+        except Exception:                          # noqa: BLE001 - archive must not fail
+            logger.warning("owed: could not close the rows of archived topic %s", thread_id,
+                           exc_info=True)
+            return []
+
+    def _close_gone_topic_rows(self, token: str, thread_id: int) -> Optional[int]:
+        """Close the open rows keyed to gone/closed topic *token*; ``None`` when the store
+        could not be read, so the caller knows to try again rather than to call it done."""
+        store = self.owed_store()
+        rows = store.load(include_gone=True)
         if _store_unreadable(store):
             # Missing is not empty (#86): a table that could not be read is never "nothing is
             # owed here", so a close on it would be a guess (#331).
             logger.info("owed: gone topic %s: the table is not readable yet; will retry",
                         thread_id)
             return None
-        done = []
-        for row in rows:
-            if row.is_open and row.kind == "handoff" and token in (row.topic, row.key_extra):
-                row.state = "closed"
-                row.closed_by = "topic deleted"
-                done.append(row)
+        from swarmly.telegram.owed import CLOSED, auto_reason
+        moment = time.time()
+        done = [row for row in rows
+                if row.is_open and self._owed_row_keyed_to_place(row, token)]
+        for row in done:
+            row.state, row.closed_by, row.updated_at = (
+                CLOSED, auto_reason(token, "closed"), moment)
         if done:
             store.save_all(done)
-            logger.info("owed: topic %s is gone; closed %d hand-off row(s)", thread_id, len(done))
+            logger.info("owed: topic %s is gone; closed %d row(s)", thread_id, len(done))
         return len(done)
 
     def _pending_gone_closes(self) -> Dict[str, int]:
@@ -12851,7 +12916,9 @@ class AgentChannel:
         if rows:
             try:
                 store = self.owed_store()
-                store.save_all(self._superseded_by(store, rows) + rows)
+                closed_dupes, rows = self._merge_wait_duplicates(store, rows)
+                superseded = self._superseded_by(store, rows)
+                store.save_all(closed_dupes + superseded + rows)
                 notes.extend(ack(row) for row in rows)
             except Exception as exc:               # noqa: BLE001 - said back, not swallowed
                 logger.warning("WAIT: the rows could not be recorded", exc_info=True)
@@ -13154,9 +13221,61 @@ class AgentChannel:
         closed: List[Any] = []
         closed_meta: List[Tuple[Any, str, str]] = []
         latest_admin = self._latest_admin_topic_message(chat_id, thread_id)
+        registry = getattr(getattr(self, "state_link", None), "store", None)
 
         def say_refused(why: str) -> None:
             notes.append(f"⚠️ OWED CLOSE refused: {why}")
+
+        def debtor_is(row: Any, written: str) -> bool:
+            """Handle and alias name the same bot; #1112 makes both close forms match."""
+            actual = str(getattr(row, "debtor", "") or "").strip()
+            wanted = str(written or "").strip()
+            if not actual or not wanted:
+                return False
+            if actual.lower() == wanted.lower():
+                return True
+            if self._owed_alias_for_name(actual).lower() == \
+                    self._owed_alias_for_name(wanted).lower():
+                return True
+            try:
+                from swarmly.telegram.bot_names import same_bot
+                return same_bot(wanted, actual, store=registry, config=self.config)
+            except Exception:                      # noqa: BLE001 - raw equality still stood
+                return False
+
+        def in_scope(row: Any) -> bool:
+            placed = self._owed_row_place_match(row, place, token, thread_id)
+            if placed is True:
+                return True
+            if placed is False:
+                return False
+            row_repo = self._owed_row_repo_for_close(row)
+            if not row_repo:
+                return False
+            return row_repo in topic_repos or (row_repo, item_of(row.item)) in linked
+
+        def candidate_text(candidates_rows: Sequence[Any]) -> str:
+            unique: List[Any] = []
+            seen_ids: Set[str] = set()
+            for row in candidates_rows or ():
+                if row.id in seen_ids:
+                    continue
+                seen_ids.add(row.id)
+                unique.append(row)
+            if not unique:
+                return "no open rows in this topic"
+            parts: List[str] = []
+            for row in unique[:8]:
+                subject = str(getattr(row, "subject", "") or "")
+                text = f"{row.debtor} owes {row.owes}"
+                if subject and subject.lower() not in str(row.owes).lower():
+                    text += f" for {subject}"
+                label = item_of(getattr(row, "item", ""))
+                if label and str(getattr(row, "kind", "")) != "admin":
+                    text += f" [{label} @{row.debtor}]"
+                parts.append(text)
+            more = f" (+{len(unique) - 8} more)" if len(unique) > 8 else ""
+            return "candidates: " + "; ".join(parts) + more
 
         for line in lines:
             if line.kind == "item":
@@ -13164,17 +13283,18 @@ class AgentChannel:
                 if line.repo and (topic_repos or linked) \
                         and line.repo not in topic_repos \
                         and (line.repo, label) not in linked:
-                    say_refused(f"{line.repo} is not this topic's repository")
+                    pool = [row for row in open_rows
+                            if item_of(row.item) == label
+                            or debtor_is(row, line.debtor)]
+                    say_refused(f"no open row matched {line.repo}{label} @{line.debtor} "
+                                f"(not this topic's repository) — {candidate_text(pool)}")
                     continue
                 allowed_repos = set(topic_repos)
                 if line.repo:
                     allowed_repos = {line.repo}
-                canonical = self._owed_alias_for_name(line.debtor).lower()
-                wanted = {line.debtor.lower(), canonical}
-                wanted.discard("")
                 same_item = [row for row in open_rows
                              if item_of(row.item) == label
-                             and str(row.debtor or "").strip().lower() in wanted]
+                             and debtor_is(row, line.debtor)]
                 matched: List[Any] = []
                 elsewhere = False
                 for row in same_item:
@@ -13204,10 +13324,20 @@ class AgentChannel:
                         continue
                     matched.append(row)
                 if not matched:
-                    if same_item or elsewhere:
-                        say_refused(f"{label} @{line.debtor} is not in this topic or repository")
-                    else:
-                        say_refused(f"no open owed row {label} @{line.debtor} in this topic")
+                    scope_rows = [row for row in open_rows if in_scope(row)]
+                    pool = [row for row in scope_rows
+                            if item_of(row.item) == label
+                            or debtor_is(row, line.debtor)]
+                    if not pool:
+                        pool = []
+                        if same_item or elsewhere:
+                            pool = [row for row in open_rows
+                                    if item_of(row.item) == label
+                                    or debtor_is(row, line.debtor)]
+                        if not pool:
+                            pool = scope_rows
+                    say_refused(f"no open row matched {label} @{line.debtor} in this "
+                                f"topic — {candidate_text(pool)}")
                     continue
                 for row in matched:
                     if not row.is_open:
@@ -13245,7 +13375,16 @@ class AgentChannel:
                                          or (row_repo, item_of(row.item)) in linked):
                             candidates.append(row)
                 if not candidates:
-                    say_refused(f"no open owed question {name!r} in this topic")
+                    scope_rows = [row for row in open_rows if in_scope(row)]
+                    pool = [row for row in scope_rows
+                            if str(getattr(row, "kind", "")) == "admin"]
+                    if not pool:
+                        pool = scope_rows
+                    if not pool:
+                        pool = [row for row in open_rows
+                                if str(getattr(row, "kind", "")) == "admin"]
+                    say_refused(f"no open row matched question {name!r} in this topic — "
+                                f"{candidate_text(pool)}")
                     continue
                 for row in candidates:
                     if not row.is_open:
@@ -13639,8 +13778,9 @@ class AgentChannel:
         if reason is None:
             return None
         me = str(self.config.identity.alias or "").strip()
-        row.state, row.closed_by, row.updated_at = (
-            "closed", f"closed by {me}: {reason}", moment)
+        row.state, row.updated_at = "closed", moment
+        row.closed_by = reason if str(reason).startswith("auto: ") else (
+            f"closed by {me}: {reason}")
         return row
 
     def owed_settle_topics_done(self, *, now: Optional[float] = None) -> List[str]:
@@ -14161,6 +14301,132 @@ class AgentChannel:
             logger.info("owed: %s", "; ".join(done[:8]))
         return done
 
+    def _merge_wait_duplicates(self, store: Any, rows: List[Any]
+                               ) -> Tuple[List[Any], List[Any]]:
+        """Fold new WAIT rows into matching open rows (#1112).
+
+        A WAIT that names the same owner, ref and kind as an open row updates that row
+        instead of opening a second one. The row's own identity (item/head/key_extra) makes
+        an exact re-WAIT the same row already; this also catches the cases the id alone missed
+        (a legacy row without a repo, a new head, a re-worded admin question on an item). The
+        oldest row's learned state is kept, and a retired identity is saved closed so no
+        writer's stale open copy resurrects it.
+        """
+        from swarmly.telegram.owed import OPEN, item_of
+        from swarmly.telegram.wait_line import row_repo
+        try:
+            existing = [row for row in store.load(include_gone=True) if row.is_open]
+        except Exception:                          # noqa: BLE001 - save still records them
+            return [], list(rows)
+        registry = getattr(getattr(self, "state_link", None), "store", None)
+
+        def same_owner(one: Any, two: Any) -> bool:
+            left, right = str(one or "").strip(), str(two or "").strip()
+            if not left or not right:
+                return False
+            if left.lower() == right.lower():
+                return True
+            if self._owed_alias_for_name(left).lower() == \
+                    self._owed_alias_for_name(right).lower():
+                return True
+            try:
+                from swarmly.telegram.bot_names import same_bot
+                return same_bot(left, right, store=registry, config=self.config)
+            except Exception:                      # noqa: BLE001 - raw equality stood
+                return False
+
+        def repo_of(row: Any) -> str:
+            recorded = str(getattr(row, "repo", "") or "").strip().lower()
+            return recorded or str(row_repo(row) or "").strip().lower()
+
+        def same_ref(old: Any, new: Any) -> bool:
+            if old.item or new.item:
+                if not (old.item and new.item):
+                    return False
+                if item_of(old.item) != item_of(new.item):
+                    return False
+                old_repo, new_repo = repo_of(old), repo_of(new)
+                if old_repo and new_repo and old_repo != new_repo:
+                    return False
+                if old.kind in ("handoff", "handover") \
+                        and str(old.topic or "") != str(new.topic or ""):
+                    return False
+                return True
+            # A question with no item is keyed by its own text/place; two different questions
+            # in one topic stay two debts (#209).
+            return (str(old.topic or "") == str(new.topic or "")
+                    and str(old.key_extra or "") == str(new.key_extra or ""))
+
+        def matches(old: Any, new: Any) -> bool:
+            return (old.is_open and old.kind == new.kind
+                    and same_owner(old.debtor, new.debtor) and same_ref(old, new))
+
+        def legacy_same_id(old: Any, new: Any) -> bool:
+            """Whether only a legacy row's missing repo makes the ids differ (#1097)."""
+            return (not repo_of(old) and bool(repo_of(new))
+                    and item_of(old.item) == item_of(new.item)
+                    and str(old.head or "") == str(new.head or "")
+                    and str(old.key_extra or "") == str(new.key_extra or ""))
+
+        def adopt(old: Any, new: Any) -> None:
+            """Update *old* from *new* while keeping identity and learned wake/stall state."""
+            had_repo = bool(str(getattr(old, "repo", "") or "").strip())
+            old.owes = new.owes
+            old.head = new.head
+            old.check = new.check
+            old.waiting_on = new.waiting_on or old.waiting_on
+            old.opened_by = new.opened_by or old.opened_by
+            old.topic = new.topic or old.topic
+            if new.key_extra and (not old.key_extra or old.kind == "admin"):
+                old.key_extra = new.key_extra
+            if had_repo:
+                old.repo = new.repo or old.repo
+            # A legacy row (no repo field) keeps its id; its repo resolves from opened_by.
+            old.deadline = new.deadline
+            old.state, old.closed_by = OPEN, ""
+
+        def inherit(old: Any, new: Any) -> None:
+            new.created_at = old.created_at
+            new.observed = old.observed or new.observed
+            new.woken = old.woken
+            new.wakes = int(old.wakes or 0)
+            new.lifetime_wakes = int(old.lifetime_wakes or 0)
+            new.woken_at = float(old.woken_at or 0.0)
+            new.escalated = bool(old.escalated)
+            new.stalls = int(old.stalls or 0)
+            new.flag = old.flag
+
+        pool = list(existing)
+        out: Dict[str, Any] = {}
+        closed: List[Any] = []
+        moment = time.time()
+        for new in rows:
+            candidate = next((row for row in out.values() if matches(row, new)), None)
+            persisted = False
+            if candidate is None:
+                candidate = next((row for row in pool if matches(row, new)), None)
+                if candidate is not None:
+                    pool.remove(candidate)
+                    persisted = True
+            if candidate is None:
+                out[new.id] = new
+                continue
+            if candidate.id == new.id or legacy_same_id(candidate, new):
+                adopt(candidate, new)
+                out[candidate.id] = candidate
+                continue
+            if persisted:
+                candidate.state = "closed"
+                candidate.closed_by = (f"superseded by head {new.head}"
+                                       if new.head and candidate.head != new.head
+                                       else f"deduplicated by WAIT ({new.id})")
+                candidate.updated_at = moment
+                closed.append(candidate)
+            inherit(candidate, new)
+            out.pop(candidate.id, None)
+            out[new.id] = new
+        return closed, list(out.values())
+
     @staticmethod
     def _superseded_by(store: Any, rows: List[Any]) -> List[Any]:
         """The open rows a new head-bound row replaces, closed (#520).
@@ -14428,6 +14694,21 @@ class AgentChannel:
     def _owed_ref_closed(self, row: Any) -> bool:
         """``OwedStore``'s ref filter (#801): an open row whose ref is closed or merged."""
         return self._owed_ref_state(row) is not None
+
+    @staticmethod
+    def _github_auto_close(row: Any) -> str:
+        """How GitHub's auto-close ended *row*: ``"merged"``, ``"closed"`` or ``""`` (#1112).
+
+        Also reads the older ``... on GitHub`` reasons so rows closed before the upgrade
+        keep their reopen/revert behaviour. A topic's auto-close names no ``#N`` and answers
+        ``""``.
+        """
+        import re as _re
+        text = str(getattr(row, "closed_by", "") or "")
+        if text.endswith(" on GitHub"):
+            return "merged" if text.startswith("merged") else "closed"
+        found = _re.match(r"^auto:\s+\S*#\d+\s+(merged|closed)$", text)
+        return found.group(1) if found else ""
 
     def _owed_merged_path(self) -> Optional[Path]:
         from swarmly.telegram.wake import wake_dir_for
@@ -14740,7 +15021,7 @@ class AgentChannel:
         settled = [row for row in rows
                    if not row.is_open and row.kind in MERGE_CLOSES_KINDS
                    and _OWED_ITEM.fullmatch(row.item or "")
-                   and str(row.closed_by or "").endswith(" on GitHub")
+                   and self._github_auto_close(row)
                    and moment - float(row.updated_at or 0.0) <= window]
         # Open rows count too: after a stop, a revert whose rows were saved is listed again and
         # its items held again, though nothing is left to reopen.
@@ -14828,8 +15109,7 @@ class AgentChannel:
         for row in rows:
             if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):
                 continue
-            if not str(row.closed_by or "").endswith(" on GitHub") \
-                    or str(row.closed_by).startswith("merged on GitHub"):
+            if self._github_auto_close(row) != "closed":
                 continue
             if moment - float(row.updated_at or 0.0) > window:
                 continue
@@ -14974,7 +15254,8 @@ class AgentChannel:
             for row in store.open_rows(now=moment, include_gone=True):
                 if not _OWED_ITEM.fullmatch(row.item):
                     continue
-                if row.kind not in _OWED_ITEM_KINDS and not is_approval_wait(row):
+                if row.kind not in _OWED_ITEM_KINDS and row.kind != "admin" \
+                        and not is_approval_wait(row):
                     continue
                 if row.kind == "admin" and is_approval_wait(row):
                     self._approval_wait_repo(row, tag=True)
@@ -15122,12 +15403,13 @@ class AgentChannel:
                 fact = Fact(kind="close", item=row.item, repo=key[0])
             elif (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
                 # #1012: every row naming the closed issue settles, not only progress/hand-off.
-                pr = closed_by_merge[(key[0], "#" + row.item.lstrip("#"))]
-                reason = closes(row, Fact(kind="merge", item=row.item))
+                from swarmly.telegram.owed import auto_reason, github_ref
+                reason = closes(row, Fact(kind="close", item=row.item, repo=key[0]))
                 if reason is None:
                     continue
                 row.state, row.updated_at = "closed", moment
-                row.closed_by = f"merged in {pr} (closes #{row.item.lstrip('#')}) on GitHub"
+                # An issue closed by a merged PR is the issue's end: name the issue's ref.
+                row.closed_by = auto_reason(github_ref(key[0], row.item), "closed")
                 closed.append(row)
                 continue
             else:
@@ -15135,7 +15417,11 @@ class AgentChannel:
             reason = closes(row, fact)
             if reason is None:
                 continue
-            row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
+            if fact.kind == "merge" and key[1] != "#" + row.item.lstrip("#"):
+                # The row names an issue whose carrier PR merged: name the PR that ended it.
+                from swarmly.telegram.owed import auto_reason
+                reason = auto_reason(f"{key[0]}{key[1]}", "merged")
+            row.state, row.closed_by, row.updated_at = "closed", reason, moment
             closed.append(row)
         # #853: a verdict posted as a PR comment or review is a fact too. Read after the
         # merged/closed work above so a row a merge already settled is not read on GitHub;
@@ -15213,8 +15499,7 @@ class AgentChannel:
         for row in rows:
             if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):
                 continue
-            closed_by = str(row.closed_by or "")
-            if not closed_by.endswith(" on GitHub") or closed_by.startswith("merged on GitHub"):
+            if self._github_auto_close(row) != "closed":
                 continue
             if (self._owed_row_repo(row), "#" + row.item.lstrip("#")) not in keys:
                 continue
@@ -34290,9 +34575,11 @@ class AgentChannel:
                         results[index] = (False, "could not save the archived topic record",
                                           "")
         closed_tids: List[int] = []
+        archived_owed: List[Any] = []
         for index, tid, _topic, reason_text in planned:
             if results[index] is not None:
                 continue
+            archived_owed.extend(self.close_owed_for_archived_topic(chat, tid))
             closed, error = await self._telegram_close_topic(chat, tid)
             if closed:
                 closed_tids.append(tid)
@@ -34306,6 +34593,12 @@ class AgentChannel:
             results[index] = (True, message, note)
         if closed_tids:
             await self._clear_archive_pending_many(closed_tids)
+        if any(str(getattr(row, "kind", "")) == "admin" for row in archived_owed):
+            try:
+                await self._sync_admin_owed_card()
+            except Exception:                          # noqa: BLE001 - link sync is best effort
+                logger.warning("owed: could not sync the Admin inbox after an archive",
+                               exc_info=True)
         return [result if result is not None
                 else (False, "could not save the archived topic record", "")
                 for result in results]
@@ -42604,8 +42897,9 @@ class AgentChannel:
             if int(destination) == int(self.config.identity.home_channel_id or 0):
                 deleted = _is_topic_deleted(gone.__cause__)
                 self.state_link.topic_gone(thread_id, deleted=deleted)
+                # #1112: a closed or deleted topic ends every owed row keyed to it.
+                self.close_owed_for_gone_topic(destination, thread_id)
                 if deleted:
-                    self.close_owed_for_gone_topic(destination, thread_id)
                     self.pulse_topic_gone(destination, thread_id)
             if (self._turn_slots is not None or not self.reroute_gone_topics
                     or self._drop_gone_topic_posts()):

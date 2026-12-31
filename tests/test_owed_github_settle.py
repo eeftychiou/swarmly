@@ -71,7 +71,7 @@ class TestAMergedPrClosesItsRows(unittest.TestCase):
         self.assertEqual(len(done), 2, done)
         self.assertEqual(open_ids(store), [merge("#230").id])
         closed = {row.id: row for row in store.load() if not row.is_open}
-        self.assertEqual(closed[merge("#252").id].closed_by, "merged on GitHub")
+        self.assertEqual(closed[merge("#252").id].closed_by, f"auto: {REPO}#252 merged")
         self.assertIn((REPO, "#252"), channel.owed_item_reader.asked)
 
     def test_the_stall_ladder_has_nothing_left_to_hand_the_coordinator(self):
@@ -115,8 +115,8 @@ class TestAClosedItemClosesItsProgressAndVerdict(unittest.TestCase):
         self.assertEqual(len(done), 3, done)
         self.assertEqual(open_ids(store), [])
         closed = {row.id: row for row in store.load() if not row.is_open}
-        self.assertEqual(closed[progress("#167").id].closed_by, "#167 closed on GitHub")
-        self.assertEqual(closed[merge("#167").id].closed_by, "#167 closed on GitHub")
+        self.assertEqual(closed[progress("#167").id].closed_by, f"auto: {REPO}#167 closed")
+        self.assertEqual(closed[merge("#167").id].closed_by, f"auto: {REPO}#167 closed")
 
     def test_a_closed_pr_that_carried_an_issue_closes_none_of_the_issues_rows(self):
         # The issue's work may go on in another PR.

@@ -53,7 +53,7 @@ class TestMergedPrClosesWaitOpenedRows(unittest.TestCase):
             still_open = [row.id for row in raw.values() if row.is_open]
             self.assertEqual(still_open, [])
             for row in raw.values():
-                self.assertEqual(row.closed_by, "merged on GitHub")
+                self.assertEqual(row.closed_by, f"auto: {REPO}#846 merged")
 
     def test_a_merge_already_learned_still_closes_the_rows_when_settle_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,7 +66,7 @@ class TestMergedPrClosesWaitOpenedRows(unittest.TestCase):
             raw = self.raw_rows(store)
             self.assertEqual([row.id for row in raw.values() if row.is_open], [])
             for row in raw.values():
-                self.assertEqual(row.closed_by, "merged on GitHub")
+                self.assertEqual(row.closed_by, f"auto: {REPO}#846 merged")
 
     def test_a_merged_key_in_another_case_or_without_hash_still_matches(self):
         with tempfile.TemporaryDirectory() as tmp:

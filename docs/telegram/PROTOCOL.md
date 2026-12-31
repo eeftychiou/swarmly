@@ -931,6 +931,16 @@ one debtor's, `/owed close #N @bot`), and `/owed close --all` closes the whole d
 rows that carry its place plus those of the work items its registry links. Each reply names
 what it closed.
 
+**The owed table closes, de-duplicates and prunes itself (#1112).** When an issue closes, a
+PR merges or closes, or a topic is archived or closed, every open owed row keyed to it closes
+with the reason `auto: <ref> closed`, `auto: <ref> merged` or `auto: <ref> archived` — admin
+rows included — recorded like a manual `OWED CLOSE:`. A new `WAIT` that matches an open row's
+owner, ref and kind updates that row instead of opening a second one. Closed rows leave the
+published snapshot after one hour (`OWED_KEEP_CLOSED_SECONDS`; the close stays in the op log),
+unless another bot's key still holds the row open. An `OWED CLOSE:` line that matches no row
+says `no open row matched` and lists the candidate rows; the handle form (`#N @debtor`), the
+alias form (`#N debtor`, either order with the item) and `question <name>` all work.
+
 **An approval closes the waits for that approval (#1048).** A stored admin approval of an item
 closes the open `WAIT` rows that ask the admin to approve that same item and repository
 (`row_repo`), whichever bot wrote them and in whichever topic they were opened — whether the

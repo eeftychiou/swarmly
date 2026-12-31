@@ -103,7 +103,8 @@ class TestAMergedOrClosedPrSettlesRowsNamingIt(unittest.TestCase):
         self.assertTrue(rows)
         for row in rows:
             self.assertFalse(row.is_open, row.id)
-            self.assertTrue(row.closed_by.endswith(" on GitHub"), row.closed_by)
+            self.assertTrue(row.closed_by.startswith("auto: "), row.closed_by)
+            self.assertIn(f"#{row.item.lstrip('#')}", row.closed_by)
 
     def test_a_handover_row_on_a_merged_or_closed_pr_also_settles(self):
         for state in ("merged", "closed"):
