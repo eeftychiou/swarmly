@@ -819,27 +819,18 @@ def project_clean_names(record: Any, default: bool = True) -> bool:
     return default
 
 
-_PLACEMENT_GUARD_FIELDS = ("placement_guard", "project_placement",
-                           "repo_placement", "placement")
+_PLACEMENT_GUARD_FIELDS = ("placement_guard",)
 
 
 def project_placement_guard(record: Any, default: bool = True) -> bool:
     """Whether item messages are placed by repository and checked before sending (#1097).
 
-    On by default; ``placement_guard`` is the written field, with older/alternative spellings
-    read too so a switch set in config or a store record turns the same check off.
+    On by default; ``placement_guard`` is the one written field.
     """
-    raw = None
-    for field in _PLACEMENT_GUARD_FIELDS:
-        if isinstance(record, Mapping):
-            if field in record and record.get(field) is not None:
-                raw = record.get(field)
-                break
-        else:
-            value = getattr(record, field, None)
-            if value is not None:
-                raw = value
-                break
+    if isinstance(record, Mapping):
+        raw = record.get("placement_guard")
+    else:
+        raw = getattr(record, "placement_guard", None)
     if raw is None:
         return default
     if isinstance(raw, bool):

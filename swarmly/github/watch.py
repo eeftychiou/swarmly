@@ -31,7 +31,8 @@ from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
 from swarmly.telegram.merge_gate import is_docs_only
 from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
-                                       project_home_topic, project_members)
+                                       project_home_topic, project_members,
+                                       project_placement_guard)
 from swarmly.github.monitor_text import fenced_excerpt, fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
@@ -1511,7 +1512,7 @@ class GitHubWatcher:
                 found = None
             if isinstance(found, tuple) and len(found) == 2:
                 place = (int(found[0]), found[1])
-                if self._foreign_topic(repo, place):
+                if self._placement_guard_on(repo) and self._foreign_topic(repo, place):
                     return None                # another project's open link is not linked here
                 return place
             if inspect.ismethod(lookup):
@@ -1535,7 +1536,7 @@ class GitHubWatcher:
                 return None
             if isinstance(found, tuple) and len(found) == 2:
                 place = (int(found[0]), found[1])
-                if self._foreign_topic(repo, place):
+                if self._placement_guard_on(repo) and self._foreign_topic(repo, place):
                     return None                # another project's open link is not linked here
                 return place
         return None
@@ -1634,6 +1635,20 @@ class GitHubWatcher:
             return False                               # the CLI path, or a test double
         return bool(self.channel.foreign_topic(repo, place))
 
+    def _placement_guard_on(self, repo: str) -> bool:
+        """Whether the project owning *repo* has the placement guard on (#1097)."""
+        want = str(repo or "").strip().lower()
+        if not want:
+            return True
+        try:
+            projects = self._effective_projects()
+        except Exception:                              # noqa: BLE001 - default on
+            return True
+        for project in projects.values():
+            if str(getattr(project, "repo", "") or "").strip().lower() == want:
+                return project_placement_guard(project)
+        return True
+
     async def _ci_wake_place(self, project: Any, repo: str, number: int,
                              place: Tuple[int, Optional[int]]
                              ) -> Optional[Tuple[int, Optional[int]]]:
@@ -1650,6 +1665,9 @@ class GitHubWatcher:
             return int(found[0]), found[1]
         if project is None:
             return place
+        if not project_placement_guard(project):
+            # The switch off restores the pre-#1097 fallback (project topic else General).
+            return await self._event_place(project, repo, number)
         # The project owns the repository but has no home topic or single topic to take the
         # result: None sends it to the Admin inbox with the project's name (#1097), never
         # General.

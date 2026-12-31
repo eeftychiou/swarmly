@@ -398,8 +398,16 @@ class Row:
     # -- identity --------------------------------------------------------------------
     @property
     def id(self) -> str:
-        """``<kind>:<item>[@<head>][@<key_extra>]:<debtor>`` -- the settlement rule, in a string."""
+        """``<kind>:<item>[@<head>][@<key_extra>]:<debtor>`` -- the settlement rule, in a string.
+
+        A row with a repository puts it in its item (``owner/repo#N``), so the same number
+        open in two projects is two rows; a row written before the field keeps its old id.
+        """
         item = self.item or "-"
+        if self.repo and item != "-":
+            raw = item.lstrip("#")
+            if "/" not in raw:
+                item = f"{self.repo}#{raw}"
         if self.head:
             item = f"{item}@{self.head}"
         if self.key_extra:

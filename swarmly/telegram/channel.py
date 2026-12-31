@@ -915,12 +915,6 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                      "_project_placement_guard"),
     "placement_guard": ProjectAction("/project placement_guard <key> on|off",
                                      "_project_placement_guard", alias=True),
-    "placement": ProjectAction("/project placement <key> on|off",
-                               "_project_placement_guard", alias=True),
-    "project-placement": ProjectAction("/project project-placement <key> on|off",
-                                       "_project_placement_guard", alias=True),
-    "repo-placement": ProjectAction("/project repo-placement <key> on|off",
-                                    "_project_placement_guard", alias=True),
     "archive-after": ProjectAction(
         "/project archive-after <key> [<closed-hours> <inactive-days>]",
         "_project_archive_after"),
@@ -15815,7 +15809,9 @@ class AgentChannel:
                 continue
             key = (int(place[0]), place[1])
             if self._is_admin_inbox_place(key):
-                self._post_notice(self._owed_wake_note(wake, row_obj), key[0], key[1])
+                wake_repo, wake_number = self._owed_row_context(row_obj)
+                self._post_notice(self._owed_wake_note(wake, row_obj), key[0], key[1],
+                                  item_repo=wake_repo or None, item_number=wake_number)
                 fired.add(key)
                 acted.append(wake)
                 done.append(f"{wake.row}: woke {wake.debtor} (Admin inbox)")
@@ -15852,9 +15848,12 @@ class AgentChannel:
                         fired.add(key)
                     continue
                 budget.spend(round_key, now=moment)
-            self._run_owed_task(self._owed_wake_note(wake, by_id.get(wake.row)),
+            wake_repo, wake_number = self._owed_row_context(row_obj)
+            self._run_owed_task(self._owed_wake_note(wake, row_obj),
                                 key[0], key[1],
-                                self.topics.name(key[0], key[1]))
+                                self.topics.name(key[0], key[1]),
+                                item_repo=wake_repo or None,
+                                item_number=wake_number)
             fired.add(key)
             turned += 1
             acted.append(wake)
@@ -15899,7 +15898,9 @@ class AgentChannel:
 
     # -- the frozen head (issue #183) ----------------------------------------------------
 
-    def _post_notice(self, text: str, chat_id: int, thread_id: Optional[int]) -> None:
+    def _post_notice(self, text: str, chat_id: int, thread_id: Optional[int], *,
+                     item_repo: Optional[str] = None,
+                     item_number: Any = None) -> None:
         """Post a machine notice without starting a turn, scheduled like every other task.
 
         Separated so the checks above stay testable without an event loop: a claim check runs on
@@ -15911,7 +15912,8 @@ class AgentChannel:
             logger.info("head freeze: %s", text)
             return
         self._self_tasks.add(asyncio.create_task(
-            self.send(text, chat_id=int(chat_id), thread_id=thread_id, notice=True)))
+            self.send(text, chat_id=int(chat_id), thread_id=thread_id, notice=True,
+                      item_repo=item_repo, item_number=item_number)))
         logger.debug("head freeze: posted a notice via %s", loop)
 
     def _round_facts(self) -> Dict[str, Dict[str, str]]:
@@ -16001,7 +16003,10 @@ class AgentChannel:
             if place[0] is None:
                 done.append(f"{rewrite.row}: held: nowhere to say it")
                 continue
-            self._post_notice(rewrite_notice(rewrite), int(place[0]), place[1])
+            rewrite_repo, rewrite_number = self._owed_row_context(row_obj)
+            self._post_notice(rewrite_notice(rewrite), int(place[0]), place[1],
+                              item_repo=rewrite_repo or None,
+                              item_number=rewrite_number)
             done.append(f"{rewrite.row}: flagged: head moved under review")
         if done:
             logger.info("head freeze: %s", "; ".join(done[:8]))
@@ -16230,7 +16235,9 @@ class AgentChannel:
                 continue
             key = (int(place[0]), place[1])
             if self._is_admin_inbox_place(key):
-                self._post_notice(stall.text, key[0], key[1])
+                stall_repo, stall_number = self._owed_row_context(row)
+                self._post_notice(stall.text, key[0], key[1],
+                                  item_repo=stall_repo or None, item_number=stall_number)
                 fired.add(key)
                 climbed.append(stall)
                 done.append(f"{stall.row}: {stall.step} (Admin inbox)")
@@ -16243,7 +16250,11 @@ class AgentChannel:
             if key in self._busy_since or key in fired:
                 done.append(f"{stall.row}: held: turn running")
                 continue
-            self._run_owed_task(stall.text, key[0], key[1], self.topics.name(key[0], key[1]))
+            stall_repo, stall_number = self._owed_row_context(row)
+            self._run_owed_task(stall.text, key[0], key[1],
+                                self.topics.name(key[0], key[1]),
+                                item_repo=stall_repo or None,
+                                item_number=stall_number)
             fired.add(key)
             climbed.append(stall)
             done.append(f"{stall.row}: {stall.step}{' (admin)' if stall.step == STALL_ADMIN else ''}")
@@ -24814,27 +24825,35 @@ class AgentChannel:
         r"https?://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)")
 
     def _item_from_text(self, text: Any) -> Optional[Tuple[str, int]]:
-        """The first ``(repo, number)`` a message names explicitly, or None."""
+        """The first ``(repo, number)`` a message names explicitly, or None (text order)."""
         if not isinstance(text, str) or not text:
             return None
+        found: List[Tuple[int, str, int]] = []
         for pattern in (self._ITEM_REPO_URL, self._ITEM_REPO_TEXT):
-            found = pattern.search(text)
-            if found is not None:
-                return found.group(1).lower(), int(found.group(2))
-        return None
+            match = pattern.search(text)
+            if match is not None:
+                found.append((match.start(), match.group(1).lower(), int(match.group(2))))
+        if not found:
+            return None
+        _at, repo, number = min(found, key=lambda item: item[0])
+        return repo, number
 
     def _check_item_place(self, text: Any, destination: int,
                           thread_id: Optional[int], *,
                           item_repo: Optional[str] = None,
-                          item_number: Any = None) -> Tuple[int, Optional[int]]:
+                          item_number: Any = None,
+                          notice: bool = False,
+                          token: bool = False) -> Tuple[int, Optional[int]]:
         """Last check before sending (#1097): never post an item in another project's topic.
 
         The item's repository decides; a topic of another project is redirected to the right
-        home/linked topic (or the Admin inbox) and the mistake is logged as an error.
+        home/linked topic (or the Admin inbox) and the mistake is logged as an error. Text
+        detection runs only on transport notices (not a model/token reply); callers with an
+        item pass *item_repo*/*item_number* explicitly.
         """
         repo = str(item_repo or "").strip().lower()
         number = item_number
-        if not repo and item_number is None:
+        if not repo and item_number is None and notice and not token:
             found = self._item_from_text(text)
             if found is not None:
                 repo, number = found
@@ -28362,7 +28381,7 @@ class AgentChannel:
         if not body:
             return None
         key = str(project_key or "").strip()
-        if key and key not in body:
+        if key:
             body = f"{key}: {body}"
         return await self._send_inbox_message(body)
 
@@ -28757,8 +28776,9 @@ class AgentChannel:
             return
         url = inbox_links.message_link(card.chat_id, card.thread_id, card.message_id)
         project = self._project_of_repo(card.request.repo)
-        text = inbox_links.approval_action_text(
-            card.request, url, project=str(getattr(project, "key", "") or ""))
+        project_key = (str(getattr(project, "key", "") or "")
+                       if project is not None and project_placement_guard(project) else "")
+        text = inbox_links.approval_action_text(card.request, url, project=project_key)
         await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
                                    target_thread=card.thread_id,
                                    target_message=card.message_id)
@@ -28877,6 +28897,28 @@ class AgentChannel:
         recorded = row_repo(row)
         return recorded.lower() if recorded else ""
 
+    def _owed_row_context(self, row: Any) -> Tuple[str, Optional[int]]:
+        """The ``(repo, number)`` an owed row names, for item placement and notices."""
+        if row is None:
+            return "", None
+        repo = ""
+        try:
+            repo = self._owed_row_explicit_repo(row) or self._owed_row_repo(row)
+        except Exception:                          # noqa: BLE001 - unknown repo
+            repo = ""
+        item = str(getattr(row, "item", "") or "").strip()
+        number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else None
+        return str(repo or "").strip().lower(), number
+
+    def _row_placement_guard_on(self, row: Any) -> bool:
+        repo, _number = self._owed_row_context(row)
+        project = self._project_of_repo(repo) if repo else None
+        if project is None and str(getattr(row, "topic", "") or "").strip():
+            target = self._place_target(str(row.topic))
+            if target is not None:
+                project = self._topic_owner(target)
+        return True if project is None else project_placement_guard(project)
+
     def _owed_row_place_legacy(self, row: Any) -> Tuple[Optional[int], Optional[int]]:
         """The pre-#1097 placement, restored when a project's placement guard is off."""
         home = self.config.identity.home_channel_id
@@ -28984,7 +29026,8 @@ class AgentChannel:
             url = inbox_links.message_link(target_chat, target_thread, None) \
                 if target_chat and not self._is_admin_inbox_place(
                     (target_chat, target_thread)) else ""
-            project_key = self._project_key_for_row(row)
+            project_key = (self._project_key_for_row(row)
+                           if self._row_placement_guard_on(row) else "")
             body = inbox_links.owed_text(self._owed_row_summary(row), url,
                                          project=project_key)
             await self._put_inbox_link(
@@ -36101,8 +36144,14 @@ class AgentChannel:
             apply_role(adapter, self.config)
 
     def _run_owed_task(self, text: str, chat_id: int, thread_id: Optional[int],
-                       name: Optional[str]) -> None:
+                       name: Optional[str], *, item_repo: Optional[str] = None,
+                       item_number: Any = None) -> None:
         """An owed-row reminder or wake as an own brief that the loop brake counts (#520)."""
+        if item_repo:
+            allowed = self._check_item_place(
+                text, chat_id, thread_id, item_repo=item_repo,
+                item_number=item_number, notice=True)
+            chat_id, thread_id = allowed
         self._next_own_task_owed = True
         try:
             self._run_own_task(text, chat_id, thread_id, name)
@@ -39700,7 +39749,8 @@ class AgentChannel:
             return None
         original = (int(destination) if destination is not None else 0, thread_id)
         placed_chat, placed_thread = self._check_item_place(
-            text, destination, thread_id, item_repo=item_repo, item_number=item_number)
+            text, destination, thread_id, item_repo=item_repo, item_number=item_number,
+            notice=notice, token=token)
         redirected = ((int(placed_chat) if placed_chat is not None else 0, placed_thread)
                       != original)
         destination, thread_id = placed_chat, placed_thread

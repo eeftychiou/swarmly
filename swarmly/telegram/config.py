@@ -255,7 +255,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
                  "members", "setup", "effort_max", "clean_names",
-                 "placement_guard", "project_placement", "repo_placement", "placement"),
+                 "placement_guard"),
     "devenv": ("setup", "timeout", "wait"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
@@ -2011,13 +2011,13 @@ class AgentConfig:
                     if "clean_names" in pval and pval["clean_names"] is not None
                     else True
                 )
-                placement_guard = True
-                for _pg_key in ("placement_guard", "project_placement",
-                                "repo_placement", "placement"):
-                    if _pg_key in pval and pval[_pg_key] is not None:
-                        placement_guard = _parse_bool(
-                            f"projects.{pkey}.{_pg_key}", pval[_pg_key])
-                        break
+                placement_guard = (
+                    _parse_bool(f"projects.{pkey}.placement_guard",
+                                pval["placement_guard"])
+                    if "placement_guard" in pval
+                    and pval["placement_guard"] is not None
+                    else True
+                )
                 effort_max = str(pval.get("effort_max") or "").strip().lower()
                 if effort_max in ("clear", "unset", "default"):
                     effort_max = ""

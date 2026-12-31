@@ -22,8 +22,7 @@ from tests.test_telegram_channel import ADMIN_ID, event
 CURRENT_ACTIONS = [
     "list", "new", "add", "bind", "unbind", "home", "home-coordination",
     "home_coordination", "clean-names", "clean_names",
-    "placement-guard", "placement_guard", "placement", "project-placement",
-    "repo-placement",
+    "placement-guard", "placement_guard",
     "archive-after", "effort-max", "max-effort", "effort_max",
     "rules", "memory",
     "pause", "resume",
