@@ -98,7 +98,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - An empty member list means nobody (fixes P3). In a project topic with no members, a person’s message gets one transport line, at most once per topic per hour: “presshub has no agents. Add one with `/project assign presshub <bot> <role>`.”
 - Assign, unassign and order for one project run one at a time under a per-project lock, and the role checks run inside the CAS against the latest record (fixes P4).
 
-**Settings a project carries**, which its topics inherit: `repo`, `folder`, `members` and roles, `worktrees` (default true), `setup` (devenv), `reply_chars`, `state` (active, paused, archived), `monitoring` (off or on, from #531), `home_coordination` (off by default, #978/#980), `clean_names` (on by default, #1096), `placement_guard` (on by default, #1097), `home_placement` (on by default, #1095), `home_topic` (optional, below), and the project coordinator lease (dashboard-v2 §6.3).
+**Settings a project carries**, which its topics inherit: `repo`, `folder`, `members` and roles, `worktrees` (default true), `setup` (devenv), `reply_chars`, `state` (active, paused, archived), `monitoring` (off or on, from #531), `home_coordination` (off by default, #978/#980), `clean_names` (on by default, #1096), `placement_guard` (on by default, #1097), `approval_queue` (on by default, #1091), `home_placement` (on by default, #1095), `home_topic` (optional, below), and the project coordinator lease (dashboard-v2 §6.3).
 
 ### Topics
 

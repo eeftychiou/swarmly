@@ -330,6 +330,17 @@ triggers one code survey whose draft facts appear in home. When the home coordin
 its successor posts its own cards for undecided items and the old cards change nothing. `check` warns when
 `limits.max_parallel_turns` is 1.
 
+Approval cards for protected-path pull requests are owned by the transport through the
+project switch `/project approval-queue <key> on|off` (on by default; the dashboard's
+**Approval queue** control writes the same `CONTROL project.approval_queue` line). When on,
+one shared request per pull request and head is created atomically, says what review, QA,
+Security and CI are still missing, and is re-posted at the end of the topic as ready for
+your approval once they pass, with the one Admin-inbox line updated to point at it. Delivery
+is confirmed by a Telegram message id and retried with growing pauses; a failed or queued
+card is shown in the bot's status, and a restart, a new head, a merged/closed pull request
+or a change of coordinator leaves exactly one working card. The transport owns the one owed
+line, and a bot asking you for `/approve` gets the card link added.
+
 Placement for pull requests and `ROUTE` moves is controlled by the project switch
 `/project home-placement <key> on|off` (on by default; the dashboard's **Home placement**
 control writes the same `CONTROL project.home_placement` line). When on, a pull request

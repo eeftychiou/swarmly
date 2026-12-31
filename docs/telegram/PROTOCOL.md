@@ -879,6 +879,17 @@ default and turning it off restores the old raw-name behaviour for that project.
 bot outside the project's roster keeps its canonical alias for back-compat (#653 still closes
 its owed rows as not a member).
 
+**Approval request queue (#1091).** Approval cards for protected-path PRs are created,
+queued and delivered by the transport from one shared request per PR and head
+(`approval-request/<repo>#<n>`): the card says what is still missing, the transport re-posts
+it at the end of the topic when review, QA, Security and CI are complete and updates the one
+Admin-inbox line to "ready for your approval", confirms delivery with growing retries, keeps
+the request through restarts and coordinator changes, closes it on a new head or a
+merged/closed PR, and lets the transport own the one owed line. The switch is
+`/project approval-queue <key> on|off` and the dashboard's **Approval queue** control
+(`CONTROL project.approval_queue`), on by default; turning it off restores the old local
+card file behaviour for that project.
+
 **Item placement by repository (#1097).** Reminders, owed lines, notices about an item and
 Admin inbox lines use the one placement rule: the item's linked work topic, else its project's
 home topic, else a topic that project owns when the bot waits there, else the Admin inbox (with
@@ -1190,7 +1201,39 @@ topic of the project that owns the repository, and with no home topic to the Adm
 when bound, else the no-topic fallback (the bot's own work/control topic). It never goes
 to Swarm pulse or to another project's topic: `AgentChannel.repo_item_place` is the one
 rule, and the CI wake uses it too. A card already in Swarm pulse at upgrade still works
-there: its approval starts the merge turn in the PR's linked work topic. The card carries:
+there: its approval starts the merge turn in the PR's linked work topic.
+
+**The transport owns the request (#1091).** With the project's `approval_queue` switch on
+(on by default; `/project approval-queue <key> on|off` and the dashboard's **Approval
+queue** control write the same `CONTROL project.approval_queue` line), the lease holder
+writes one shared request for each PR and head at `approval-request/<repo>#<n>` before any
+card exists, in the states waiting, ready, approved, dismissed, replaced or closed. Every
+trigger — the GitHub poll (no bot message needed), a bot naming or linking the PR, a refused
+merge report, restart and the beat — finds or creates that one record atomically; two
+checks at once give one request, one card and one Admin-inbox line. Before review, QA,
+Security and CI are complete for the head (the merge gate's own evaluation) the card says
+what is still missing; Approve stays possible early. When they are complete the transport
+posts the card again at the end of the topic, removes the earlier copy, sets the request
+`ready`, and updates the one Admin-inbox line to "ready for your approval" linking to that
+card. While mergeability is unknown the request is kept and the card says why it waits, with
+Approve still available; a conflicting head says so and withholds Approve. The request
+survives a restart. A card counts as posted only with a
+Telegram message id: a failed send (including its fallback text) stays queued on the beat
+with growing pauses and is shown as queued in the bot's status; peers record the card
+messages they see, so a lost send reply is recovered or its duplicate removed (in a
+single-bot swarm no peer observes it, so only the queued retry applies). A new head
+replaces the old request and closes its card, and an approval of the old head never counts
+for the new one; a new head with no protected paths asks for nothing and closes the card,
+inbox line and owed line. A merged or closed PR closes all three; a card or inbox line
+deleted by hand is sent again while the request is open. When the coordinator changes, the
+new coordinator claims the request and posts the one working card, and the old coordinator
+closes its copy and inbox line; changing back does the same. Cards and duplicates from
+before the upgrade lose their buttons and refuse a press once that head is decided. The
+transport opens the one owed line with the request and closes it when the request ends; a
+bot's `WAIT` or sentence about the same approval links to the card and opens no second line,
+and a bot asking for `/approve` gets the card link added by the transport. Turning
+`approval_queue` off restores the older per-bot local card file behaviour for that
+project. The card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;
@@ -1226,9 +1269,9 @@ there: its approval starts the merge turn in the PR's linked work topic. The car
   `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to
   open the PR for inspection -- it records nothing, and a local-only push has prose and the
   decision pair without a dead link;
-- **no time limit on the open card while the head is unchanged.** The card and its pending
-  approval window live in the bot's persisted card file, so they survive a restart or a long
-  delay. The pending approval is invalidated only when the head moves, the card is
+- **no time limit on the open card while the head is unchanged.** The request lives in the
+  shared store and the card and its pending approval window in the bot's persisted card
+  file, so they survive a restart or a long delay. The pending approval is invalidated only when the head moves, the card is
   superseded, the admin presses `✖️ Dismiss`, the window is undone, or the commit is
   approved (a `revoke` makes a live card live again, and the next Approve tap starts a fresh
   15 second window);

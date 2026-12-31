@@ -521,6 +521,32 @@ class GitHubClient:
             logger.warning("failed to parse pr_view json: %s", exc)
             return None
 
+    def pr_gate(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """The raw merge-gate view of a PR (head, files, checks, comments, commits) or None.
+
+        One ``gh pr view`` call for the transport's own readiness check (#1091): the same
+        fields the guard's merge gate reads, so the card's "waiting for checks" agrees with
+        the gate.
+        """
+        fields = ("number,title,url,headRefOid,baseRefOid,statusCheckRollup,comments,"
+                  "commits,files,author,headRefName,isDraft,mergeable,state")
+        code, out, err = self._run(
+            ["pr", "view", str(number), "--repo", repo, "--json", fields])
+        if code != 0:
+            if _not_a_pull_request_error(err):
+                logger.debug("pr_gate(%s, %s): not a pull request: %s", repo, number,
+                             err.strip())
+            else:
+                logger.warning("pr_gate(%s, %s) failed (code %d): %s", repo, number,
+                               code, err.strip())
+            return None
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            logger.warning("failed to parse pr_gate json: %s", exc)
+            return None
+        return data if isinstance(data, dict) else None
+
     def pr_changed_files(self, repo: str, number: int) -> Optional[List[str]]:
         """The paths a pull request changed, paginated (#1019); None when unreadable."""
         code, out, err = self._run(

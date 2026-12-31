@@ -25,6 +25,8 @@ key                        only writer
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
 ``schedule/<id>``          the lease holder of the current term
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
+``approval-request/<repo>#<n>`` the lease holder (one transport-owned request per PR and head, #1091)
+``approval-seen/<alias>/<repo>#<n>@<head>`` that agent's own transport (a card message it saw, #1091)
 ``approval-wake/<alias>/<repo>#<n>@<head>`` that agent's own transport (one merge-wake claim, #1003)
 ``approval-wake-request/<alias>/<repo>#<n>@<head>`` that agent's own transport (card owner asks the coordinator, #1003)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
@@ -61,6 +63,8 @@ LEASE = "lease"
 OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
 APPROVAL_PREFIX = "approval/"
+APPROVAL_REQUEST_PREFIX = "approval-request/"
+APPROVAL_SEEN_PREFIX = "approval-seen/"
 APPROVAL_WAKE_PREFIX = "approval-wake/"
 APPROVAL_WAKE_REQUEST_PREFIX = "approval-wake-request/"
 APPROVAL_LEGACY = "approval-legacy"
@@ -105,6 +109,11 @@ _LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+_APPROVAL_REQUEST = re.compile(
+    r"^approval-request/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_APPROVAL_SEEN = re.compile(
+    r"^approval-seen/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)"
+    r"@([0-9a-f]{7,40})\Z")
 _APPROVAL_WAKE = re.compile(
     r"^approval-wake/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)@([0-9a-f]{7,40})\Z")
 _APPROVAL_WAKE_REQUEST = re.compile(
@@ -237,6 +246,31 @@ def approval_wake_request(alias: str, repo: str, number: int, head: str) -> str:
 def approval_wake_request_of(key: str) -> Optional[Tuple[str, str, int, str]]:
     """``(alias, repo, number, head)`` for an ``approval-wake-request/...`` key, else None."""
     found = _APPROVAL_WAKE_REQUEST.match(str(key or ""))
+    return ((found.group(1).lower(), found.group(2).lower(), int(found.group(3)),
+             found.group(4)) if found else None)
+
+
+def approval_request(repo: str, number: int) -> str:
+    """One transport-owned approval request for a PR (#1091): holder-written."""
+    return (f"{APPROVAL_REQUEST_PREFIX}{str(repo or '').strip().lower()}"
+            f"#{int(number)}")
+
+
+def approval_request_of(key: str) -> Optional[Tuple[str, int]]:
+    """``(repo, number)`` for an ``approval-request/<repo>#<n>`` key, else None."""
+    found = _APPROVAL_REQUEST.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def approval_seen(alias: str, repo: str, number: int, head: str) -> str:
+    """A transport's own record of approval-card messages it saw (#1091)."""
+    return (f"{APPROVAL_SEEN_PREFIX}{norm(alias)}/{str(repo or '').strip().lower()}"
+            f"#{int(number)}@{str(head or '').strip().lower()}")
+
+
+def approval_seen_of(key: str) -> Optional[Tuple[str, str, int, str]]:
+    """``(alias, repo, number, head)`` for an ``approval-seen/...`` key, else None."""
+    found = _APPROVAL_SEEN.match(str(key or ""))
     return ((found.group(1).lower(), found.group(2).lower(), int(found.group(3)),
              found.group(4)) if found else None)
 
@@ -559,12 +593,14 @@ def owner(key: str) -> str:
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
             or _TOPIC_STANDIN_HISTORY.match(key) \
             or _TRANSPORT.match(key) or _ROUTE.match(key) \
+            or _APPROVAL_REQUEST.match(key) \
             or _HELD_CLOSED.match(key):
         return HOLDER
     for pattern, group in ((_REQUEST, 1), (_HELD_HANDOFF, 1), (_ROUTE_ASK, 1),
                            (_HOME_ACTION, 1),
                            (_HOME_CARD_SUPERSEDED, 1),
-                           (_HOME_CARD_ISSUED, 1), (_APPROVAL_WAKE, 1),
+                           (_HOME_CARD_ISSUED, 1), (_APPROVAL_SEEN, 1),
+                           (_APPROVAL_WAKE, 1),
                            (_APPROVAL_WAKE_REQUEST, 1), (_TOPIC_AGENT, 2), (_MESSAGE, 1),
                            (_RECEIPT, 1), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)

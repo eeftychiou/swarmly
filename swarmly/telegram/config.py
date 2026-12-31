@@ -1414,6 +1414,9 @@ class ProjectSettings:
     #: #1095: a swarm PR uses its issue's placement and home moves placed items with ROUTE;
     #: on by default, switched off per project to restore the old refusals.
     home_placement: bool = True
+    #: #1091: the shared approval request queue (one request per PR and head, confirmed
+    #: delivery); on by default, off restores the older per-bot card file behaviour.
+    approval_queue: bool = True
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
     #: #1021: when the home coordinator may archive a finished/inactive topic.
@@ -2027,6 +2030,13 @@ class AgentConfig:
                     if "home_placement" in pval and pval["home_placement"] is not None
                     else True
                 )
+                approval_queue = (
+                    _parse_bool(f"projects.{pkey}.approval_queue",
+                                pval["approval_queue"])
+                    if "approval_queue" in pval
+                    and pval["approval_queue"] is not None
+                    else True
+                )
                 effort_max = str(pval.get("effort_max") or "").strip().lower()
                 if effort_max in ("clear", "unset", "default"):
                     effort_max = ""
@@ -2099,6 +2109,7 @@ class AgentConfig:
                     clean_names=bool(clean_names),
                     placement_guard=bool(placement_guard),
                     home_placement=bool(home_placement),
+                    approval_queue=bool(approval_queue),
                     effort_max=effort_max,
                     archive_closed_hours=archive_closed_hours,
                     archive_inactive_days=archive_inactive_days,

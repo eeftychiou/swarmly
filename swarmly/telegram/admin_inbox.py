@@ -99,18 +99,28 @@ def action_link_text(project: str, action: str, what: str, url: str) -> str:
     return f"{body}\n{url}" if url else body
 
 
-def approval_action_text(request: Any, url: str, *, project: str = "") -> str:
-    """The inbox line for a protected-path approval card."""
+def approval_action_text(request: Any, url: str, *, project: str = "",
+                         state: str = "") -> str:
+    """The inbox line for a protected-path approval card.
+
+    *state* is the shared request's state (#1091): once it is ``ready`` the line says so;
+    an open waiting request says it is waiting; no state keeps the older line verbatim.
+    """
     repo = str(getattr(request, "repo", "") or "").strip()
     number = int(getattr(request, "number", 0) or 0)
     short = _short_title(getattr(request, "title", "") or getattr(request, "subject", "") or "")
+    phrase = "approve protected-path push"
+    if state == "ready":
+        phrase = "ready for your approval — protected-path push"
+    elif state in ("waiting", "conflict"):
+        phrase = "approve protected-path push — waiting for checks"
     if number:
-        head = f"{repo} #{number}: approve protected-path push"
+        head = f"{repo} #{number}: {phrase}"
         if short:
             head = f'{head} "{short}"'
     else:
         branch = safe_title(str(getattr(request, "branch", "") or "").strip())
-        head = f"{repo} {branch or 'commit'}: approve protected-path push"
+        head = f"{repo} {branch or 'commit'}: {phrase}"
     sha = str(getattr(request, "short", "") or "")
     if sha:
         head = f"{head} ({sha})"
