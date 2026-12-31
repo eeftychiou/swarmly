@@ -10,6 +10,7 @@ import dataclasses
 import re
 import unittest
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 from tests.aio import run
 from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel
@@ -306,6 +307,150 @@ class MoreSendingPathTests(RoutingCase):
             self.assertTrue(cards, channel.bot.sent)
             self.assertTrue(_bot_text(cards[-1]).startswith("🔐 Approval needed"),
                             _bot_text(cards[-1])[:60])
+
+
+class EverySendingPathTests(RoutingCase):
+
+    def test_every_direct_sending_path_carries_the_icon(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            seen = []
+
+            def note(label, text):
+                seen.append((label, str(text or "")))
+
+            run(channel._offer_picker("bot.effort"))
+            note("control picker", _bot_text(channel.bot.sent[-1]))
+            run(channel._offer_confirm(SimpleNamespace(
+                code="123456", action="bot.pause", value="on",
+                text="Confirm pause?")))
+            note("control confirm", _bot_text(channel.bot.sent[-1]))
+
+            plan = {"repo": ALPHA, "number": 42, "topic_chat": GROUP,
+                    "topic_thread": A_WORK, "items": [], "status": "pending_home",
+                    "topic_title": "alpha work"}
+            run(channel._post_or_edit_plan_post(plan))
+            note("plan post", _bot_text(channel.bot.sent[-1]))
+            plan["status"] = "accepted"
+            run(channel._edit_plan_post(plan))
+            note("plan edit", _bot_text(channel.bot.edits[-1]))
+
+            rows = [[{"text": "Open", "callback_data": "ctl:x"}]]
+            run(channel._post_topics_board("alpha", GROUP, A_WORK,
+                                           text="Topics board", rows=rows))
+            note("topics board post", _bot_text(channel.bot.sent[-1]))
+            board = channel._topics_boards()["alpha"]
+            run(channel._edit_topics_board("alpha", board, "Topics board v2", rows))
+            note("topics board edit", _bot_text(channel.bot.edits[-1]))
+
+            run(channel._edit_approval_card(
+                SimpleNamespace(chat_id=GROUP, thread_id=A_WORK, message_id=123),
+                "Approval needed — o/r#1", []))
+            note("approval card edit", _bot_text(channel.bot.edits[-1]))
+
+            card = cards_mod.Card(
+                id="t1", kind=cards_mod.SUGGESTION, chat_id=GROUP,
+                thread_id=A_WORK, title="Pick", project="alpha", items=[],
+                text="Choose", created_at=1.0)
+            card.message_id = 55
+            run(channel._edit_topic_card(card, "Choose a topic"))
+            note("topic card edit", _bot_text(channel.bot.edits[-1]))
+
+            run(channel._send_inbox_message("alpha: CI failed"))
+            note("inbox message", _bot_text(channel.bot.sent[-1]))
+            run(channel._post_inbox_pointer(GROUP, 999, "see the card"))
+            note("inbox pointer", _bot_text(channel.bot.sent[-1]))
+
+            run(channel._post_in_general("x" * 4096, None, True, GROUP, 999,
+                                         silent=True))
+            note("General note", _bot_text([r for r in channel.bot.sent
+                                            if "meant for topic" in str(r.get("text"))][-1]))
+
+            for label, text in seen:
+                with self.subTest(path=label):
+                    self.assertTrue(text.startswith("⚙️ "), f"{label}: {text[:80]}")
+
+    def test_quarantine_release_card_is_a_decision(self):
+        from tests.test_quarantine import _bot
+        from tests.test_unquarantine import quarantined
+        ch = _bot("Antigravity", "AntigravityBot",
+                  {"Hermes": "HermesBot", "Codex": "CodexBot"})
+        quarantined(ch)
+        run(ch._maybe_post_release_card(now=1_800_000_000.0))
+        text = ch._test_sender.sent[-1]["text"]
+        self.assertTrue(text.startswith("⚙️ 🔑 RELEASE "), text[:80])
+        self.assertIsNotNone(ch._RELEASE_CARD.match(text), text[:80])
+
+    def test_desk_status_reply_carries_the_info_icon(self):
+        from tests.test_desk import FakeBot, FakeDispatcher
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            bot = FakeBot()
+            app = DeskApp(DeskConfig.from_dict({"desk": {
+                "name": "SwarmDeskBot", "bot_token": "1:x",
+                "home_channel_id": GROUP, "admin_user_id": 42,
+                "state_dir": tmp}}), bot=bot, dispatcher=FakeDispatcher(),
+                serve_page=False)
+            run(app.on_message(SimpleNamespace(
+                message_id=6, chat=SimpleNamespace(id=GROUP),
+                from_user=SimpleNamespace(id=42), text="/status@SwarmDeskBot")))
+        self.assertTrue(bot.sent, "the desk did not answer /status")
+        self.assertTrue(bot.sent[-1]["text"].startswith("⚙️ ℹ️ STATUS"),
+                        bot.sent[-1]["text"][:80])
+
+    def test_route_stop_notice_starts_with_the_order_not_another_bot(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            builder = {"topic": A_WORK, "agent": "Hermes", "handle": "HermesBot",
+                       "chat": GROUP}
+            run(channel._close_earlier_build(
+                channel.effective_projects().get("alpha"), ALPHA, 42, builder, B_WORK))
+            text = _posted(channel)[-1]
+            self.assertTrue(text.startswith("⚙️ 📌 Order for #42: stop building"),
+                            text[:80])
+            self.assertNotIn("@HermesBot: stop building", text)
+            self.assertIn("@HermesBot", text)
+
+    def test_switching_off_restores_card_and_board_edits(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            base = channel.effective_projects
+            channel.effective_projects = lambda: {
+                key: dataclasses.replace(proj, speaker_icons=(key != "alpha"))
+                for key, proj in base().items()}
+            run(channel._edit_approval_card(
+                SimpleNamespace(chat_id=GROUP, thread_id=A_WORK, message_id=123),
+                "Approval needed — o/r#1", []))
+            self.assertNotIn("⚙️", str(channel.bot.edits[-1]["text"]))
+            card = cards_mod.Card(
+                id="t2", kind=cards_mod.SUGGESTION, chat_id=GROUP,
+                thread_id=A_WORK, title="Pick", project="alpha", items=[],
+                text="Choose", created_at=1.0)
+            card.message_id = 56
+            run(channel._edit_topic_card(card, "Choose a topic"))
+            self.assertNotIn("⚙️", str(channel.bot.edits[-1]["text"]))
+
+
+class HeuristicBoundaryTests(unittest.TestCase):
+
+    def test_a_bots_own_warning_lines_are_not_rewritten(self):
+        channel = make_channel()
+        run(channel.send("Heads up:\n⚠️ Cannot reproduce the bug yet.", token=True))
+        posted = _posted(channel)[-1]
+        self.assertIn("⚠️ Cannot reproduce the bug yet.", posted)
+        self.assertNotIn("Handled by", posted)
+
+    def test_an_info_notice_mentioning_missing_or_expired_stays_info(self):
+        channel = make_channel()
+        for text in ("the cache is missing an entry",
+                     "the old row has expired already",
+                     "head no longer needs approval"):
+            with self.subTest(text=text):
+                run(channel.send(text))
+                got = _posted(channel)[-1]
+                self.assertTrue(got.startswith(f"{TRANSPORT} {INFO} "), got)
+                self.assertNotIn("handled by", got.lower())
 
 
 class ConfigTests(unittest.TestCase):

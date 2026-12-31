@@ -1186,13 +1186,16 @@ class ChannelTests(unittest.TestCase):
 
     def test_a_note_that_fails_does_not_stop_the_reply(self):
         clock = VirtualClock()
-        channel, bot = self.parallel(clock, dead={4}, refuse_text="(the message above")
+        channel, bot = self.parallel(
+            clock, dead={4}, refuse_text="⚙️ ℹ️ (the message above")
         limit = channel.config.limits.max_message_chars
         text = "x" * (limit - 30) + " word " * (limit // 6)
         run(clock.drive(channel.send(text, chat_id=GROUP, thread_id=4)))
         # Every part of the split reply went out; only the note about the dead topic failed,
-        # so the part count follows what the split makes of this text (marker width included).
-        self.assertEqual(len(bot.accepted), len(channel.split_outgoing(text)))
+        # so the part count follows what the split makes of the decorated text.
+        prefix = "⚙️ ℹ️ "
+        self.assertEqual(len(bot.accepted),
+                         len(channel.split_outgoing(prefix + text, lead=prefix)))
         self.assertGreaterEqual(len(bot.accepted), 2)
         self.assertRegex(bot.accepted[-1]["text"], r"↪ \(\d+/\d+ #[0-9a-f]{6}\)")
         self.assertNotIn("the message above", "".join(entry["text"] for entry in bot.accepted))

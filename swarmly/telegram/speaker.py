@@ -56,8 +56,11 @@ _FAILURE = re.compile(
     r"(?i)(?:"
     r"\bnot started:|\brefused\b|\bfailed\b|\bcould not\b|\bcouldn't\b|\bcan't\b|"
     r"\bcannot\b|\bnot allowed\b|\bnot approved\b|\bnot delivered\b|\bnot recorded\b|"
-    r"\bunresolved\b|\binvalid\b|\bunavailable\b|\bexpired\b|\btoo many\b|"
-    r"\bmalformed\b|\bmissing\b|\bnot found\b|\bno longer\b|\bnot linked\b|"
+    r"\bunresolved\b|\binvalid\b|\bunavailable\b|\btoo many\b|"
+    r"\bmalformed\b|\bmissing (?:required|field|argument|value|name|token|key|repo|repository|"
+    r"issue|item|project|model|param|parameter|link)\b|\bnot found\b|\bnot linked\b|"
+    r"\b(?:code|card|release card|confirmation) (?:is |has )?expired\b|"
+    r"\bno longer (?:live|valid|available|open|linked|accepts?|usable|allowed|approve)\b|"
     r"\bisn't linked\b|\bnot assigned\b|\bnot in my peer list\b|\bonly the admin\b|"
     r"\bno signing key\b|\bnot valid\b|\bwas not recorded\b|\bnot carried\b|"
     r"\bdoes not match\b|\bdid not\b|\bskipped:|\bnot ready\b|\bnot a member\b|"
@@ -87,7 +90,11 @@ _DECISION_RE = re.compile(
 )
 #: Words that already name who deals with an error.
 _HANDLER = re.compile(
-    r"(?i)\b(?:handled by|dealt with by|admin|home|coordinator)\b"
+    r"(?i)\b(?:handled by\s+\S+|dealt with by\s+\S+|the admin\b|"
+    r"admin (?:deals|decides|can|will|must|should)\b|"
+    r"home (?:coordinator\s+)?(?:deals|decides|can|will|must|should)\b|"
+    r"sent to home\b|"
+    r"coordinator (?:deals|decides|will|can|must|should)\b)"
 )
 
 
@@ -148,6 +155,8 @@ def classify(text: str, *, severity: Optional[str] = None) -> str:
         if hint == WARNING and _is_failure(rest):
             return ERROR
         return hint
+    if re.match(r"(?i)^Order for\b", body):
+        return ORDER
     if _is_failure(body) or body.lower().startswith("usage:"):
         return ERROR
     if _DECISION_RE.search(body):

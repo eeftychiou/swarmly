@@ -60,6 +60,15 @@ class TestStalledHandoff(unittest.TestCase):
         self.assertEqual(tick(channel, 11), [])              # no second reminder
         self.assertIn("has not answered", str(tick(channel, 21)[-1]))
 
+    def test_a_new_format_peer_reminder_counts_as_this_bots_reminder(self):
+        channel = handed_off()
+        run(channel.handle_event(event(
+            "[Antigravity] ⚙️ ⚠️ Reminder: the hand-off above is still waiting for you, "
+            "@CodexBot.", author_id=303, username="AntigravityBot", thread_id=307,
+            message_id=57)))
+        self.assertEqual(tick(channel, 11), [])              # no second reminder
+        self.assertIn("has not answered", str(tick(channel, 21)[-1]))
+
     def test_a_peers_notice_counts_as_this_bots_notice(self):
         channel = handed_off()
         run(channel.handle_event(event("[Antigravity] ⚠️ Codex has not answered the hand-off "
