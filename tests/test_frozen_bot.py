@@ -384,7 +384,8 @@ class TestBareResumeKeepsQuotaFreeze(unittest.TestCase):
         admin_says(channel, "/resume", message_id=11)
         self.assertFalse(channel._frozen)
         self.assertIsNone(channel._freeze_ref)
-        self.assertEqual(channel._test_sender.last.split("</b> ")[-1], "▶ Every bot resumed.")
+        self.assertEqual(channel._test_sender.last.split("</b> ")[-1],
+                         "⚙️ 📌 Every bot resumed.")
 
     def test_freeze_from_pulse_keeps_live_quota_but_updates_expired_or_inferred_quota(self):
         from types import SimpleNamespace as NS

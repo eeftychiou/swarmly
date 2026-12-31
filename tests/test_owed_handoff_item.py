@@ -186,7 +186,7 @@ class AFinishedHandOffIsNotChasedTests(unittest.TestCase):
                 done=True, ref="https://github.com/other/repo/pull/424")
             sent = tick(channel, 11)
             self.assertEqual(len(sent), 1, sent)
-            self.assertIn("@CodexBot reminder", str(sent[-1]))
+            self.assertIn("Reminder: the hand-off above is still waiting for you, @CodexBot", str(sent[-1]))
 
     def test_an_open_item_still_gets_its_reminder(self):
         with TemporaryDirectory() as tmp:
@@ -195,7 +195,7 @@ class AFinishedHandOffIsNotChasedTests(unittest.TestCase):
             channel.state_link.store = a_registry(done=False)
             sent = tick(channel, 11)
             self.assertEqual(len(sent), 1, sent)
-            self.assertIn("@CodexBot reminder", str(sent[-1]))
+            self.assertIn("Reminder: the hand-off above is still waiting for you, @CodexBot", str(sent[-1]))
 
     def test_a_hand_off_naming_no_item_is_reminded(self):
         with TemporaryDirectory() as tmp:
@@ -203,7 +203,7 @@ class AFinishedHandOffIsNotChasedTests(unittest.TestCase):
             channel._mirror_handoffs("@CodexBot please run the suite", GROUP, TOPIC, 55)
             sent = tick(channel, 11)
             self.assertEqual(len(sent), 1, sent)
-            self.assertIn("@CodexBot reminder", str(sent[-1]))
+            self.assertIn("Reminder: the hand-off above is still waiting for you, @CodexBot", str(sent[-1]))
 
 
 if __name__ == "__main__":

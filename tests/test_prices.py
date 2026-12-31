@@ -497,14 +497,14 @@ class CommandTests(unittest.TestCase):
                                    "valid_from=2026-12-01 in=1.5 cache_read=0.15 out=3 "
                                    f"windows={windows} source=https://example.com/x "
                                    "as_of=2026-12-08")
-        self.assertEqual(reply, "Price row test/row@2026-12-01 saved.")
+        self.assertIn("Price row test/row@2026-12-01 saved.", reply)
         self.assertIn("prices/test/row@2026-12-01", store.data)
         book = effective_book(store)
         row = book.price_for("test", "gpt-4-mini", at(2026, 12, 7))
         self.assertEqual((row.id, row.usd_per_mtok),
                          ("test/row", {"in": 1.5, "cache_read": 0.15, "out": 3.0}))
         removed = self.say(channel, "/price@HermesBot remove dsh/deepseek-flash@2026-12-14")
-        self.assertEqual(removed, "Price row dsh/deepseek-flash@2026-12-14 removed.")
+        self.assertIn("Price row dsh/deepseek-flash@2026-12-14 removed.", removed)
         self.assertIsNone(effective_book(store).price_for("dsh", "deepseek-flash",
                                                           at(2026, 12, 14)))
 
@@ -529,13 +529,13 @@ class CommandTests(unittest.TestCase):
         reply = self.say(channel, "/account@HermesBot set team-plan billing=plan "
                                    "bots=Alice,Bob fee_usd_month=50 "
                                    "source=https://example.com/plan as_of=2026-12-08")
-        self.assertEqual(reply, "Account team-plan saved.")
+        self.assertIn("Account team-plan saved.", reply)
         self.assertIn("accounts/team-plan", store.data)
         self.assertEqual(effective_book(store).account_for("Bob").fee_usd_month, 50.0)
         refused = self.say(channel, "/account@HermesBot set bad-plan billing=plan bots=A")
         self.assertIn("Account:", refused)
         removed = self.say(channel, "/account@HermesBot remove claude-max")
-        self.assertEqual(removed, "Account claude-max removed.")
+        self.assertIn("Account claude-max removed.", removed)
         self.assertIsNone(effective_book(store).account_for("Claudebot"))
 
     def test_commands_are_admin_only_and_replies_count_as_machine_traffic(self):

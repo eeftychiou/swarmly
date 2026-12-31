@@ -95,6 +95,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "project.clean_names": Tier.TUNE,
     "project.placement_guard": Tier.TUNE,
     "project.home_placement": Tier.TUNE,
+    "project.speaker_icons": Tier.TUNE,
     "project.approval_queue": Tier.TUNE,
     "project.archive_after": Tier.TUNE,
     "project.effort_max": Tier.TUNE,

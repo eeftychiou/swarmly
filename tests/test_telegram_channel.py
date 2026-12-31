@@ -986,7 +986,7 @@ class TestHandoffAddressing(unittest.TestCase):
         self.assertEqual(len(notices), 1, notices)
         self.assertIn("@HermesBot", notices[0])        # which handle was dropped
         self.assertIn("hand this bot the work", notices[0])   # and why
-        self.assertTrue(notices[0].startswith("⚠️"), notices[0])
+        self.assertTrue(notices[0].startswith(("⚙️ ❌", "⚠️")), notices[0])
 
     def test_a_machine_notice_is_dropped_without_a_notice_back(self):
         channel = make_channel()
@@ -1015,7 +1015,8 @@ class TestHandoffAddressing(unittest.TestCase):
         run(channel.handle_event(event(
             "[Antigravity] @AntigravityBot please hand @HermesBot the QA",
             username="AntigravityBot", author_id=303, message_id=32)))
-        notices = [e for e in channel._test_sender.sent if e["text"].startswith("⚠️")]
+        notices = [e for e in channel._test_sender.sent
+                   if e["text"].startswith(("⚙️ ❌", "⚙️ ⚠️", "⚠️"))]
         self.assertEqual(len(notices), 2, notices)
         self.assertEqual([n["reply_to"] for n in notices], [31, 32])
         for notice in notices:
@@ -1030,7 +1031,8 @@ class TestHandoffAddressing(unittest.TestCase):
         run(channel.handle_event(event("@HermesBot run the suite", message_id=20)))
         self.assertIsNone(run(channel.handle_event(event("@HermesBot run it again",
                                                           message_id=21))))
-        notices = [e for e in channel._test_sender.sent if e["text"].startswith("⚠️")]
+        notices = [e for e in channel._test_sender.sent
+                   if e["text"].startswith(("⚙️ ❌", "⚙️ ⚠️", "⚠️"))]
         self.assertEqual(len(notices), 1, notices)
         self.assertIn("@HermesBot", notices[0]["text"])        # which handle was dropped
         self.assertIn("cooldown", notices[0]["text"])          # and why
@@ -1045,7 +1047,8 @@ class TestHandoffAddressing(unittest.TestCase):
         run(channel.handle_event(event("@HermesBot run it again", message_id=41)))
         run(channel.handle_event(event("@HermesBot and the QA pass", username="AntigravityBot",
                                        author_id=303, message_id=42)))
-        notices = [e for e in channel._test_sender.sent if e["text"].startswith("⚠️")]
+        notices = [e for e in channel._test_sender.sent
+                   if e["text"].startswith(("⚙️ ❌", "⚙️ ⚠️", "⚠️"))]
         self.assertEqual(len(notices), 2, notices)
         self.assertEqual([n["reply_to"] for n in notices], [41, 42])
         self.assertIn("CodexBot", notices[0]["text"])
@@ -1209,7 +1212,7 @@ class TestLoopGuard(unittest.TestCase):
             return type("AcceptedMessage", (), {"message_id": 42})()
 
         channel._sender = sender
-        self.assertEqual(run(channel.send("hello")), "hello")
+        self.assertEqual(run(channel.send("hello")), "⚙️ ℹ️ hello")
         self.assertEqual(run(channel.send("hello", return_message_id=True)), 42)
 
     def test_peer_bot_status_notices_are_ignored(self):
@@ -1542,7 +1545,7 @@ class TestCommandStrictIgnoreParity(unittest.TestCase):
     def test_a_command_addressed_to_this_bot_is_answered_by_the_transport(self):
         channel = make_channel()
         reply = run(channel.handle_event(event("/ping@HermesBot")))
-        self.assertTrue(reply.startswith("PONG Hermes"))
+        self.assertTrue(reply.startswith("⚙️ ℹ️ PONG Hermes"))
         self.assertEqual(channel.stats.handled, 1)
 
 

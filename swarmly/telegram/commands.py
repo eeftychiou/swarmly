@@ -127,6 +127,7 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|All \d+ config\.yaml project"
                             r"|Usage: /project "
                             r"|⛔ only the admin can manage projects"
+                            r"|only the admin can manage projects"
                             r"|Price book: \d+ account"
                             r"|Price row [A-Za-z0-9_./@*-]+:"
                             r"|Price row [A-Za-z0-9_./@*-]+ (?:saved|removed)\."
@@ -137,6 +138,7 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|Account: "
                             r"|Usage: /(?:price|account) "
                             r"|⛔ only the admin can edit accounts and prices"
+                            r"|only the admin can edit accounts and prices"
                             r"|State store is (?:off|not ready)"
                             r"|Run /project (?:bind|unbind) "
                             r")")
@@ -156,8 +158,10 @@ _SETTING_REPLY = re.compile(
 
 def is_command_reply(text: str) -> bool:
     """Whether ``text`` is a transport's built-in command answer (PONG, STATUS, ROLE, ...).
-    Such answers go out as Telegram replies; the asking bot must not take them as a turn."""
-    text = (text or "").strip()
+    Such answers go out as Telegram replies; the asking bot must not take them as a turn.
+    The fixed speaker/severity prefix (#1098) is ignored; old formats still match."""
+    from swarmly.telegram.speaker import strip_speaker_prefix
+    text = strip_speaker_prefix((text or "").strip())
     return bool(_COMMAND_REPLY.match(text) or _SETTING_REPLY.match(text))
 
 

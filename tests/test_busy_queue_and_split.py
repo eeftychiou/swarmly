@@ -229,6 +229,9 @@ class TestBusyQueue(unittest.TestCase):
         self.assertEqual(_token(diag, "busy_dropped"), 0, diag)
         self.assertEqual(_token(status, "busy_held"), 1, status)
         self.assertEqual(_token(status, "busy_dropped"), 0, status)
+        from swarmly.telegram.speaker import strip_speaker_prefix
+        diag = strip_speaker_prefix(diag)
+        status = strip_speaker_prefix(status)
         # The token the #93(1) review pinned must still be there, on the same line.
         self.assertIn("DIAG alias=Hermes", diag)
         self.assertIn("STATUS Hermes", status)
@@ -439,7 +442,7 @@ class TestBusyLineAndTimeout(unittest.TestCase):
             adapter.release.set()
             await asyncio.gather(first, early, *later)
         run(scenario())
-        busy = [m["text"] for m in channel._test_sender.sent if "⏳" in m["text"]]
+        busy = [m["text"] for m in channel._test_sender.sent if " is busy " in m["text"]]
         self.assertEqual(len(busy), 1, busy)
         self.assertIn("is busy with a turn running since", busy[0])
 
@@ -477,7 +480,7 @@ class TestBusyLineAndTimeout(unittest.TestCase):
         self.assertIn("hit the time limit", prompts[1])
         sent = [m["text"] for m in channel._test_sender.sent]
         self.assertTrue(sent[0].endswith("continues where it stopped in its next turn."))
-        self.assertIn("⏳", sent[0])
+        self.assertTrue(sent[0].startswith("⚙️ ℹ️"))
         self.assertIn("❌", sent[-1])
 
     def test_a_rotated_session_is_announced(self):
@@ -492,4 +495,4 @@ class TestBusyLineAndTimeout(unittest.TestCase):
         use_adapter(channel, Rotating("Hermes"))
         run(channel.handle_event(event("@HermesBot: go on", thread_id=4)))
         sent = [m["text"] for m in channel._test_sender.sent]
-        self.assertTrue(any("♻️" in t and "handover" in t for t in sent), sent)
+        self.assertTrue(any(t.startswith("⚙️ ℹ️") and "handover" in t for t in sent), sent)

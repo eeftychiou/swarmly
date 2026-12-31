@@ -685,6 +685,7 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "clean_names": bool(project.get("clean_names", True)),
         "placement_guard": bool(project.get("placement_guard", True)),
         "home_placement": bool(project.get("home_placement", True)),
+        "speaker_icons": bool(project.get("speaker_icons", True)),
         "approval_queue": bool(project.get("approval_queue", True)),
         "home_topic": ("set" if project.get("home_topic") is not None else None),
         "archive_closed_hours": project.get("archive_closed_hours"),

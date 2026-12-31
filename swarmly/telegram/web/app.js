@@ -247,6 +247,7 @@ function projectGroup(project, pageState) {
   if (project.home_placement !== undefined) {
     parts.push("placement " + (project.home_placement ? "on" : "off"));
   }
+  if (project.speaker_icons === false) parts.push("speaker icons off");
   if (project.approval_queue === false) parts.push("approval queue off");
   if (project.effort_max) parts.push("max effort " + project.effort_max);
   if (project.home_topic) parts.push("home " + project.home_topic);

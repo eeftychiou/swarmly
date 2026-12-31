@@ -717,7 +717,7 @@ class ChannelTests(unittest.TestCase):
                          ["@HermesBot t1", "@HermesBot g5", "@HermesBot g6", "@HermesBot g7"])
         notices = [m["text"] for m in channel._test_sender.sent if "paused after" in m["text"]]
         self.assertEqual(len(notices), 1)
-        self.assertTrue(notices[0].startswith("⚠️"))       # peers ignore it as a notice
+        self.assertTrue(notices[0].startswith(("⚙️ ⚠️", "⚠️")))  # peers ignore it as a notice
 
     def test_progress_resets_the_run_of_bot_turns(self):
         channel, gate = self.capped()

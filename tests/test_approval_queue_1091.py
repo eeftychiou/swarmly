@@ -280,7 +280,9 @@ class QueueCase(unittest.TestCase):
             if row.get("thread_id") != thread:
                 continue
             text = str(row.get("text", ""))
-            if text.startswith(("🔐", "⚠️ Conflict", "✅ Approval")):
+            if text.startswith(("⚙️ 🔑 Approval needed", "⚙️ 🔑 Conflict",
+                                "⚙️ 🔑 Quarantine release", "🔐", "⚠️ Conflict",
+                                "✅ Approval")):
                 out.append(row)
         return out
 
@@ -1029,7 +1031,8 @@ class AskLinkTests(QueueCase):
     @staticmethod
     def _link_notices(channel):
         return [str(row.get("text") or "") for row in channel._test_sender.sent
-                if str(row.get("text") or "").startswith("🔐 Approval card:")]
+                if str(row.get("text") or "").startswith(
+                    ("⚙️ 🔑 Approval card:", "🔐 Approval card:"))]
 
     def test_the_transports_own_reply_asking_for_approve_gets_the_card_link(self):
         github = FakeGitHub()

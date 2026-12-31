@@ -88,14 +88,15 @@ class TestQuotaFailureTellsTheCoordinator(unittest.TestCase):
         notice = notices[0]
         self.assertEqual(notice["reply_to"], 155946)
         text = notice["text"]
-        self.assertTrue(text.startswith("@Claude_obot"), text)
+        self.assertTrue(text.startswith("⚙️ ❌ "), text)
+        self.assertIn("@Claude_obot", text)
         self.assertIn("Hermes", text)
         self.assertIn("155946", text)
         self.assertIn("please review #109 at cf0b82a", text)
         self.assertIn(QUOTA_ERROR, text)
         self.assertIn("its provider's quota ran out", text)
         self.assertIn(describe_until(channel._freeze_until), text)
-        self.assertIn("Decide whether to reassign", text)
+        self.assertIn("decides whether to reassign", text)
         self.assertIn("wait", text)
         self.assertIn("return it to the sender", text)
         self.assertIn("nothing was changed automatically", text)
@@ -286,7 +287,7 @@ class TestQuotaFailureNoticeInTheSwarm(unittest.TestCase):
         for needle in ("@Claude_obot", "DeepSeek", str(request_id),
                        "please review #109 at cf0b82a", QUOTA_ERROR,
                        describe_until(deepseek.channel._freeze_until),
-                       "Decide whether to reassign"):
+                       "decides whether to reassign"):
             self.assertIn(needle, notices[0]["text"])
         # The coordinator was told in the topic: it ran a turn on the notice and decided.
         self.assertTrue(any("failed on quota" in prompt

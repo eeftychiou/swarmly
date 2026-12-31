@@ -96,7 +96,7 @@ project has no agents until assigned: give it exactly one coordinator with
 - Commands: `/project list`
 `/project list@bot` (or `/project list` in the admin's private chat with a bot) lists every
 project with its repository, state, topics, members, folder, monitoring,
-home-coordination, clean-names, placement-guard, home-placement settings and home topic.
+home-coordination, clean-names, placement-guard, home-placement, speaker-icons settings and home topic.
 No project exists in `config.yaml`: the old `projects:` section is retired and refused by
 `swarmly-telegram check`.
 
@@ -156,6 +156,7 @@ closes one that fits nobody. `/project placement-guard webapp off` (or the dashb
 places reminders, owed rows, item notices and Admin inbox lines by repository, redirects a
 message sent to another project's topic to the right home topic (logging an error), and has
 new owed rows store their repository so a number alone never selects a topic.
+`/project speaker-icons webapp off` restores the old formats and catch-up.
 
 ## Open and manage topics
 - Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic, archive topic, restore topic, archived, undo archive, inactive topic, archive after

@@ -38,7 +38,7 @@ class TestNewTopicChecksKnownTopics(unittest.TestCase):
         run(press_card(channel, label='Continue in "topic 77"'))
         sent = channel._test_sender.sent
         self.assertTrue(any("please re-review #37" in s["text"] for s in sent), sent)
-        self.assertTrue(any(s["text"].startswith("↪ continued in") for s in sent), sent)
+        self.assertTrue(any(s["text"].startswith("⚙️ ℹ️ continued in") for s in sent), sent)
 
     def test_own_brief_for_a_known_pr_runs_in_that_topic(self):
         adapter = Scripted("NEW_TOPIC: QA #37\nRe-run the suite on #37.", "done")
@@ -166,8 +166,10 @@ class TestWorkFollowsItsTopic(unittest.TestCase):
         send = channel.send
 
         async def recording(text, **kw):
-            channel.sent_where.append((kw.get("thread_id"), text))
-            return await send(text, **kw)
+            result = await send(text, **kw)
+            channel.sent_where.append(
+                (kw.get("thread_id"), result if isinstance(result, str) else text))
+            return result
         channel.send = recording
         return channel
 
@@ -179,7 +181,7 @@ class TestWorkFollowsItsTopic(unittest.TestCase):
         run(channel.handle_event(peer("@HermesBot where is #37?", thread_id=88, message_id=5)))
         self.assertTrue(any("QA on #37 passed" in t for t in self._sent_in(channel, 77)))
         here = self._sent_in(channel, 88)
-        self.assertTrue(any(t.startswith("↪ moved this to") for t in here), here)
+        self.assertTrue(any(t.startswith("⚙️ ℹ️ moved this to") for t in here), here)
         self.assertFalse(any("QA on #37 passed" in t for t in here), here)
 
     def test_a_persons_question_is_answered_where_it_was_asked(self):
@@ -216,7 +218,8 @@ class TestWorkFollowsItsTopic(unittest.TestCase):
         run(channel.handle_event(peer("@HermesBot status?", thread_id=77, message_id=5)))
         here = self._sent_in(channel, 77)
         self.assertTrue(any("#37 passed QA." in t for t in here), here)
-        self.assertFalse(any(t.startswith("↪") for t in here), here)
+        self.assertFalse(any(t.startswith(("↪", "⚙️ ℹ️ moved", "⚙️ ℹ️ continued"))
+                             for t in here), here)
 
     def test_the_admins_topic_command_pins_the_item_where_they_said(self):
         """``/topic #N`` from the admin outranks the topic that had the item (#472: the pin
@@ -227,7 +230,7 @@ class TestWorkFollowsItsTopic(unittest.TestCase):
             (int(chat), int(thread), tuple(refs)))
         run(channel.handle_event(ask("/topic@HermesBot #37", thread_id=88, message_id=4)))
         self.assertEqual(pins, [(GROUP, 88, ("#37",))])
-        self.assertTrue(any(t.startswith("📌 #37 live in this topic")
+        self.assertTrue(any(t.startswith("⚙️ 📌 #37 live in this topic")
                             for t in self._sent_in(channel, 88)))
 
     def test_only_the_admins_link_as_work_pins_it(self):

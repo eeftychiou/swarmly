@@ -620,7 +620,7 @@ class Membership:
             self._waiting_joins.pop(int(event.author_id), None)
         fields = parse_fields(body)
         if not self._add_peer(known or alias, username, event.author_id, fields.get("role")):
-            await self.ch.send(f"⚠️ @{username} the alias {alias} is taken in this swarm; "
+            await self.ch.send(f"⚠️ The alias {alias} is taken in this swarm; @{username} "
                                "restart it with another --alias.", silent=True,
                                reply_to_message_id=event.message_id, notice=True)
             return
@@ -959,8 +959,8 @@ class Membership:
         alias = self.alias if mine else self.cfg.peer_alias_for(handles[0])
         if alias is None:
             if speaks:
-                await self._answer(event, f"⚠️ {handles[0]} is not in my peer list, so I "
-                                          "kept no role for it")
+                await self._answer(event, f"⚠️ The bot {handles[0]} is not in my peer list, "
+                                          "so I kept no role for it")
             return True
         if role == "coordinator":
             self._demote_coordinators(but=alias)

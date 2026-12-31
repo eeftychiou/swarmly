@@ -268,7 +268,7 @@ class TestDownOnTheChannel(unittest.TestCase):
         channel._test_presence_clock["t"] = NOW + 300
         mono["t"] = started + 1800
         run(channel.check_stalled_handoffs())
-        self.assertEqual(admin_lines(channel, "reminder: the hand-off above") != [], True)
+        self.assertEqual(admin_lines(channel, "Reminder: the hand-off above") != [], True)
 
     def test_a_busy_peer_gets_no_reminder_and_the_clock_restarts(self):
         # Round 3: the reminder landed on a DeepSeek that was 20 minutes into a turn. A pulse
@@ -287,7 +287,7 @@ class TestDownOnTheChannel(unittest.TestCase):
         channel._test_presence_clock["t"] = NOW + 60        # still pulsing: not DOWN
         mono["t"] = started + 700.0                         # past the 10 min nudge
         run(channel.check_stalled_handoffs())
-        self.assertEqual(admin_lines(channel, "reminder: the hand-off above"), [])
+        self.assertEqual(admin_lines(channel, "Reminder: the hand-off above"), [])
         self.assertEqual(tasks, [])
         self.assertIn(key, channel._pending_handoffs)       # still owed, not handed back
         self.assertEqual(channel._pending_handoffs[key]["at"], started + 700.0)

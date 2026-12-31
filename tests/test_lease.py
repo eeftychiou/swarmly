@@ -754,7 +754,7 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             await ch._on_promoted_to_coordinator(make_event("/role @HermesBot coordinator",
                                                             message_id=77))
             sent = ch._test_sender.sent
-            self.assertEqual(sent[-1]["text"], "\u2705 Hermes is coordinator at term 1.")
+            self.assertEqual(sent[-1]["text"], "⚙️ ℹ️ Hermes is coordinator at term 1.")
             self.assertEqual(sent[-1]["reply_to"], 77)
 
     async def test_a_promotion_that_does_not_reach_the_bus_says_so(self):

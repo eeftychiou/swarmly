@@ -24,6 +24,7 @@ CURRENT_ACTIONS = [
     "home_coordination", "clean-names", "clean_names",
     "placement-guard", "placement_guard",
     "home-placement", "home_placement",
+    "speaker-icons", "speaker_icons",
     "approval-queue", "approval_queue",
     "archive-after", "effort-max", "max-effort", "effort_max",
     "rules", "memory",
@@ -39,6 +40,7 @@ CURRENT_USAGE = (
     "/project clean-names <key> on|off | "
     "/project placement-guard <key> on|off | "
     "/project home-placement <key> on|off | "
+    "/project speaker-icons <key> on|off | "
     "/project approval-queue <key> on|off | "
     "/project archive-after <key> [<closed-hours> <inactive-days>] | "
     "/project effort-max <key> [<level>|clear] | "
