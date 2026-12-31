@@ -36,6 +36,7 @@ from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import project_memory as pm
+from swarmly.telegram import lesson_inbox
 from swarmly.telegram import role_rules
 from swarmly.telegram.authority import Principal, PrincipalKind
 from swarmly.telegram.projects import (archive_after_problem, normalize_effort_max,
@@ -353,11 +354,27 @@ class DeskActions:
                     f"({item.get('at', '')}, {item.get('by', '')}):\n{shown}")
         memory = pm.memory_text_for_record(record)
         shown = pm.display_memory(None, display_project, memory) if memory else ""
+        size = pm.memory_size(memory)
+        fill = int(round(size * 100.0 / pm.MEMORY_MAX_BYTES))
+        store = getattr(getattr(self.state, "link", None), "store", None)
+        now = lesson_inbox.now_for(store, None) if store is not None else self.clock()
+        inbox = store.read(K.memory_inbox(key)) if store is not None else None
+        pending = lesson_inbox.count_pending(inbox, now)
+        summary = f"{size}/{pm.MEMORY_MAX_BYTES} bytes, {fill}% full"
+        updated_at = str(record.get("memory_updated_at") or "").strip()
+        updated_by = str(record.get("memory_updated_by") or "").strip()
+        if updated_at:
+            summary += f", last write {updated_at}"
+            if updated_by:
+                summary += f" by {updated_by}"
+        summary += f", {pending} candidates pending"
         lines = [
-            f"Project memory for '{key}' ({pm.memory_size(memory)}/{pm.MEMORY_MAX_BYTES} "
-            f"bytes):",
+            f"Project memory for '{key}' ({summary}):",
             shown or "(empty)",
         ]
+        candidates = lesson_inbox.render_pending(inbox, now)
+        if candidates:
+            lines.append(candidates)
         versions = pm.versions_of(record)
         if versions:
             lines.append("Versions: " + "; ".join(
@@ -369,7 +386,7 @@ class DeskActions:
         return "\n".join(lines)
 
     async def _project_memory_action(self, key: str, raw_value: str) -> Dict[str, Any]:
-        usage = "Usage: /project memory <key> [show <n>|restore <n>]"
+        usage = "Usage: /project memory <key> [show <n>|restore <n>|reject <L1> ...]"
         parts = str(raw_value or "").strip().split()
         if not parts:
             return self._answer(usage, refused=press_mod.ACTION_REFUSED,

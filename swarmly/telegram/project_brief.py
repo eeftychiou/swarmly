@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
 
 from swarmly.state import keys as K
+from swarmly.telegram import lesson_inbox
 from swarmly.telegram import topic_filter
 from swarmly.telegram.owed import item_of
 from swarmly.telegram.projects import (project_members, project_state,
@@ -43,6 +44,8 @@ class Brief:
     open_items: Tuple[str, ...] = ()
     #: ``<debtor> owes <what> for <item>`` for the rows this project's topics carry.
     owed: Tuple[str, ...] = ()
+    #: Pending lesson candidates in the project's inbox (#1116 S1).
+    pending_candidates: int = 0
 
 
 def session_key(adapter: Any, context: Optional[str]) -> Optional[str]:
@@ -99,10 +102,13 @@ def build(channel: Any, project: Any) -> Brief:
         return brief
     threads = _project_threads(channel, key)
     lines, numbered = _items(store, threads)
+    inbox = store.read(K.memory_inbox(key))
+    pending = lesson_inbox.count_pending(inbox, lesson_inbox.now_for(store, channel))
     return Brief(
         key=brief.key, repo=brief.repo, state=brief.state, members=brief.members,
         open_items=tuple(lines),
         owed=tuple(_owed_rows(channel, numbered, _contexts(channel, threads))),
+        pending_candidates=pending,
     )
 
 
@@ -220,22 +226,63 @@ def plan_pointer(brief: Brief) -> str:
 def render(brief: Brief, cap: int = BRIEF_CAP) -> str:
     """The brief as the one block the channel prepends, never longer than *cap*.
 
-    Sections are dropped from the end when the block does not fit, and the cut is marked with
-    :data:`CUT` -- an over-long line is cut the same way -- so a reader can always tell a
-    short brief from a complete one.
+    Open and Owed are kept when the block does not fit: the members line and the item lists
+    are shortened with :data:`CUT` instead (so a reader can always tell a short brief from a
+    complete one), and the lesson count line, when present, stays before Owed.
     """
     if cap <= 0:
         return ""
-    lines = [f"[Project brief for {brief.key or 'this project'} from the store"
-             + _facts(brief) + "."]
-    lines.append("Members: " + (", ".join(_member(alias, roles)
-                                          for alias, roles in brief.members)
-                                or "none assigned") + ".")
-    lines.append("Open: " + ("; ".join(brief.open_items) or "none") + ".")
-    if brief.owed:
-        lines.append("Owed: " + "; ".join(brief.owed) + ".")
-    lines.append("It is rebuilt only when it changes.]")
-    return _capped(lines, cap)
+    header = (f"[Project brief for {brief.key or 'this project'} from the store"
+              + _facts(brief) + ".")
+    members = ", ".join(_member(alias, roles)
+                        for alias, roles in brief.members) or "none assigned"
+    open_items = "; ".join(brief.open_items) or "none"
+    owed = "; ".join(brief.owed)
+    memory_line = (f"Memory: {brief.pending_candidates} candidates pending."
+                   if brief.pending_candidates > 0 else "")
+    footer = "It is rebuilt only when it changes.]"
+
+    fields = {"members": members, "open": open_items, "owed": owed}
+
+    def build() -> str:
+        lines = [header, f"Members: {fields['members']}.",
+                 f"Open: {fields['open']}."]
+        if memory_line:
+            lines.append(memory_line)
+        if brief.owed:
+            lines.append(f"Owed: {fields['owed']}.")
+        lines.append(footer)
+        return "\n".join(lines)
+
+    text = build()
+    guard = 0
+    while len(text) > cap and guard < 300:
+        guard += 1
+        excess = len(text) - cap
+        trimmable = []
+        if fields["members"] and fields["members"] != "none assigned":
+            trimmable.append("members")
+        if fields["open"] and fields["open"] != "none":
+            trimmable.append("open")
+        if brief.owed and fields["owed"] and fields["owed"] != CUT:
+            trimmable.append("owed")
+        if not trimmable:
+            break
+        key = max(trimmable, key=lambda name: len(fields[name]))
+        current = fields[key]
+        keep = max(0, len(current) - excess - 1)
+        if keep <= 1:
+            shortened = CUT
+        else:
+            shortened = current[:keep].rstrip() + CUT
+        if shortened == current:
+            break
+        fields[key] = shortened
+        text = build()
+    if len(text) <= cap:
+        return text
+    # Last resort: trim the whole block, still marked.
+    return text[: cap - 1].rstrip() + CUT
 
 
 def _facts(brief: Brief) -> str:
@@ -249,18 +296,3 @@ def _facts(brief: Brief) -> str:
 
 def _member(alias: str, roles: Sequence[str]) -> str:
     return f"{alias} ({', '.join(roles)})" if roles else alias
-
-
-def _capped(lines: Sequence[str], cap: int) -> str:
-    """*lines* as one block of at most *cap* characters, the cut marked."""
-    out = ""
-    for line in lines:
-        candidate = f"{out}\n{line}" if out else line
-        if len(candidate) <= cap:
-            out = candidate
-            continue
-        room = cap - len(out) - (1 if out else 0)
-        if room <= 1:
-            return out or line[:cap]
-        return (f"{out}\n" if out else "") + line[:room - 1].rstrip() + CUT
-    return out

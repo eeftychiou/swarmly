@@ -108,6 +108,7 @@ from swarmly.telegram import guide as guide_mod
 from swarmly.telegram import claude_reviews as review_settings_mod
 from swarmly.telegram import project_brief
 from swarmly.telegram import project_memory as pm
+from swarmly.telegram import lesson_inbox
 from swarmly.telegram import home_coordinator as hc
 from swarmly.telegram import tracking as tracking_mod
 from swarmly.telegram import plans as plans_mod
@@ -947,7 +948,7 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
     "effort_max": ProjectAction("/project effort_max <key> [<level>|clear]",
                                 "_project_effort_max", alias=True),
     "rules": ProjectAction("/project rules <key> [<text>|clear]", "_project_rules"),
-    "memory": ProjectAction("/project memory <key> [show <n>|restore <n>]",
+    "memory": ProjectAction("/project memory <key> [show <n>|restore <n>|reject <L1> ...]",
                             "_project_memory"),
     "pause": ProjectAction("/project pause <key>", "_project_state"),
     "resume": ProjectAction("/project resume <key>", "_project_state"),
@@ -21820,6 +21821,8 @@ class AgentChannel:
                     # #982: the coordinator's INSTRUCT/HANDOVER/REPORT lines.
                     await self._process_message_reply_text(
                         event.chat_id, event.thread_id, event, reply.text)
+                    # #1116: explicit LESSON lines from a non-home project topic.
+                    await self._process_lesson_reply_text(event, reply.text)
                     # #1069: joint PLAN lines and PLAN OK answers.
                     await self._process_plan_reply_text(
                         event.chat_id, event.thread_id, event, reply.text)
@@ -22160,7 +22163,9 @@ class AgentChannel:
                               or hc.parse_detail_lines(reply.text or "")
                               or ta.parse_archive_lines(reply.text or "")
                               or ta.parse_restore_lines(reply.text or "")
-                              or plans_mod.parse_plan_lines(reply.text or "")[0])
+                              or plans_mod.parse_plan_lines(reply.text or "")[0]
+                              or lesson_inbox.parse_lesson_lines(reply.text or "")[0]
+                              or lesson_inbox.parse_inbox_lines(reply.text or "")[0])
         acted = ((event.author_is_bot and bool(raw_reply)
                   and not is_silent_reply(raw_reply)
                   and NO_REPLY not in (reply.text or "").upper())
@@ -22188,6 +22193,17 @@ class AgentChannel:
                                            self.config.identity.alias)
         except Exception:                          # noqa: BLE001 - a posted verdict never blocks
             logger.warning("owed: could not settle this reply's verdict", exc_info=True)
+        # #1116: lesson-inbox control lines are stripped like other ordered lines, and
+        # LESSON lines are stripped from every project-topic reply (even when refused).
+        body = await self.apply_memory_inbox_lines(body, event)
+        try:
+            in_project = (event.thread_id is not None
+                          and self.router.project_for(event.chat_id, event.thread_id)
+                          is not None)
+        except Exception:                          # noqa: BLE001 - no project, no strip
+            in_project = False
+        if in_project:
+            body = lesson_inbox.strip_lesson_lines(body)
         # Round 5.5 (#226): a MEMORY: block is this bot's lessons, never posted. Read **last**:
         # with no END MEMORY the block runs to the end of the reply, so it must come after
         # everything that strips an ordered line -- otherwise a ROLE or ROUND_STATE line
@@ -30268,11 +30284,24 @@ class AgentChannel:
                     f"({item.get('at', '')}, {item.get('by', '')}):\n{shown}")
         memory = pm.memory_text_for_record(record)
         shown = pm.display_memory(self, project, memory) if memory else ""
-        lines = [
-            f"Project memory for '{pkey}' ({pm.memory_size(memory)}/{pm.MEMORY_MAX_BYTES} "
-            f"bytes):",
-            shown or "(empty)",
-        ]
+        size = pm.memory_size(memory)
+        fill = int(round(size * 100.0 / pm.MEMORY_MAX_BYTES))
+        now = lesson_inbox.now_for(store, self) if store is not None \
+            else self._message_clock()
+        inbox = store.read(K.memory_inbox(pkey)) if store is not None else None
+        pending = lesson_inbox.count_pending(inbox, now)
+        summary = f"{size}/{pm.MEMORY_MAX_BYTES} bytes, {fill}% full"
+        updated_at = str(record.get("memory_updated_at") or "").strip()
+        updated_by = str(record.get("memory_updated_by") or "").strip()
+        if updated_at:
+            summary += f", last write {updated_at}"
+            if updated_by:
+                summary += f" by {updated_by}"
+        summary += f", {pending} candidates pending"
+        lines = [f"Project memory for '{pkey}' ({summary}):", shown or "(empty)"]
+        candidates = lesson_inbox.render_pending(inbox, now)
+        if candidates:
+            lines.append(candidates)
         versions = pm.versions_of(record)
         if versions:
             lines.append("Versions: " + "; ".join(
@@ -30313,9 +30342,9 @@ class AgentChannel:
         return reply
 
     async def _project_memory(self, call: _ProjectCall) -> str:
-        """``/project memory <key> [show <n>|restore <n>]``: inspect or restore (#984)."""
+        """``/project memory <key> [show <n>|restore <n>|reject <L1> ...]`` (#984, #1116)."""
         args = list(call.args)
-        usage = "Usage: /project memory <key> [show <n>|restore <n>]"
+        usage = ("Usage: /project memory <key> [show <n>|restore <n>|reject <L1> ...]")
         if len(args) < 2:
             return usage
         pkey = str(args[1] or "").strip()
@@ -30328,6 +30357,10 @@ class AgentChannel:
             if len(args) != 4:
                 return usage
             return await self._project_memory_restore(pkey, args[3])
+        if verb == "reject":
+            if len(args) < 4:
+                return usage
+            return await self._project_memory_reject(pkey, " ".join(args[3:]))
         if verb == "show":
             if len(args) > 4:
                 return usage
@@ -30336,12 +30369,52 @@ class AgentChannel:
             return self._project_memory_show(pkey, version=args[2])
         return usage
 
+    async def _project_memory_reject(self, pkey: str, raw_ids: Any) -> str:
+        """Admin ``/project memory <key> reject L1 ...``: remove and fingerprint (#1116)."""
+        store = self._message_store()
+        if store is None or not getattr(store, "ready", False):
+            return "State store is not ready yet; try again in a moment."
+        project = self.effective_projects().get(pkey)
+        if project is None and self._project_rule_record(store, pkey) is None:
+            return f"Unknown project '{pkey}'."
+        ids = lesson_inbox.parse_ids(raw_ids)
+        if not ids:
+            return "Usage: /project memory <key> reject <L1> [<L2> ...]"
+        now = lesson_inbox.now_for(store, self)
+        outcome: Dict[str, Any] = {}
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            updated, _folded, rejected, unknown = lesson_inbox.apply_inbox(
+                current, [("reject", ids)], now=now)
+            outcome.update(rejected=rejected, unknown=unknown)
+            if not rejected:
+                return False, None, ""
+            return True, updated, ""
+
+        ok, _msg = await self._inbox_cas_write(store, pkey, build)
+        rejected = outcome.get("rejected") or []
+        unknown = outcome.get("unknown") or []
+        if unknown and not rejected:
+            return "No pending candidate id(s): " + ", ".join(unknown) + "."
+        if not ok:
+            return f"State store conflict for the lesson inbox of '{pkey}'; try again."
+        parts: List[str] = []
+        if rejected:
+            parts.append("Rejected " + ", ".join(rejected) + ".")
+        if unknown:
+            parts.append("Unknown candidate id(s): " + ", ".join(unknown) + ".")
+        current = store.read(K.memory_inbox(pkey))
+        parts.append(f"{lesson_inbox.count_pending(current, now)} candidates pending.")
+        return " ".join(parts)
+
     async def _project_memory_set(self, target: str, value: str) -> str:
         """Show or restore a project memory version from the dashboard control (#984)."""
         from urllib.parse import unquote
         key = str(target or "").strip().lstrip("@")
+        usage = "Usage: /project memory <key> [show <n>|restore <n>|reject <L1> ...]"
         if not key:
-            return "Usage: /project memory <key> [show <n>|restore <n>]"
+            return usage
         store = self.state_link.store
         if not self.state_link.enabled or store is None or not store.ready:
             return "State store is not ready yet; try again in a moment."
@@ -30362,7 +30435,9 @@ class AgentChannel:
             return self._project_memory_show(pkey, version=version)
         if parts[0].lower() == "restore" and len(parts) == 2:
             return await self._project_memory_restore(pkey, parts[1])
-        return "Usage: /project memory <key> [show <n>|restore <n>]"
+        if parts[0].lower() == "reject" and len(parts) >= 2:
+            return await self._project_memory_reject(pkey, " ".join(parts[1:]))
+        return usage
 
     async def _handle_monitor_command(self, event: ChannelEvent) -> Optional[str]:
         """``/monitor@bot <project> on|off``: turn GitHub monitoring on or off (#827)."""
@@ -39523,6 +39598,174 @@ class AgentChannel:
         else:
             logger.info("home: project memory updated (%d bytes)",
                         pm.memory_size(canonical))
+        return body
+
+    async def _inbox_cas_write(self, store: Any, pkey: str,
+                               build_next: Any) -> Tuple[bool, str]:
+        """Write ``memory-inbox/<pkey>`` with the shared refresh/build/retry loop (#1116)."""
+        key = K.memory_inbox(pkey)
+        for _ in range(8):
+            await store.refresh()
+            current = store.read(key)
+            ok, payload, msg = build_next(current)
+            if not ok:
+                return False, msg
+            res = await store.write(key, payload)
+            if res.applied:
+                return True, msg
+        return False, f"State store conflict for the lesson inbox of '{pkey}'; try again."
+
+    def _lesson_workdir(self, event: Any, project: Any) -> str:
+        chat_id, thread_id = event.chat_id, event.thread_id
+        for call in (
+            lambda: self._workdir_for(chat_id, thread_id, create=False),
+            lambda: self._workdir_for(chat_id, thread_id),
+        ):
+            try:
+                value = call()
+            except TypeError:
+                continue
+            except Exception:                      # noqa: BLE001 - source is best effort
+                break
+            if value:
+                return str(value)
+        return str(getattr(project, "cwd", "") or "")
+
+    async def _process_lesson_reply_text(self, event: Any, text: str) -> int:
+        """Collect explicit ``LESSON:`` lines from a non-home project-topic reply (#1116).
+
+        Free prose is never scraped and home never adds candidates; the line is stripped from
+        the posted reply by the turn pipeline even when refused here.
+        """
+        if not text or event is None or getattr(event, "thread_id", None) is None:
+            return 0
+        try:
+            if self._is_home_topic(event.chat_id, event.thread_id):
+                return 0
+            project = self.router.project_for(event.chat_id, event.thread_id)
+        except Exception:                          # noqa: BLE001 - not a project topic
+            return 0
+        if project is None:
+            return 0
+        parsed, refusals = lesson_inbox.parse_lesson_lines(text)
+        for line, why in refusals:
+            logger.info("lesson: refused line (%s): %s", why, line[:120])
+        if not parsed:
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        pkey = str(getattr(project, "key", "") or "")
+        if not pkey:
+            return 0
+        now = lesson_inbox.now_for(store, self)
+        commit = lesson_inbox.current_commit(self._lesson_workdir(event, project))
+        try:
+            topic_name = str(self.topics.name(event.chat_id, event.thread_id) or "")
+        except Exception:                          # noqa: BLE001 - a label is optional
+            topic_name = ""
+        topic_record = None
+        try:
+            topic_record = store.read(K.topic(int(event.thread_id)))
+        except Exception:                          # noqa: BLE001 - issue is optional
+            topic_record = None
+        if not topic_name and isinstance(topic_record, dict):
+            topic_name = str(topic_record.get("title") or "")
+        fallback_issue = lesson_inbox.topic_issue(topic_record)
+        author = str(self.config.identity.alias or "")
+        from swarmly.state.records import now_iso
+        added = 0
+        for lesson in parsed:
+            fields = {
+                "text": lesson.text,
+                "files": lesson.files,
+                "issue": lesson.issue or fallback_issue,
+                "topic": topic_name,
+                "topic_id": int(event.thread_id),
+                "commit": commit,
+                "author": author,
+                "at": now_iso(lambda: now),
+                "at_ts": now,
+            }
+
+            def build(current: Optional[Dict[str, Any]],
+                      _fields: Dict[str, Any] = fields
+                      ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                record = store.read(K.project(pkey)) or {}
+                memory = pm.memory_text_for_record(record) if isinstance(record, dict) else ""
+                updated, cid, reason = lesson_inbox.add_candidate(
+                    current, memory_hashes=lesson_inbox.memory_hashes(memory), **_fields)
+                if updated is None:
+                    return False, None, reason
+                return True, updated, cid
+
+            ok, msg = await self._inbox_cas_write(store, pkey, build)
+            if ok:
+                added += 1
+                logger.info("lesson: %s candidate %s from topic %s", pkey, msg,
+                            event.thread_id)
+            else:
+                logger.info("lesson: refused for %s: %s", pkey, msg)
+        return added
+
+    async def apply_memory_inbox_lines(self, text: str, event: Any) -> str:
+        """Take ``MEMORY_INBOX: fold/reject`` lines out of a home reply and apply (#1116).
+
+        Only the project's active shared home coordinator, in a turn in its home topic, can
+        clear candidates. The line is stripped in every case; only named ids are touched.
+        """
+        body = lesson_inbox.strip_inbox_lines(text or "")
+        directives, refusals = lesson_inbox.parse_inbox_lines(text or "")
+        if not directives and not refusals:
+            return body
+        if event is None or getattr(event, "thread_id", None) is None:
+            return body
+        try:
+            if not self._is_home_topic(event.chat_id, event.thread_id):
+                return body
+        except Exception:                          # noqa: BLE001 - not home
+            return body
+        project = self._project_owning_topic(event.chat_id, event.thread_id)
+        if project is None:
+            return body
+        me = K.norm(self.config.identity.alias)
+        active = self._active_shared_home_coordinator(
+            project, int(event.chat_id), int(event.thread_id))
+        if not active or active != me:
+            return body
+        store = self._message_store()
+        if store is None:
+            self._home_memory_feedback(event, "the state store is not available")
+            return body
+        for _line, why in refusals:
+            self._home_memory_feedback(event, why)
+        if not directives:
+            return body
+        pkey = str(getattr(project, "key", "") or "")
+        now = lesson_inbox.now_for(store, self)
+        outcome: Dict[str, Any] = {}
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            updated, folded, rejected, unknown = lesson_inbox.apply_inbox(
+                current, directives, now=now)
+            outcome.update(folded=folded, rejected=rejected, unknown=unknown)
+            if not folded and not rejected:
+                return False, None, ""
+            return True, updated, ""
+
+        ok, reason = await self._inbox_cas_write(store, pkey, build)
+        unknown = outcome.get("unknown") or []
+        cleared = (outcome.get("folded") or []) + (outcome.get("rejected") or [])
+        if unknown:
+            self._home_memory_feedback(
+                event, "unknown candidate id(s): " + ", ".join(unknown))
+        if not ok and cleared:
+            self._home_memory_feedback(event, reason or "the inbox was not updated")
+        elif not ok and not cleared and not unknown and reason:
+            self._home_memory_feedback(event, reason)
+        if cleared and ok:
+            logger.info("lesson: %s cleared candidates %s", pkey, ", ".join(cleared))
         return body
 
     def _home_sessions_path(self) -> Optional[Path]:

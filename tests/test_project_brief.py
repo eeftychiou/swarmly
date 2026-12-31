@@ -458,6 +458,24 @@ class RenderTests(unittest.TestCase):
         self.assertLessEqual(len(text), 1500)
         self.assertIn("…", text)
 
+    def test_render_keeps_open_and_owed_at_cap_with_memory_count_before_owed(self):
+        text = self.render(self.brief(pending_candidates=3))
+        self.assertIn("Memory: 3 candidates pending.", text)
+        self.assertLess(text.index("Memory: 3 candidates pending."), text.index("Owed:"))
+        self.assertNotIn("Lesson candidates", text)      # only the count is always-on
+        members = tuple((f"Member{index}", ("reviewer", "developer")) for index in range(60))
+        tight = self.brief(
+            members=members,
+            open_items=tuple(f"#{700 + index} (development)" for index in range(40)),
+            owed=tuple(f"DeepSeek owes a report for #{700 + index}" for index in range(20)),
+            pending_candidates=4)
+        rendered = self.render(tight)
+        self.assertLessEqual(len(rendered), 1500)
+        self.assertIn("Open:", rendered)
+        self.assertIn("Owed:", rendered)
+        self.assertIn("Memory: 4 candidates pending.", rendered)
+        self.assertTrue(rendered.endswith("]"))
+
     def test_a_brief_that_fits_is_not_marked(self):
         text = self.render(self.brief())
         self.assertNotIn("…", text)
