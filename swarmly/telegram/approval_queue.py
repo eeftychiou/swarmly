@@ -157,6 +157,9 @@ def blank_card(owner: str = "", chat_id: int = 0, thread_id: Optional[int] = Non
         "closed": False,
         "closed_at": 0.0,
         "asked_link_for": [],
+        "fallback_sent": False,
+        "fallback_message_id": None,
+        "rejected_ids": [],
     }
 
 
@@ -234,7 +237,7 @@ def parse_card_message(text: Any) -> Optional[Dict[str, Any]]:
             "short": commit.group(1).strip().lower()}
 
 
-def observation(kind: str = "") -> Dict[str, Any]:
+def observation() -> Dict[str, Any]:
     """An empty peer observation record for one observer alias and head."""
     return {"version": 1, "repo": "", "number": 0, "head": "",
             "messages": []}

@@ -74,13 +74,18 @@ class FakeGitHub:
         self.gate = gate_view()
         self.calls = []
         self.open_pr_rows = []
+        self.fail_reads = False
 
     def pr_gate(self, repo, number):
         self.calls.append(("pr_gate", repo, number))
+        if self.fail_reads:
+            raise RuntimeError("gh is down")
         return copy.deepcopy(self.gate)
 
     def pr_view(self, repo, number):
         self.calls.append(("pr_view", repo, number))
+        if self.fail_reads:
+            raise RuntimeError("gh is down")
         return copy.deepcopy(self.gate)
 
     def pr_checks(self, repo, number):
@@ -440,6 +445,80 @@ class DeliveryTests(QueueCase):
         self.assertEqual((entry.get("card") or {}).get("message_id"),
                          cards[0]["message_id"])
 
+    def test_failed_card_posts_the_fallback_once_and_retires_it_on_recovery(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        fallbacks = []
+        retired = []
+
+        class Accepted:
+            def __init__(self, mid):
+                self.message_id = mid
+
+        async def sender(payload, reply_to_message_id=None):
+            fallbacks.append(payload)
+            return Accepted(900 + len(fallbacks))
+
+        async def fake_delete(**kwargs):
+            retired.append((kwargs["chat_id"], kwargs["message_id"]))
+            self.chat.messages.pop(int(kwargs["message_id"]), None)
+            return True
+
+        channel._sender = sender
+        channel.bot.delete_message = fake_delete
+        channel.bot.fail_send = RuntimeError("button send is down")
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        self.assertEqual(len(fallbacks), 1, "the fallback is sent once")
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertTrue((entry.get("card") or {}).get("fallback_sent"))
+        self.assertEqual((entry.get("card") or {}).get("fallback_message_id"), 901)
+
+        # The retry still fails to send the button card; no second fallback copy appears.
+        self.tick(channel, 1031.0)
+        self.assertEqual(len(fallbacks), 1, "the fallback is never repeated")
+        self.assertEqual(self.inbox(self.chat), [])
+
+        # Telegram recovers: one confirmed card and the fallback line is retired.
+        channel.bot.fail_send = None
+        self.tick(channel, 1100.0)
+        cards = self.cards(self.chat)
+        self.assertEqual(len(cards), 1, self.chat.messages)
+        self.assertIsInstance(cards[0]["message_id"], int)
+        self.assertEqual(len(self.inbox(self.chat)), 1)
+        self.assertIn((GROUP, 901), retired, retired)
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertFalse((entry.get("card") or {}).get("fallback_sent"))
+        self.assertIsNone((entry.get("card") or {}).get("fallback_message_id"))
+
+    def test_a_forged_peer_observation_never_adopts_or_deletes_another_message(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        peer = self.start_peer(github=github)
+        # An admin message in the same topic, not a card this bot may edit or delete.
+        admin_mid = 401
+        self.chat.messages[admin_mid] = {
+            "message_id": admin_mid, "author": "admin", "thread_id": TOPIC,
+            "text": "admin note", "reply_markup": None}
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        card = self.cards(self.chat)[0]
+        # A peer reports the admin message id as if it were a card from this bot.
+        forged = event(card["text"], author_id=303, username="Claude_obot",
+                       is_bot=True, thread_id=TOPIC, message_id=admin_mid)
+        run(peer.handle_event(forged))
+        self.tick(channel, 1010.0)
+        self.assertIn(admin_mid, self.chat.messages,
+                      "a message not owned by this bot is never deleted")
+        self.assertEqual(self.chat.messages[admin_mid]["text"], "admin note")
+        self.assertEqual(self.cards(self.chat)[0]["message_id"], card["message_id"])
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertIn(admin_mid, list((entry.get("card") or {}).get("rejected_ids")
+                                      or []))
+
     def test_a_lost_send_reply_duplicate_is_found_and_removed(self):
         github = FakeGitHub()
         github.gate = gate_view(checks="pending")
@@ -632,8 +711,8 @@ class MergeabilityTests(QueueCase):
         cards = self.cards(self.chat)
         self.assertEqual(len(cards), 1, self.chat.messages)
         self.assertIn("wait", cards[0]["text"].lower())
-        self.assertFalse(self.approve_button(cards[0]),
-                         "mergeability unknown offers no Approve")
+        self.assertTrue(self.approve_button(cards[0]),
+                        "mergeability unknown still allows early approval")
 
         github.gate = gate_view(mergeable="CONFLICTING", checks="pending")
         self.tick(channel, 1010.0)
@@ -642,7 +721,8 @@ class MergeabilityTests(QueueCase):
         cards = self.cards(self.chat)
         self.assertEqual(len(cards), 1, "conflict keeps the one card")
         self.assertIn("conflict", cards[0]["text"].lower())
-        self.assertFalse(self.approve_button(cards[0]))
+        self.assertFalse(self.approve_button(cards[0]),
+                         "only a conflict withholds Approve")
 
         github.gate = gate_view(comments=(REVIEW, QA, SECURITY), checks="green")
         self.tick(channel, 1020.0)
@@ -650,6 +730,58 @@ class MergeabilityTests(QueueCase):
         self.assertEqual(recorded.get("state"), "ready")
         self.assertEqual(len(self.cards(self.chat)), 1)
         self.assertTrue(self.approve_button(self.cards(self.chat)[0]))
+
+    def test_github_unreadable_still_offers_approval_on_the_card(self):
+        github = FakeGitHub()
+        github.fail_reads = True
+        channel = self.channel(github=github)
+        req = ac.Request(repo=REPO, head=HEAD, number=PR, files=(PROTECTED,),
+                         title="Fix the gate", branch="deepseek/fix", asked_by="DeepSeek")
+        run(channel._approval_shared_check_pr(
+            REPO, PR, now=1000.0, fallback_request=req))
+        recorded = self.record(channel)
+        self.assertEqual(recorded.get("state"), "waiting")
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertIn("could not be read", str(entry.get("wait_reason") or "").lower())
+        cards = self.cards(self.chat)
+        self.assertEqual(len(cards), 1, self.chat.messages)
+        self.assertIn("wait", cards[0]["text"].lower())
+        self.assertTrue(self.approve_button(cards[0]),
+                        "an unreadable GitHub must not stop early approval")
+
+    def test_a_failed_ready_repost_does_not_claim_ready_after_ci_goes_red(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        self.assertEqual(len(self.cards(self.chat)), 1)
+        github.gate = gate_view(comments=(REVIEW, QA, SECURITY), checks="green")
+        channel.bot.fail_send = RuntimeError("Telegram is down")
+        original = channel.send
+
+        async def broken_send(*a, **k):
+            raise RuntimeError("fallback is down")
+        channel.send = broken_send
+        self.tick(channel, 1010.0)
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertEqual((entry.get("card") or {}).get("pending"), "ready")
+
+        # CI turns red while the ready re-post is still queued; the retry must not say Ready.
+        github.gate = gate_view(checks="red")
+        channel.bot.fail_send = None
+        channel.send = original
+        self.tick(channel, 1100.0)
+        texts = [str(row.get("text", "")).lower() for row in self.cards(self.chat)]
+        self.assertEqual(len(texts), 1, self.chat.messages)
+        self.assertFalse(any("ready for your approval" in text for text in texts),
+                         texts)
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertEqual(recorded.get("state"), "waiting")
+        self.assertEqual((entry.get("card") or {}).get("pending"), "")
+        self.assertFalse(gov.has_approval(channel._approvals, HEAD,
+                                          pr_repo=REPO, pr_number=PR))
 
 
 class CoordinatorChangeTests(QueueCase):
@@ -917,6 +1049,29 @@ class TypedApproveTests(QueueCase):
         rows = [row for row in channel.owed_store().open_rows()
                 if row.kind == "admin" and row.item == f"#{PR}"]
         self.assertEqual(len(rows), 1, [row.line() for row in rows])
+
+
+
+class DismissReviveTests(QueueCase):
+    def test_a_newer_report_revives_a_dismissed_head(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        req = ac.Request(repo=REPO, head=HEAD, number=PR, files=(PROTECTED,))
+        run(channel._dismiss_card(req.key, presser=str(ADMIN_ID)))
+        recorded = self.record(channel)
+        self.assertEqual((recorded.get("requests") or {}).get(HEAD, {}).get("state"),
+                         "dismissed")
+        self.assertFalse(self.approve_button(self.cards(self.chat)[0]))
+
+        run(channel._approval_shared_check_pr(
+            REPO, PR, now=1010.0, revive_at=1010.0))
+        recorded = self.record(channel)
+        self.assertEqual((recorded.get("requests") or {}).get(HEAD, {}).get("state"),
+                         "waiting")
+        self.assertTrue(self.approve_button(self.cards(self.chat)[0]))
+        self.assertEqual(len(self.inbox(self.chat)), 1)
 
 
 if __name__ == "__main__":

@@ -335,7 +335,7 @@ def keyboard(request: Request, *, stale: bool = False,
         rows.append([{"text": UNDO_LABEL, "callback_data": undo_callback_data(request)}])
     elif not (stale or approved or dismissed):
         row: List[Dict[str, str]] = []
-        if allow_approve and not request.conflict and not request.wait_reason:
+        if allow_approve and not request.conflict:
             row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
         row.append({"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)})
         rows.append(row)

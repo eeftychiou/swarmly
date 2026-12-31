@@ -1219,7 +1219,8 @@ card. While mergeability is unknown or conflicting the request is kept and the c
 it waits (no Approve); the request survives a restart. A card counts as posted only with a
 Telegram message id: a failed send (including its fallback text) stays queued on the beat
 with growing pauses and is shown as queued in the bot's status; peers record the card
-messages they see, so a lost send reply is recovered or its duplicate removed. A new head
+messages they see, so a lost send reply is recovered or its duplicate removed (in a
+single-bot swarm no peer observes it, so only the queued retry applies). A new head
 replaces the old request and closes its card, and an approval of the old head never counts
 for the new one; a new head with no protected paths asks for nothing and closes the card,
 inbox line and owed line. A merged or closed PR closes all three; a card or inbox line

@@ -23155,7 +23155,8 @@ class AgentChannel:
                                         asked_by: str = "",
                                         now: Optional[float] = None,
                                         client: Any = None,
-                                        fallback_request: Optional[approval_mod.Request] = None
+                                        fallback_request: Optional[approval_mod.Request] = None,
+                                        revive_at: Optional[float] = None
                                         ) -> Optional[approval_mod.Card]:
         """The shared-queue entry point for any trigger checking one PR (#1091)."""
         if not self._approval_queue_ready(repo):
@@ -23163,13 +23164,14 @@ class AgentChannel:
         async with self._approval_queue_lock:
             return await self._approval_shared_check_pr_locked(
                 repo, number, view=view, place=place, asked_by=asked_by, now=now,
-                client=client, fallback_request=fallback_request)
+                client=client, fallback_request=fallback_request, revive_at=revive_at)
 
     async def _approval_shared_check_pr_locked(
             self, repo: str, number: int, *, view: Any = None,
             place: Optional[Tuple[int, Optional[int]]] = None, asked_by: str = "",
             now: Optional[float] = None, client: Any = None,
-            fallback_request: Optional[approval_mod.Request] = None
+            fallback_request: Optional[approval_mod.Request] = None,
+            revive_at: Optional[float] = None
     ) -> Optional[approval_mod.Card]:
         """Create/update the one request for this PR and head; caller holds the queue lock."""
         moment = self._approval_now(now)
@@ -23267,9 +23269,14 @@ class AgentChannel:
             await self._approval_close_owed_for(
                 repo, number_i, record, now=moment, reason=f"head moved to {head[:7]}")
         entry = approval_queue_mod.entry_for(record, head)
+        revive = bool(
+            entry is not None
+            and approval_queue_mod.entry_state(entry) == approval_queue_mod.DISMISSED
+            and revive_at is not None
+            and float(revive_at) > float((entry or {}).get("dismissed_at") or 0.0))
         if entry is not None and approval_queue_mod.entry_state(entry) in (
                 approval_queue_mod.APPROVED, approval_queue_mod.DISMISSED,
-                approval_queue_mod.REPLACED, approval_queue_mod.CLOSED):
+                approval_queue_mod.REPLACED, approval_queue_mod.CLOSED) and not revive:
             req_closed = approval_queue_mod.request_from_entry(entry)
             return self._approval_cards.get(req_closed.key) if req_closed is not None else None
         if approved:
@@ -23304,7 +23311,7 @@ class AgentChannel:
         return await self._approval_shared_apply_request_locked(
             record, head, meta, gate, checks_ok, read_ok, repo=repo, number=number_i,
             hit=hit, place=place, asked_by=asked_by, moment=moment,
-            fallback_request=fallback_request, entry=entry)
+            fallback_request=fallback_request, entry=entry, revive=revive)
 
     async def _approval_shared_apply_request_locked(
             self, record: Dict[str, Any], head: str, meta: Dict[str, Any],
@@ -23312,11 +23319,15 @@ class AgentChannel:
             repo: str, number: int, hit: Sequence[str],
             place: Optional[Tuple[int, Optional[int]]], asked_by: str, moment: float,
             fallback_request: Optional[approval_mod.Request] = None,
-            entry: Optional[Dict[str, Any]] = None
+            entry: Optional[Dict[str, Any]] = None,
+            revive: bool = False
     ) -> Optional[approval_mod.Card]:
         me = K.norm(self.config.identity.alias)
         entry = entry if entry is not None else approval_queue_mod.entry_for(record, head)
-        existing = entry if entry is not None and approval_queue_mod.is_live(entry) else None
+        existing = (entry if entry is not None
+                    and (approval_queue_mod.is_live(entry) or revive) else None)
+        if revive and isinstance(entry, dict):
+            entry["dismissed_at"] = 0.0
         prev = approval_queue_mod.request_from_entry(existing) if existing else None
         if existing is not None:
             created = float(existing.get("created_at") or moment)
@@ -23442,6 +23453,18 @@ class AgentChannel:
                 card.clear()
                 card.update(filled)
             local_card = self._approval_cards.get(request.key)
+            if revive:
+                card["closed"] = False
+                card["closed_at"] = 0.0
+                card["pending"] = "" if card.get("message_id") else "first"
+                card["ready_card"] = False
+                card["ready_at"] = 0.0
+                if local_card is not None:
+                    local_card.dismissed = False
+                    local_card.stale = False
+                    local_card.extra.pop("closed_reason", None)
+                    local_card.extra.pop("closed_shared", None)
+                    local_card.extra.pop("closed_shared_done", None)
             if local_card is None and card.get("message_id"):
                 local_card = approval_mod.Card(
                     request=request, chat_id=int(card.get("chat_id") or 0),
@@ -23485,7 +23508,9 @@ class AgentChannel:
     async def _approval_shared_send_card(
             self, local: approval_mod.Card, request: approval_mod.Request, *,
             ready: bool, missing: Optional[Sequence[str]],
-            wait_reason: str) -> Tuple[Optional[int], str]:
+            wait_reason: str,
+            card_slot: Optional[Dict[str, Any]] = None
+    ) -> Tuple[Optional[int], str]:
         """Post one card message; returns ``(message_id, error)`` -- a failure never raises."""
         text = self._approval_shared_render(
             request, ready=ready, missing=missing, wait_reason=wait_reason)
@@ -23500,19 +23525,19 @@ class AgentChannel:
         if local.thread_id is not None:
             kwargs["message_thread_id"] = int(local.thread_id)
         if bot is None or not local.chat_id:
-            await self._send_approval_fallback(local)
+            await self._approval_shared_fallback_once(local, card_slot)
             return None, "no Telegram bot is connected for the button card"
         try:
             sent = await self._paced_bot_call(bot.send_message, **kwargs)
         except Exception as exc:                   # noqa: BLE001 - queue and retry
             logger.warning("approval cards: the card for %s could not be sent",
                            request.binding, exc_info=True)
-            await self._send_approval_fallback(local)
+            await self._approval_shared_fallback_once(local, card_slot)
             return None, str(exc) or exc.__class__.__name__
         mid = getattr(sent, "message_id", None)
         if isinstance(mid, int) and not isinstance(mid, bool):
             return int(mid), ""
-        await self._send_approval_fallback(local)
+        await self._approval_shared_fallback_once(local, card_slot)
         return None, "Telegram returned no message id"
 
     async def _approval_shared_edit_card(self, local: approval_mod.Card, text: str,
@@ -23531,6 +23556,9 @@ class AgentChannel:
             low = str(exc).lower()
             if "not modified" in low:
                 return "ok"
+            if ("can't be edited" in low or "cannot be edited" in low
+                    or "not enough rights" in low):
+                return "not_mine"
             if ("message to edit not found" in low or "message_id_invalid" in low
                     or "not found" in low):
                 return "gone"
@@ -23591,21 +23619,47 @@ class AgentChannel:
         observed = self._approval_shared_observed(request)
         if card.get("message_id") is None:
             if observed:
-                first = sorted(observed,
-                               key=lambda msg: int(msg.get("message_id") or 0))[0]
-                card["message_id"] = int(first["message_id"])
-                if not card.get("chat_id") and first.get("chat_id"):
-                    card["chat_id"] = int(first["chat_id"])
-                if first.get("thread_id") is not None:
-                    card["thread_id"] = int(first["thread_id"])
-                card["pending"] = ""
-                card["posted_at"] = float(card.get("posted_at") or now)
-                local.message_id = int(card["message_id"])
-                local.chat_id = int(card.get("chat_id") or local.chat_id)
-                local.thread_id = card.get("thread_id")
-                local.extra["queued"] = False
-                self._save_approval_cards()
-                await self._approval_shared_save(record, now=now)
+                rejected = [int(x) for x in (card.get("rejected_ids") or [])
+                            if isinstance(x, int) and not isinstance(x, bool)]
+                probe_text = self._approval_shared_render(
+                    request, ready=ready, missing=missing, wait_reason=wait_reason)
+                probe_rows = self._approval_keyboard(local)
+                for candidate in sorted(
+                        observed, key=lambda msg: int(msg.get("message_id") or 0)):
+                    mid = int(candidate.get("message_id") or 0)
+                    if mid <= 0 or mid in rejected:
+                        continue
+                    chat = int(card.get("chat_id") or candidate.get("chat_id") or 0)
+                    thread = (card.get("thread_id") if card.get("chat_id")
+                              else candidate.get("thread_id"))
+                    if not chat:
+                        continue
+                    temp = approval_mod.Card(
+                        request=request_local, chat_id=chat,
+                        thread_id=(int(thread) if thread is not None else None),
+                        message_id=mid, extra={})
+                    status = await self._approval_shared_edit_card(
+                        temp, probe_text, probe_rows)
+                    if status == "ok":
+                        card["message_id"] = mid
+                        if not card.get("chat_id"):
+                            card["chat_id"] = chat
+                        if thread is not None:
+                            card["thread_id"] = int(thread)
+                        card["pending"] = ""
+                        card["posted_at"] = float(card.get("posted_at") or now)
+                        local.message_id = mid
+                        local.chat_id = int(card.get("chat_id") or local.chat_id)
+                        local.thread_id = card.get("thread_id")
+                        local.extra["queued"] = False
+                        self._save_approval_cards()
+                        await self._approval_shared_save(record, now=now)
+                        break
+                    rejected.append(mid)
+                    card["rejected_ids"] = sorted(set(rejected))[-50:]
+                    local.extra["rejected_ids"] = list(card["rejected_ids"])
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
             for msg in observed:
                 mid = int(msg.get("message_id") or 0)
                 if mid and mid != card.get("message_id") \
@@ -23621,7 +23675,7 @@ class AgentChannel:
             if approval_queue_mod.due(card, now):
                 mid, error = await self._approval_shared_send_card(
                     local, request, ready=ready, missing=missing,
-                    wait_reason=wait_reason)
+                    wait_reason=wait_reason, card_slot=card)
                 if mid is not None:
                     card["message_id"] = int(mid)
                     card["posted_at"] = float(now)
@@ -23660,7 +23714,7 @@ class AgentChannel:
                 await self._approval_shared_save(record, now=now)
                 mid, error = await self._approval_shared_send_card(
                     local, request, ready=ready, missing=missing,
-                    wait_reason=wait_reason)
+                    wait_reason=wait_reason, card_slot=card)
                 if mid is not None:
                     card["message_id"] = int(mid)
                     card["posted_at"] = float(now)
@@ -23689,11 +23743,17 @@ class AgentChannel:
                 if not ready:
                     card["ready_card"] = False
                     card["ready_at"] = 0.0
-            if card.get("pending") == "ready" and approval_queue_mod.due(card, now):
+                    if card.get("pending") == "ready":
+                        card["pending"] = ""
+                        card["attempts"] = 0
+                        card["next_try"] = 0.0
+                        card["last_error"] = ""
+            if card.get("pending") == "ready" and ready \
+                    and approval_queue_mod.due(card, now):
                 old_mid = int(card["message_id"])
                 mid, error = await self._approval_shared_send_card(
                     local, request, ready=True, missing=missing,
-                    wait_reason=wait_reason)
+                    wait_reason=wait_reason, card_slot=card)
                 if mid is not None:
                     card["message_id"] = int(mid)
                     card["posted_at"] = float(now)
@@ -23723,7 +23783,12 @@ class AgentChannel:
         local.extra["queued"] = bool(card.get("message_id") is None)
         local.extra["last_error"] = str(card.get("last_error") or "")
         local.extra["attempts"] = int(card.get("attempts") or 0)
+        if card.get("message_id") is not None and (
+                card.get("fallback_sent") or card.get("fallback_message_id") is not None):
+            await self._approval_shared_retire_fallback(
+                record, entry, local, now=now)
         self._save_approval_cards()
+        await self._approval_shared_save(record, now=now)
         return local
 
     def _approval_shared_observed(self, request: approval_mod.Request
@@ -23800,34 +23865,56 @@ class AgentChannel:
         bot = getattr(self, "bot", None)
         chat = int(card.get("chat_id") or local.chat_id or 0)
         changed = False
+        rejected = [int(x) for x in (card.get("rejected_ids") or [])
+                    if isinstance(x, int) and not isinstance(x, bool)]
         for mid in list(wanted):
-            if mid in cleaned or mid == current:
+            if mid in cleaned or mid in rejected or mid == current:
                 continue
             done = False
-            if bot is not None and chat and callable(getattr(bot, "delete_message", None)):
+            proven = False
+            if bot is not None and chat:
+                if callable(getattr(bot, "edit_message_text", None)):
+                    try:
+                        await self._paced_bot_call(
+                            bot.edit_message_text, chat_id=chat,
+                            message_id=int(mid),
+                            text=self.format_outgoing(
+                                "↩️ This approval card was replaced by the current one."),
+                            reply_markup=None, disable_web_page_preview=True)
+                        proven = True
+                    except Exception as exc:       # noqa: BLE001 - decide by refusal
+                        low = str(exc).lower()
+                        if "not modified" in low:
+                            proven = True
+                        elif "not found" in low or "message_id_invalid" in low:
+                            done = True
+                        elif ("can't be edited" in low or "cannot be edited" in low
+                              or "not enough rights" in low):
+                            rejected.append(int(mid))
+                            changed = True
+                        else:
+                            proven = False
+                elif callable(getattr(bot, "delete_message", None)):
+                    # No edit capability: cannot prove ownership before deleting.
+                    proven = False
+            if proven and chat and callable(getattr(bot, "delete_message", None)):
                 try:
                     await bot.delete_message(chat_id=chat, message_id=int(mid))
                     done = True
-                except Exception as exc:           # noqa: BLE001 - fall back to an edit
+                except Exception as exc:           # noqa: BLE001 - already closed
                     low = str(exc).lower()
                     if "not found" in low or "message_id_invalid" in low:
                         done = True
-                    elif callable(getattr(bot, "edit_message_text", None)):
-                        try:
-                            await self._paced_bot_call(
-                                bot.edit_message_text, chat_id=chat,
-                                message_id=int(mid),
-                                text=self.format_outgoing(
-                                    "↩️ This approval card was replaced by the current one."),
-                                reply_markup=None, disable_web_page_preview=True)
-                            done = True
-                        except Exception:          # noqa: BLE001 - retried next beat
-                            done = False
+                    else:
+                        done = True   # edited to the closed line already; no buttons left
+            elif proven:
+                done = True
             if done:
                 cleaned.add(int(mid))
                 changed = True
         if changed:
             card["cleaned_ids"] = sorted(cleaned)[-50:]
+            card["rejected_ids"] = sorted(set(rejected))[-50:]
             for field in ("old_message_ids", "duplicates"):
                 card[field] = [int(x) for x in (card.get(field) or ())
                                if int(x) not in cleaned]
@@ -23910,8 +23997,7 @@ class AgentChannel:
         """Add the card link for a bot's /approve ask, once per ask and card (#1091)."""
         if not text or text.startswith("🔐 Approval card:"):
             return
-        if "/approve" not in text \
-                and not re.search(r"(?i)\b(?:admin|approval|approve)\b", text):
+        if "/approve" not in text:
             return
         project = self._project_for_refs(int(chat_id or 0), thread_id)
         refs = pr_refs(text, project.repo if project is not None else "",
@@ -23945,7 +24031,7 @@ class AgentChannel:
                 continue
             chat = int(card.get("chat_id") or 0)
             link = inbox_links.message_link(chat, card.get("thread_id"), int(mid))
-            if not link:
+            if not link or link in text:
                 continue
             seen = [int(x) for x in (card.get("asked_link_for") or [])
                     if isinstance(x, int) and not isinstance(x, bool)]
@@ -24123,6 +24209,7 @@ class AgentChannel:
                         await self._sync_approval_inbox_link(local)
                     except Exception:              # noqa: BLE001
                         pass
+            await self._approval_shared_retire_fallback(record, entry, local, now=now)
             card["closed"] = True
             card["closed_at"] = float(now)
             card["pending"] = ""
@@ -24504,6 +24591,8 @@ class AgentChannel:
             aq.set_state(entry, state, now, reason=reason or state,
                          approved_at=str(at or ""),
                          approved_by=by if by not in ("", None) else "")
+            if state == aq.DISMISSED:
+                entry["dismissed_at"] = float(now)
             record["state"] = state if state in (aq.APPROVED, aq.DISMISSED) else aq.CLOSED
             record["closed_reason"] = reason or state
             record["updated_at"] = now
@@ -24575,7 +24664,12 @@ class AgentChannel:
                 return
             if approval_queue_mod.entry_state(entry) != aq.APPROVED:
                 return
-            new_state = (aq.READY if not (entry.get("missing") or [])
+            reopened = approval_queue_mod.request_from_entry(entry)
+            blocked = bool((reopened is not None and reopened.conflict)
+                           or reopened is not None and reopened.wait_reason
+                           or str(entry.get("wait_reason") or "").strip())
+            new_state = (aq.READY
+                         if not (entry.get("missing") or []) and not blocked
                          else aq.WAITING)
             aq.set_state(entry, new_state, now, reason="")
             entry["approved_at"] = ""
@@ -24952,7 +25046,8 @@ class AgentChannel:
                         and self._approval_queue_ready(request.repo):
                     shared_card = await self._approval_shared_check_pr(
                         request.repo, request.number, now=now or moment,
-                        asked_by=request.asked_by, fallback_request=request)
+                        asked_by=request.asked_by, fallback_request=request,
+                        revive_at=float(getattr(row, "at", 0.0) or 0.0))
                     if shared_card is not None:
                         posted += 1
                     continue
@@ -25457,8 +25552,13 @@ class AgentChannel:
         except TypeError:                          # an older render without readiness
             return approval_mod.render(card.request)
 
-    async def _send_approval_fallback(self, card: approval_mod.Card) -> bool:
-        """#674 criterion 6: no button means the literal `/approve` line, said out loud."""
+    async def _send_approval_fallback(self, card: approval_mod.Card
+                                     ) -> Tuple[bool, Optional[int]]:
+        """#674 criterion 6: no button means the literal `/approve` line, said out loud.
+
+        Returns ``(sent, message_id)``: the id is kept so the fallback can be retired once the
+        real button card is confirmed (#1091 review B3).
+        """
         line = approval_mod.fallback_line(card.request)
         card.extra["fallback"] = True
         if getattr(card.request, "conflict", False):
@@ -25472,12 +25572,71 @@ class AgentChannel:
         try:
             # Not ``notice``: an ephemeral notice is swept, and a fallback approval line must
             # outlive the sweep -- it is the admin's only way to approve from the chat.
-            await self.send(text, chat_id=card.chat_id or None, thread_id=card.thread_id)
+            sent = await self.send(text, chat_id=card.chat_id or None,
+                                   thread_id=card.thread_id, return_message_id=True)
         except Exception:                          # noqa: BLE001 - the report is not a turn
             logger.warning("approval cards: the fallback line for %s did not go out",
                            card.request.binding, exc_info=True)
-            return False
-        return True
+            return False, None
+        mid = (int(sent) if isinstance(sent, int) and not isinstance(sent, bool)
+               else None)
+        return True, mid
+
+    async def _approval_shared_fallback_once(self, local: approval_mod.Card,
+                                             card_slot: Optional[Dict[str, Any]]) -> None:
+        """Post the text fallback at most once per request head (#1091 review B3)."""
+        if card_slot is None:
+            await self._send_approval_fallback(local)
+            return
+        if card_slot.get("fallback_sent") or card_slot.get("fallback_message_id"):
+            return
+        sent, mid = await self._send_approval_fallback(local)
+        if sent:
+            card_slot["fallback_sent"] = True
+            card_slot["fallback_message_id"] = int(mid) if mid is not None else None
+            local.extra["shared_fallback_sent"] = True
+            local.extra["shared_fallback_message_id"] = mid
+
+    async def _approval_shared_retire_fallback(self, record: Dict[str, Any],
+                                               entry: Dict[str, Any],
+                                               local: Optional[approval_mod.Card], *,
+                                               now: float) -> None:
+        """Remove the text fallback once a real card is confirmed or the request closes."""
+        card = entry.get("card")
+        if not isinstance(card, dict):
+            return
+        mid = card.get("fallback_message_id")
+        if not card.get("fallback_sent") and mid is None:
+            return
+        chat = int(card.get("chat_id") or (local.chat_id if local is not None else 0) or 0)
+        bot = getattr(self, "bot", None)
+        done = mid is None
+        if not done and chat and bot is not None \
+                and callable(getattr(bot, "delete_message", None)):
+            try:
+                await bot.delete_message(chat_id=chat, message_id=int(mid))
+                done = True
+            except Exception as exc:               # noqa: BLE001 - collapse instead
+                low = str(exc).lower()
+                if "not found" in low or "message_id_invalid" in low:
+                    done = True
+                elif callable(getattr(bot, "edit_message_text", None)):
+                    try:
+                        await self._paced_bot_call(
+                            bot.edit_message_text, chat_id=chat, message_id=int(mid),
+                            text=self.format_outgoing("↩️ Replaced by the approval card."),
+                            reply_markup=None, disable_web_page_preview=True)
+                        done = True
+                    except Exception:              # noqa: BLE001 - retried next beat
+                        done = False
+        if done:
+            card["fallback_sent"] = False
+            card["fallback_message_id"] = None
+            if local is not None:
+                local.extra.pop("shared_fallback_sent", None)
+                local.extra.pop("shared_fallback_message_id", None)
+                self._save_approval_cards()
+            await self._approval_shared_save(record, now=now)
 
     async def _edit_approval_card(self, card: approval_mod.Card, text: str,
                                   rows: List[List[Dict[str, Any]]]) -> bool:
@@ -42294,7 +42453,7 @@ class AgentChannel:
                     break
             self._gone_topics.discard(topic)
         try:
-            if destination is not None:
+            if token and destination is not None:
                 await self._approval_note_ask_text(
                     str(text), int(destination), thread_id, 0)
         except Exception:                          # noqa: BLE001 - a send never fails over it
