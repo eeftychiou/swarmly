@@ -27,7 +27,7 @@ class TestStalledHandoff(unittest.TestCase):
         self.assertEqual(tick(channel, 5), [])
         sent = tick(channel, 11)
         self.assertEqual(len(sent), 1)
-        self.assertIn("@CodexBot reminder", str(sent[-1]))
+        self.assertIn("Reminder: the hand-off above is still waiting for you, @CodexBot", str(sent[-1]))
         self.assertEqual(len(tick(channel, 15)), 1)          # one reminder only
         sent = tick(channel, 21)
         self.assertEqual(len(sent), 2)
@@ -49,7 +49,7 @@ class TestStalledHandoff(unittest.TestCase):
                                        thread_id=307, message_id=56)))
         self.assertIn((GROUP, 307, "Codex"), channel._pending_handoffs)
         self.assertEqual(tick(channel, 11), [])              # 3 minutes after the busy line
-        self.assertIn("@CodexBot reminder", str(tick(channel, 19)[-1]))
+        self.assertIn("Reminder: the hand-off above is still waiting for you, @CodexBot", str(tick(channel, 19)[-1]))
 
     def test_a_peers_reminder_counts_as_this_bots_reminder(self):
         channel = handed_off()
@@ -57,6 +57,15 @@ class TestStalledHandoff(unittest.TestCase):
                                        "is still waiting for you.", author_id=303,
                                        username="AntigravityBot", thread_id=307,
                                        message_id=57)))
+        self.assertEqual(tick(channel, 11), [])              # no second reminder
+        self.assertIn("has not answered", str(tick(channel, 21)[-1]))
+
+    def test_a_new_format_peer_reminder_counts_as_this_bots_reminder(self):
+        channel = handed_off()
+        run(channel.handle_event(event(
+            "[Antigravity] ⚙️ ⚠️ Reminder: the hand-off above is still waiting for you, "
+            "@CodexBot.", author_id=303, username="AntigravityBot", thread_id=307,
+            message_id=57)))
         self.assertEqual(tick(channel, 11), [])              # no second reminder
         self.assertIn("has not answered", str(tick(channel, 21)[-1]))
 
@@ -108,7 +117,7 @@ class TestStalledHandoff(unittest.TestCase):
         channel = handed_off()
         channel.membership.state.role = "coordinator"
         channel.membership.state.coordinator = "Hermes"
-        self.assertIn("@CodexBot reminder", str(tick(channel, 11)[-1]))
+        self.assertIn("Reminder: the hand-off above is still waiting for you, @CodexBot", str(tick(channel, 11)[-1]))
 
     def test_a_frozen_peer_is_not_nudged_and_its_work_goes_back_at_once(self):
         channel = handed_off()
@@ -141,7 +150,7 @@ class TestHandoffToTheCoordinator(unittest.TestCase):
         channel._start = channel._clock()
         channel.membership.state.coordinator = "Claude"
         channel._mirror_handoffs("@ClaudeBot please merge #94", GROUP, 307, 55)
-        self.assertIn("@ClaudeBot reminder", str(tick(channel, 11)[-1]))
+        self.assertIn("Reminder: the hand-off above is still waiting for you, @ClaudeBot", str(tick(channel, 11)[-1]))
 
     def test_an_answer_to_the_coordinator_is_waited_on(self):
         channel = make_channel(make_config(peers={"Claude": "ClaudeBot"}))
@@ -151,7 +160,7 @@ class TestHandoffToTheCoordinator(unittest.TestCase):
         channel._mirror_handoffs("@ClaudeBot: pushed 275ca33 on #94", GROUP, 307, 55,
                                  asker="ClaudeBot")
         self.assertIn((GROUP, 307, "Claude"), channel._pending_handoffs)
-        self.assertIn("@ClaudeBot reminder", str(tick(channel, 11)[-1]))
+        self.assertIn("Reminder: the hand-off above is still waiting for you, @ClaudeBot", str(tick(channel, 11)[-1]))
 
     def test_its_next_post_in_the_topic_answers_it(self):
         channel = make_channel(make_config(peers={"Claude": "ClaudeBot"}))

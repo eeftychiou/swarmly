@@ -108,7 +108,7 @@ class TestBuild5Fixes(unittest.TestCase):
         notices = [s for s in channel._test_sender.sent if "cooldown" in s["text"]]
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0]["reply_to"], 2)
-        self.assertTrue(notices[0]["text"].startswith("⚠️"))
+        self.assertTrue(notices[0]["text"].startswith("⚙️ ❌"))
 
     def test_pong_carries_wall_clock_time(self):
         channel = make_channel()

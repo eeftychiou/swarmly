@@ -293,7 +293,7 @@ class TestTypingAndStop(unittest.TestCase):
                 # The coordinator still re-balances, as when each peer posted RESUMED.
                 self.assertEqual(back, ["Antigravity", "Codex"])
                 texts = [sent["text"].split("</b> ")[-1] for sent in channel.bot.sent]
-                self.assertEqual(texts, ["▶ Every bot resumed."] if coordinator else [])
+                self.assertEqual(texts, ["⚙️ 📌 Every bot resumed."] if coordinator else [])
 
     def test_a_bare_pause_routes_around_every_peer_at_once(self):
         """Every peer saw the same /pause: it is marked paused here at once, not a pulse later
@@ -345,7 +345,8 @@ class TestTypingAndStop(unittest.TestCase):
                 channel.bot.sent.clear()
                 run(channel.handle_event(human("/resume", message_id=3)))
                 texts = [sent["text"].split("</b> ")[-1] for sent in channel.bot.sent]
-                self.assertEqual(texts, ["▶ Every bot resumed."] if named else [])
+                self.assertEqual(texts,
+                                 ["⚙️ 📌 Every bot resumed."] if named else [])
 
     def test_a_pause_that_names_a_bot_is_that_bots(self):
         """``/pause @bot`` is ``/pause@bot``: the named bot pauses, the others are left alone."""

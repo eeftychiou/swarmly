@@ -388,7 +388,7 @@ class TestChannelCommandWiring(unittest.TestCase):
     def test_ping_is_answered_with_pong_and_never_touches_the_adapter(self):
         channel = _wiring_channel()
         reply = _wiring_run(channel.handle_event(_wiring_event("/ping@HermesBot")))
-        self.assertTrue(reply.startswith("PONG Hermes"))
+        self.assertTrue(reply.startswith("⚙️ ℹ️ PONG Hermes"))
         channel.adapter.respond.assert_not_called()
 
     def test_status_answers_with_three_lines_and_where_and_diag_are_other_names(self):
@@ -396,14 +396,17 @@ class TestChannelCommandWiring(unittest.TestCase):
         first, so a peer still reads the answer as machine traffic, then WHERE and DIAG."""
         channel = _wiring_channel()
         status = _wiring_run(channel.handle_event(_wiring_event("/status@HermesBot", message_id=2)))
-        self.assertTrue(status.startswith("STATUS Hermes"))
-        self.assertEqual([line.split()[0] for line in status.splitlines()],
+        from swarmly.telegram.speaker import strip_speaker_prefix
+        self.assertTrue(status.startswith("⚙️ ℹ️ STATUS Hermes"))
+        self.assertEqual([strip_speaker_prefix(line).split()[0]
+                          for line in status.splitlines()],
                          ["STATUS", "WHERE", "DIAG"])
         self.assertIn("b2b=unknown", status)
         for name, message_id in (("diag", 3), ("where", 4)):
             same = _wiring_run(channel.handle_event(_wiring_event(f"/{name}@HermesBot",
                                                                   message_id=message_id)))
-            self.assertEqual([line.split()[0] for line in same.splitlines()],
+            self.assertEqual([strip_speaker_prefix(line).split()[0]
+                              for line in same.splitlines()],
                              ["STATUS", "WHERE", "DIAG"], name)
             self.assertEqual(same.splitlines()[1], status.splitlines()[1], name)
         channel.adapter.respond.assert_not_called()

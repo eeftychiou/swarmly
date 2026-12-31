@@ -598,7 +598,6 @@ async def _notice(channel: Any, chat_id: Any, thread_id: Any, text: str) -> None
 
 def block_line(channel: Any, repo: str, number: int, *, rec: Optional[Dict[str, Any]] = None,
                prs: Iterable[Dict[str, Any]] = (), same_bot: bool = False) -> str:
-    lead = _lead(channel)
     label = _label(repo, number)
     pr_text = ""
     for pr in prs or ():
@@ -609,7 +608,7 @@ def block_line(channel: Any, repo: str, number: int, *, rec: Optional[Dict[str, 
     if rec:
         agent = _display_name(channel, str(rec.get("agent") or "another bot"))
         where = _topic_phrase(channel, rec)
-        return (f"⚠️ {lead}{label} not started: {agent} is already building it in "
+        return (f"⚠️ {label} not started: {agent} is already building it in "
                 f"{where}{pr_text}.")
     pr = next(iter(prs or ()), None)
     who = pr_author(pr, channel) if pr else ""
@@ -629,7 +628,7 @@ def block_line(channel: Any, repo: str, number: int, *, rec: Optional[Dict[str, 
                     if isinstance(item, dict) and str(item.get("ref") or "") == pr["url"]:
                         tid = place[0]
     where = f" in topic {tid}" if tid else ""
-    return (f"⚠️ {lead}{label} not started: {bot} has an open PR{pr_text}{where}.")
+    return (f"⚠️ {label} not started: {bot} has an open PR{pr_text}{where}.")
 
 
 async def end_record(channel: Any, store: Any, repo: str, number: int, *,
@@ -782,13 +781,12 @@ async def _tell_stop(channel: Any, rec: Dict[str, Any], repo: str, number: int, 
         return
     chat = rec.get("chat") or channel.config.identity.home_channel_id or 0
     thread = rec.get("topic")
-    lead = _lead(channel)
     label = _label(repo, number)
     if new_agent:
-        text = (f"⏹ {lead}{old}: stop building {label} — it was reassigned to {new_agent}"
+        text = (f"Order for {label}: stop building — {old} is reassigned to {new_agent}"
                 f" (topic {thread if thread is not None else 'none'}).")
     else:
-        text = f"⏹ {lead}{old}: stop building {label} — {reason}."
+        text = f"Order for {label}: stop building — {old} is stopped ({reason})."
     await _notice(channel, chat, thread, text)
 
 
@@ -885,7 +883,6 @@ async def _home_start_guard(channel: Any, event: Any, store: Any, repo: str,
     if project is None or not project_home_coordination(project):
         return True, ""
     label = _label(repo, number)
-    lead = _lead(channel)
     placed = getattr(channel, "_item_placed_in_topic", None)
     ok = True
     if callable(placed):
@@ -897,12 +894,12 @@ async def _home_start_guard(channel: Any, event: Any, store: Any, repo: str,
         except Exception:                          # noqa: BLE001 - fail closed
             ok = False
     if not ok:
-        return False, (f"⚠️ {lead}{label} not started: home has not placed it in this "
+        return False, (f"⚠️ {label} not started: home has not placed it in this "
                        f"topic. Send a plan or wait for home's ROUTE line.")
     link = _work_link_in_topic(store, repo, number, event.thread_id)
     if isinstance(link, dict):
         if link.get("deps_error"):
-            return False, (f"⚠️ {lead}{label} not started: its `Depends on:` is "
+            return False, (f"⚠️ {label} not started: its `Depends on:` is "
                            f"unresolved ({link.get('deps_error')}).")
         waiting: List[str] = []
         for dep in link.get("depends_on") or []:
@@ -912,7 +909,7 @@ async def _home_start_guard(channel: Any, event: Any, store: Any, repo: str,
             if not _item_closed(store, parsed.group(1), int(parsed.group(2))):
                 waiting.append(f"#{int(parsed.group(2))}")
         if waiting:
-            return False, (f"⚠️ {lead}{label} not started: it waits for "
+            return False, (f"⚠️ {label} not started: it waits for "
                            f"{', '.join(waiting)} (Depends on:).")
     planned = _accepted_plan_item(store, event.thread_id, repo, number)
     if isinstance(planned, dict):
@@ -924,7 +921,7 @@ async def _home_start_guard(channel: Any, event: Any, store: Any, repo: str,
             if not _item_closed(store, parsed.group(1), int(parsed.group(2))):
                 waiting.append(f"#{int(parsed.group(2))}")
         if waiting:
-            return False, (f"⚠️ {lead}{label} not started: the plan places it after "
+            return False, (f"⚠️ {label} not started: the plan places it after "
                            f"{', '.join(waiting)}.")
     return True, ""
 
@@ -969,11 +966,11 @@ async def _claim(channel: Any, event: Any, store: Any, repo: str, number: int, *
                 # Our own record won under another line position.
                 return True, ""
             return False, block_line(channel, repo, number, rec=cur, prs=prs)
-        return False, (f"⚠️ {_lead(channel)}{_label(repo, number)} not started: "
+        return False, (f"⚠️ {_label(repo, number)} not started: "
                        f"could not confirm the build record; try again.")
     except Exception:                              # noqa: BLE001 - fail closed
         logger.warning("build: could not claim %s#%s", repo, number, exc_info=True)
-        return False, (f"⚠️ {_lead(channel)}{_label(repo, number)} not started: "
+        return False, (f"⚠️ {_label(repo, number)} not started: "
                        f"the shared store could not record the build.")
 
 
@@ -997,7 +994,7 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
             except Exception:                      # noqa: BLE001 - unknown fails closed
                 approved = False
     if not approved:
-        return False, (f"⚠️ {_lead(channel)}{_label(repo, number)} not started: "
+        return False, (f"⚠️ {_label(repo, number)} not started: "
                        f"not approved by the admin.")
     rec = store.read(key)
     client = github_client(channel)
@@ -1116,9 +1113,11 @@ async def _wake_sender(channel: Any, event: Any, notice: str) -> None:
     seen[key] = _wall_now(channel)
     while len(seen) > 256:
         seen.pop(next(iter(seen)))
-    reason = re.sub(r"^⚠️\s*", "", notice.strip()).rstrip(" .")
-    text = (f"@{handle}: your request was refused — {reason}. "
-            f"Next: {_refusal_advice(notice)}")
+    from swarmly.telegram.speaker import strip_speaker_prefix
+    reason = strip_speaker_prefix(notice.strip())
+    reason = re.sub(r"^(?:⚠️|❌|⛔)\s*", "", reason).rstrip(" .")
+    text = (f"Your request was refused — {reason}. "
+            f"Next: {_refusal_advice(notice)} (@{handle})")
     send = getattr(channel, "send", None)
     if not callable(send):
         return
@@ -1159,7 +1158,7 @@ async def start_gate(channel: Any, event: Any) -> bool:
         except Exception:                          # noqa: BLE001 - never start on a crash
             logger.warning("build: start check failed for %s#%s", repo, number,
                            exc_info=True)
-            ok, notice = False, (f"⚠️ {_lead(channel)}{_label(repo, number)} not started: "
+            ok, notice = False, (f"⚠️ {_label(repo, number)} not started: "
                                  f"the build check failed.")
         if not ok:
             for prev_repo, prev_number in claimed:
@@ -1233,8 +1232,8 @@ async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
                 await end_record(channel, store, item[0], item[1], reason="phase " + line.phase)
                 if isinstance(rec, dict):
                     await _notice(channel, chat_id, thread_id,
-                                  f"⏹ {_lead(channel)}{rec.get('agent')}: stop building "
-                                  f"{_label(*item)} — its phase is {line.phase}.")
+                                  f"Order for {_label(*item)}: stop building — "
+                                  f"{rec.get('agent')} sees its phase is {line.phase}.")
         elif isinstance(line, AssignLine) and str(line.role).lower() == "developer":
             item = _resolve_ref(line.ref, rows, repo_default)
             if item is None:
@@ -1286,8 +1285,8 @@ async def end_for_ref(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
     await end_record(channel, store, item[0], item[1], reason="phase " + phase)
     if isinstance(rec, dict):
         await _notice(channel, chat_id, thread_id,
-                      f"⏹ {_lead(channel)}{rec.get('agent')}: stop building "
-                      f"{_label(*item)} — its phase is {phase}.")
+                      f"Order for {_label(*item)}: stop building — "
+                      f"{rec.get('agent')} sees its phase is {phase}.")
 
 
 async def hand_back(channel: Any, store: Any, *, agent: str, chat_id: Any,
@@ -1318,7 +1317,8 @@ async def hand_back(channel: Any, store: Any, *, agent: str, chat_id: Any,
         if await end_record(channel, store, parsed[0], parsed[1], reason=reason):
             ended += 1
         await _notice(channel, chat_id, thread_id,
-                      f"⏹ {_lead(channel)}{agent}: stop building {label} — {reason}.")
+                      f"Order for {label}: stop building — {agent} is removed "
+                      f"({reason}).")
     sync_turns(channel)
     return ended
 

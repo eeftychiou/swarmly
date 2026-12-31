@@ -255,7 +255,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
                  "members", "setup", "effort_max", "clean_names",
-                 "placement_guard"),
+                 "placement_guard", "speaker_icons"),
     "devenv": ("setup", "timeout", "wait"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
@@ -1414,6 +1414,8 @@ class ProjectSettings:
     #: #1095: a swarm PR uses its issue's placement and home moves placed items with ROUTE;
     #: on by default, switched off per project to restore the old refusals.
     home_placement: bool = True
+    #: #1098: fixed speaker/severity icons on transport messages; on by default.
+    speaker_icons: bool = True
     #: #1091: the shared approval request queue (one request per PR and head, confirmed
     #: delivery); on by default, off restores the older per-bot card file behaviour.
     approval_queue: bool = True
@@ -2030,6 +2032,12 @@ class AgentConfig:
                     if "home_placement" in pval and pval["home_placement"] is not None
                     else True
                 )
+                speaker_icons = (
+                    _parse_bool(f"projects.{pkey}.speaker_icons",
+                                pval["speaker_icons"])
+                    if "speaker_icons" in pval and pval["speaker_icons"] is not None
+                    else True
+                )
                 approval_queue = (
                     _parse_bool(f"projects.{pkey}.approval_queue",
                                 pval["approval_queue"])
@@ -2109,6 +2117,7 @@ class AgentConfig:
                     clean_names=bool(clean_names),
                     placement_guard=bool(placement_guard),
                     home_placement=bool(home_placement),
+                    speaker_icons=bool(speaker_icons),
                     approval_queue=bool(approval_queue),
                     effort_max=effort_max,
                     archive_closed_hours=archive_closed_hours,

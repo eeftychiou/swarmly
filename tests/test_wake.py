@@ -178,8 +178,8 @@ class TestChannelWiring(unittest.TestCase):
     def test_every_refusal_note_is_marked_and_cannot_be_copied_back(self):
         """#364: a bare ``WAKE refused:`` note is a line a bot copies back and gets refused for.
 
-        Every refusal path carries the same ⚠️ the "WAKE not recorded" note does (#353), so a
-        note never opens with a word the extractor reads as a directive.
+        Every refusal path carries an ❌ and names who deals with it (#1098), so a note
+        never opens with a word the extractor reads as a directive.
         """
         channel, event = self.channel()
         body = channel.apply_wake_lines(
@@ -194,7 +194,8 @@ class TestChannelWiring(unittest.TestCase):
         notes = [line for line in body.splitlines() if "WAKE refused" in line]
         self.assertEqual(len(notes), 3, body)                     # reasons, every=, the limit
         for note in notes:
-            self.assertTrue(note.startswith("⚠️ "), note)
+            self.assertTrue(note.startswith("❌ "), note)
+            self.assertIn("Handled by Hermes", note)
         # Copied back whole, the notes are prose: not one more refusal comes of them.
         again = channel.apply_wake_lines(body, event("hi", username="ClaudeBot"))
         self.assertEqual(again.count("WAKE refused"), len(notes), again)

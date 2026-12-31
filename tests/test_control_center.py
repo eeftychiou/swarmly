@@ -310,7 +310,7 @@ class TestTheChannelWiresIt(unittest.TestCase):
         channel.adapter.respond = lambda message: turns.append(message.text) or None
         result = run(channel.refresh_control_center())
         self.assertEqual(result.status, cc.CREATED)
-        self.assertTrue(channel.bot.sent[0]["text"].startswith(ct.MARKER))
+        self.assertTrue(channel.bot.sent[0]["text"].startswith("⚙️ ℹ️ SWARM"))
         self.assertEqual(turns, [])
         self.assertEqual(channel.usage_ledger().entries, [])        # and no turn was recorded
 
@@ -325,7 +325,7 @@ class TestTheChannelWiresIt(unittest.TestCase):
         channel.is_coordinator = lambda now=None: True
         asyncio.run(channel._heartbeat_tick(now=1000.0))
         self.assertEqual(len(channel.bot.sent), 1)
-        self.assertTrue(channel.bot.sent[0]["text"].startswith(ct.MARKER))
+        self.assertTrue(channel.bot.sent[0]["text"].startswith("⚙️ ℹ️ SWARM"))
 
 
 class TestWhatEachBotSpent(unittest.TestCase):

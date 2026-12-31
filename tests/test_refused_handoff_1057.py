@@ -245,6 +245,8 @@ class RefusedHandoffTests(RefusedHandoffCase):
                 # Deliver the stop notice; the old developer's turn is cancelled.
                 stop = next(row["text"] for row in coord._test_sender.sent
                             if "stop building" in row["text"])
+                self.assertTrue(stop.startswith("⚙️ 📌 Order for o/r#1067: stop building"),
+                                stop[:90])
                 await hermes.handle_event(event(
                     stop, author_id=303, username="Claude_obot", is_bot=True,
                     thread_id=T1, message_id=712))

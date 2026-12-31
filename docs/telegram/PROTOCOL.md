@@ -333,8 +333,9 @@ Receiving transports record these (per-peer last-seen, counters) and **do not di
 model turn** for them. Fail-open is mandatory: `REQUEST`, `RESPONSE`, `BLOCKED`, unknown
 envelope types and plain prose always take the normal dispatch path — automation is only
 ever suppressed for the enumerated machine classes. Legacy prose receipts remain tolerated
-and are filtered by the bot-notice prefixes (`⚠️ ↪ ❌ 🟢 ✅ [system] [status]`; a leading
-mention is stripped before the check, so addressed notices are caught too).
+and are filtered by the bot-notice prefixes (`⚠️ ↪ ❌ 🟢 ✅ [system] [status]` and the
+speaker-marked transport format `⚙️ …`; a leading mention is stripped before the check, so
+addressed notices are caught too).
 
 The saving is visible: every machine event a transport records instead of dispatching
 increments `machine=<n>` in its `/status` reply.
@@ -1017,6 +1018,23 @@ ignored; never an error, so neither an upgrade nor a downgrade needs a config ed
 `bus.transport` keeps its default, and turning gitbus off by default is 9c's.
 
 The snapshot's own cadence (900 s, or 25 ops) is a constant in the code, not a setting.
+
+### 11.8 Speaker and severity icons (#1098)
+
+Every message carries a fixed speaker and severity icon, added by the sending function so no
+path can miss it: `💬` after the `[Alias]` banner for a bot's own words from token space,
+`⚙️` for the transport followed by one of `ℹ️` information, `📌` an order, `🔑` a decision for
+the admin, `⚠️` a warning (work continues) or `❌` an error (something failed or was refused,
+and the line names who deals with it). Refusals and failures never use `⚠️` or `⛔`. Old
+per-purpose emojis (`⚠️`, `⛔`, `↪`, `⏳`, `🟢`, `✅`, …) are still recognised as transport
+notices in history after the upgrade, and split continuations accept both `↪ (k/n)` and
+`⚙️ <severity> ↪ (k/n)`. Machine lines (`[A2A …]`) never change. Transport notices are kept out
+of the topic catch-up text a model receives when its turn starts (old-format notices still in
+the stored history are filtered when rendered). A notice starts with the sender's own name
+(the `[Alias]` banner), never with another bot's name. The per-project switch is
+`/project speaker-icons <key> on|off` (on by default; the dashboard's **Speaker icons**
+control writes the same `CONTROL project.speaker_icons` line); turning it off restores the
+old raw message formats and catch-up for that project.
 
 ## Peer liveness: pulse and DOWN (issue #82)
 

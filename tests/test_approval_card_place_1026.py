@@ -114,7 +114,7 @@ class PlaceCase(unittest.TestCase):
 
     def sent_cards(self, channel):
         return [row for row in channel.bot.sent
-                if str(row.get("text", "")).startswith("🔐 Approval needed")]
+                if str(row.get("text", "")).startswith(("⚙️ 🔑 Approval needed", "🔐 Approval needed"))]
 
 
 class HeartbeatPlacementTests(PlaceCase):

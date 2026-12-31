@@ -844,7 +844,7 @@ class ProactiveCardTests(unittest.TestCase):
             with mock.patch("swarmly.github.watch.register_ci_watch") as watch:
                 run(announce())
             cards = [sent for sent in channel.bot.sent
-                     if sent.get("text", "").startswith("🔐 Approval needed")]
+                     if sent.get("text", "").startswith(("⚙️ 🔑 Approval needed", "🔐 Approval needed"))]
             self.assertEqual(len(cards), 1, channel.bot.sent)
             self.assertEqual(cards[0]["chat_id"], GROUP)
             # #1006: the full card stays in the PR's own topic (309); the Admin inbox
@@ -871,7 +871,7 @@ class ProactiveCardTests(unittest.TestCase):
             run(channel._approval_check_pr("eeftychiou/swarmly", 998, view=view))
             self.assertEqual(
                 len([sent for sent in channel.bot.sent
-                     if sent.get("text", "").startswith("🔐 Approval needed")]), 1)
+                     if sent.get("text", "").startswith(("⚙️ 🔑 Approval needed", "🔐 Approval needed"))]), 1)
             reply = run(channel._handle_approve(event(
                 "/approve list", author_id=ADMIN_ID, username="admin", is_bot=False,
                 message_id=12)))

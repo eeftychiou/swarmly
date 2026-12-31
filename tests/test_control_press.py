@@ -233,7 +233,7 @@ class TestTheAiogramCallback(unittest.TestCase):
         run(channel._on_aiogram_callback(self.callback("ctl:bot.pause", answered)))
         self.assertEqual(answered, ["Pause done."])
         self.assertTrue(channel._frozen)
-        self.assertTrue(channel.bot.sent[-1]["text"].startswith(ct.MARKER))
+        self.assertTrue(channel.bot.sent[-1]["text"].startswith("⚙️ ℹ️ SWARM"))
 
     def test_a_strangers_press_is_answered_with_the_refusal(self):
         channel = self.channel()
@@ -525,7 +525,7 @@ class TestSwarmWideAndNudge(unittest.TestCase):
         text = run(channel.handle_control_press(press("ctl:item.nudge:129")))
         self.assertIn("Nudge done", text)
         nudges = [entry["text"] for entry in channel._test_sender.sent
-                  if "carry on with #129" in entry["text"]]
+                  if "Carry on with #129" in entry["text"]]
         self.assertEqual(len(nudges), 1)
         self.assertIn("@CodexBot", nudges[0])                 # the peer's handle, not the alias
 
@@ -1174,7 +1174,7 @@ class TestTheLeaseControls(unittest.TestCase):
         channel = self.channel(term=4)
         run(channel._take_handed_lease(presser=str(self.ADMIN)))
         self.assertTrue(channel.bot.sent)
-        self.assertTrue(str(channel.bot.sent[-1]["text"]).startswith(ct.MARKER))
+        self.assertTrue(str(channel.bot.sent[-1]["text"]).startswith("⚙️ ℹ️ SWARM"))
         self.assertEqual(channel.store.claimed, [(5, True)])
 
     # -- fail-back ----------------------------------------------------------------------

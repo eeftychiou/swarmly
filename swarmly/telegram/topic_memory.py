@@ -25,6 +25,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from swarmly.telegram.adapters.base import load_state, save_state
 from swarmly.telegram.topic_open import issue_refs
+from swarmly.telegram.speaker import is_transport_notice
 
 Key = Tuple[int, Optional[int]]
 Entry = Tuple[Optional[int], str, str]            # (telegram message id, who, text)
@@ -49,6 +50,17 @@ _PROGRESS = re.compile(
     r"(?i)(github\.com/\S+/(?:pull|issues|commit)/|\bREPORT_BACK\b|\bmerged\b|\bapproved\b|"
     r"\bchanges requested\b|\bblocked\b|\bblocker\b|\bCI (?:is )?(?:green|red|failing)\b)")
 _MENTION = re.compile(r"(?<![\w@])@(\w{3,})")
+
+
+def _is_notice(text: str) -> bool:
+    """A transport notice (new or old format) or a built-in command answer."""
+    if is_transport_notice(text):
+        return True
+    try:
+        from swarmly.telegram.commands import is_command_reply
+        return is_command_reply(text)
+    except Exception:                              # noqa: BLE001 - never fail a recap
+        return False
 
 
 def _cut(text: str, limit: int) -> str:
@@ -217,16 +229,29 @@ class TopicMemory:
         return _cut("\n\n".join(parts), max(0, limit - 1))
 
     def recap(self, chat_id: int, thread_id: Optional[int], *, current_id: Optional[int],
-              fresh: bool, own_alias: str, mark_seen: bool = True) -> str:
-        """The context block that goes before the new message; "" when there is none."""
+              fresh: bool, own_alias: str, mark_seen: bool = True,
+              hide_notices: bool = False) -> str:
+        """The context block that goes before the new message; "" when there is none.
+
+        With *hide_notices* (#1098) transport notices are left out of the rendered context:
+        the ones arriving now are not recorded, and old-format notices still in the stored
+        history are recognised and skipped here.
+        """
         topic = self._topics.get((int(chat_id), thread_id))
         if not topic:
             return ""
         opening: Optional[Entry] = topic["opening"]
+        if hide_notices and opening is not None and _is_notice(opening[2]):
+            opening = None
         first = topic["count"] - len(topic["log"])          # the log's first entry, overall
         numbered = [(first + i, e) for i, e in enumerate(topic["log"])
                     if current_id is None or e[0] != current_id]
+        if hide_notices:
+            numbered = [(n, e) for n, e in numbered if not _is_notice(e[2])]
         log = [e for _, e in numbered]
+        if hide_notices:
+            topic = dict(topic, progress=[
+                e for e in topic["progress"] if not _is_notice(e[2])])
         seen_before = topic["seen"]
         if not fresh and mark_seen:
             # Everything up to now goes into this prompt (or was in the session before):

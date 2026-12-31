@@ -205,7 +205,7 @@ class AdminInboxTests(unittest.TestCase):
         self.assertFalse(card.extra.get("pointer_message_id"))
         card_msgs = [m for m in ch.bot.sent
                      if m.get("message_thread_id") == 42
-                     and m.get("text", "").startswith("🔐 Approval needed")]
+                     and m.get("text", "").startswith(("⚙️ 🔑 Approval needed", "🔐 Approval needed"))]
         self.assertEqual(len(card_msgs), 1)
         link_msgs = [m for m in ch.bot.sent
                      if m.get("message_thread_id") == 50]
@@ -358,13 +358,13 @@ class AdminInboxTests(unittest.TestCase):
             pointer_chat_id=GROUP, pointer_message_id=101, pointer_text="✅ Resolved"))
         self.assertEqual([c[0] for c in calls], ["strip", "delete", "edit"])
         self.assertEqual(calls[2][1]["message_id"], 101)
-        self.assertEqual(calls[2][1]["text"], "✅ Resolved")
+        self.assertEqual(calls[2][1]["text"], "⚙️ ℹ️ Resolved")
 
         # Delete failure falls back to edit-collapse
         calls.clear()
         run(ch._retire_inbox_message(GROUP, 999, "✅ Collapsed"))
         self.assertEqual([c[0] for c in calls], ["strip", "delete", "edit"])
-        self.assertEqual(calls[2][1]["text"], "✅ Collapsed")
+        self.assertEqual(calls[2][1]["text"], "⚙️ ℹ️ Collapsed")
 
     def test_release_card_origin_pointer_and_returning_poster_adopts_replacement(self):
         from swarmly.telegram import admin_release

@@ -753,6 +753,7 @@ def project_to_record(
         "clean_names": project_clean_names(project),
         "placement_guard": project_placement_guard(project),
         "home_placement": project_home_placement(project),
+        "speaker_icons": project_speaker_icons(project),
         "approval_queue": project_approval_queue(project),
         "home_topic": project_home_topic(project),
         "archive_closed_hours": project_archive_closed_hours(project),
@@ -853,6 +854,28 @@ def project_home_placement(record: Any, default: bool = True) -> bool:
     """``home_placement`` off a project record / project, defaulting **on** (#1095)."""
     raw = record.get("home_placement") if isinstance(record, Mapping) else getattr(
         record, "home_placement", None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    word = str(raw).strip().lower()
+    if word in ("off", "false", "no", "0", "disabled"):
+        return False
+    if word in ("on", "true", "yes", "1", "enabled"):
+        return True
+    return default
+
+
+def project_speaker_icons(record: Any, default: bool = True) -> bool:
+    """Whether transport messages carry the fixed speaker/severity icons (#1098).
+
+    On by default; turning it off per project restores the old raw message formats and
+    leaves transport notices in the catch-up again.
+    """
+    raw = record.get("speaker_icons") if isinstance(record, Mapping) else getattr(
+        record, "speaker_icons", None)
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -1218,6 +1241,7 @@ def effective_project_views(
             "clean_names": project_clean_names(project),
             "placement_guard": project_placement_guard(project),
             "home_placement": project_home_placement(project),
+            "speaker_icons": project_speaker_icons(project),
             "approval_queue": project_approval_queue(project),
             "home_topic": project_home_topic(project),
             "archive_closed_hours": project_archive_closed_hours(project),
@@ -1330,6 +1354,9 @@ def merge_projects(
                 home_placement=(project_home_placement(rec)
                                 if "home_placement" in rec
                                 else project_home_placement(local)),
+                speaker_icons=(project_speaker_icons(rec)
+                               if "speaker_icons" in rec
+                               else project_speaker_icons(local)),
                 approval_queue=(project_approval_queue(rec)
                                 if "approval_queue" in rec
                                 else project_approval_queue(local)),
@@ -1374,6 +1401,7 @@ def merge_projects(
             clean_names=project_clean_names(local),
             placement_guard=project_placement_guard(local),
             home_placement=project_home_placement(local),
+            speaker_icons=project_speaker_icons(local),
             approval_queue=project_approval_queue(local),
             home_topic=project_home_topic(local),
             archive_closed_hours=project_archive_closed_hours(local),

@@ -141,6 +141,7 @@ from swarmly.telegram.projects import (
     project_clean_names,
     project_placement_guard,
     project_home_placement,
+    project_speaker_icons,
     project_approval_queue,
     project_home_topic,
     project_monitoring,
@@ -161,6 +162,12 @@ from swarmly.telegram.projects import (
     topic_worktree_path,
 )
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
+from swarmly.telegram.speaker import (
+    MODEL_MARK, TRANSPORT_MARK, OLD_NOTICE_PREFIXES,
+    classify as classify_speaker, decorate as decorate_speaker,
+    is_actionable_notice, is_machine_text, is_transport_notice,
+    normalise_failure_lines as normalise_speaker_lines, notice_prose, speaker_prefix,
+)
 from swarmly.telegram.model_list import available_models, cached_models, format_list
 from swarmly.telegram.redact import Redactor
 from swarmly import honeytokens as honeytokens_mod
@@ -516,13 +523,14 @@ def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
 
 
 _BANNER_AND_MENTIONS = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+)[:,]?)+\s*")
-_NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "🍯", "ℹ️",
-                    "🔎", "📨", "⏹", "[system]", "[status]")
+_NOTICE_PREFIXES = (TRANSPORT_MARK, *OLD_NOTICE_PREFIXES)
 #: The silent-end fallback (#497), after the alias. A peer on 0.13.1 or older sends it with no
 #: notice prefix, so it is also recognised by its words.
 _SILENT_END_NOTICE = "finished the turn without a reply; the request was not answered."
 _GH_ITEM_URL = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)")
-_SILENT_END_RE = re.compile(r"^\S+ " + re.escape(_SILENT_END_NOTICE) + r"\s*$")
+_SILENT_END_RE = re.compile(
+    r"^(?:⚙️\s+(?:ℹ️|📌|🔑|⚠️|❌)\s+)?\S+ "
+    + re.escape(_SILENT_END_NOTICE) + r"\s*$")
 
 
 #: A reply that says there is nothing to do. It names PRs and SHAs, so it read as progress and
@@ -535,8 +543,8 @@ _NO_PROGRESS = re.compile(
 
 
 def is_notice_prose(prose: str) -> bool:
-    """A peer transport's notice, by its prefix or (the silent-end fallback) its words."""
-    return prose.startswith(_NOTICE_PREFIXES) or bool(_SILENT_END_RE.match(prose))
+    """A peer transport's notice, by its prefix (new or old) or its silent-end words."""
+    return is_transport_notice(prose) or bool(_SILENT_END_RE.match(prose))
 
 #: Why a peer bot's mention of this bot is dropped without a notice back (#27): machine traffic
 #: never asked for a turn, a bot's own echo is addressed to nobody, and a stranger's or a
@@ -629,7 +637,6 @@ def machine_prose(text: str) -> str:
 #: person sees which posts came from an LLM, and a peer reads everything after it as prose:
 #: a model can print "🍯 Codex stopped ..." or "▶ Every bot resumed.", and it is still shown
 #: and read as something the model said, never as the transport's own notice.
-MODEL_MARK = "💬"
 _MODEL_MARKED = re.compile(r"^(\s*\[[A-Za-z0-9_-]{1,32}\] )" + re.escape(MODEL_MARK) + r" ?")
 
 
@@ -922,6 +929,10 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                     "_project_home_placement"),
     "home_placement": ProjectAction("/project home_placement <key> on|off",
                                     "_project_home_placement", alias=True),
+    "speaker-icons": ProjectAction("/project speaker-icons <key> on|off",
+                                   "_project_speaker_icons"),
+    "speaker_icons": ProjectAction("/project speaker_icons <key> on|off",
+                                   "_project_speaker_icons", alias=True),
     "approval-queue": ProjectAction("/project approval-queue <key> on|off",
                                     "_project_approval_queue"),
     "approval_queue": ProjectAction("/project approval_queue <key> on|off",
@@ -2014,8 +2025,8 @@ class AgentChannel:
         prose = machine_prose(text)
         if event.from_model:                  # a model's words: only a sign-off is "machine"
             return is_terminal_peer_ack(prose)
-        return (is_notice_prose(prose) or is_command_reply(text)
-                or is_terminal_peer_ack(prose))
+        return ((is_notice_prose(prose) and not is_actionable_notice(prose))
+                or is_command_reply(text) or is_terminal_peer_ack(prose))
 
     def _dropped_handles(self, text: str) -> List[str]:
         """The handles in *text* by which its author named this bot (issue #27).
@@ -2365,7 +2376,8 @@ class AgentChannel:
         if event.author_is_bot and event.text:
             prose = machine_prose(event.text)
             # A model's words are never the transport's notice, whatever they start with.
-            if not event.from_model and is_notice_prose(prose):
+            if not event.from_model and is_notice_prose(prose) \
+                    and not is_actionable_notice(prose):
                 return False, "automated status/notice from peer bot"
             if not event.from_model and is_command_reply(event.text):
                 return False, "built-in command reply from peer bot (machine traffic)"
@@ -6035,11 +6047,13 @@ class AgentChannel:
         if len(why) > 240:
             why = why[:239] + "…"
         why_line = f"Why: {why}" + ("" if why.endswith((".", "!", "?", "…")) else ".")
-        address = f"{self._peer_mention(target)}: " if target else ""
-        text = (f"{address}{alias} failed on quota on request {msg} from {sender_text}: "
+        address = self._peer_mention(target) if target else ""
+        decide = f"{address} decides whether to reassign this request, wait, or return it " \
+                 "to the sender" if address else \
+                 "Decide whether to reassign this request, wait, or return it to the sender"
+        text = (f"{alias} failed on quota on request {msg} from {sender_text}: "
                 f"{quoted}. {why_line} {alias} is frozen: {self._freeze_reason()}. "
-                f"Decide whether to reassign this request, wait, or return it to the sender; "
-                f"nothing was changed automatically.")
+                f"{decide}; nothing was changed automatically.")
         logger.warning("quota failure on %s message %s; telling coordinator %s",
                        alias, event.message_id, target or "(none)")
         await self.send(text, reply_to_message_id=event.message_id,
@@ -6762,7 +6776,7 @@ class AgentChannel:
                                   f"addressed {alias} ({why}) in a reply",
                                   event.chat_id, event.thread_id)
             self._tell_sender_undelivered(alias, why, cover, event)
-        return body + ("\n\n" + "\n".join(notes) if notes else "")
+        return body + ("\n\n" + self._with_notes("", notes) if notes else "")
 
     #: A reply this close to this bot's last post in the topic, this soon, is a repeat.
     DUPLICATE_RATIO = 0.9
@@ -7892,7 +7906,10 @@ class AgentChannel:
                                note=lambda message_id: self.note_pulse_post(
                                    int(chat_id), message_id, thread),
                                call=lambda method, **kwargs: self._paced_bot_call(
-                                   method, **kwargs))
+                                   method, **kwargs),
+                               decorate=lambda text: self._decorate_transport_text(
+                                   text, chat_id=chat_id, thread_id=thread,
+                                   severity="info"))
         self._control_center = centre
         return centre
 
@@ -8582,8 +8599,8 @@ class AgentChannel:
             target = str(sender or "").strip().lower()
         if note.action in ("project.monitor", "project.home_coordination",
                            "project.clean_names", "project.placement_guard",
-                           "project.home_placement", "project.approval_queue",
-                           "project.archive_after",
+                           "project.home_placement", "project.speaker_icons",
+                           "project.approval_queue", "project.archive_after",
                            "project.effort_max", "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
@@ -8676,8 +8693,9 @@ class AgentChannel:
             return f"accepted: {action} -- audit only; the record was written directly"
         if action in ("project.monitor", "project.home_coordination",
                       "project.clean_names", "project.placement_guard",
-                      "project.home_placement", "project.approval_queue",
-                      "project.archive_after", "project.effort_max"):
+                      "project.home_placement", "project.speaker_icons",
+                      "project.approval_queue", "project.archive_after",
+                      "project.effort_max"):
             # #827 / #980 / #1021 / #1070 / #1095 / #1096 / #1097: a project
             # setting from the desk/page. Only the coordinator writes the shared
             # record (the setting is swarm-wide, not per bot).
@@ -8699,6 +8717,8 @@ class AgentChannel:
                 setter = self._placement_guard_set
             elif action == "project.home_placement":
                 setter = self._home_placement_set
+            elif action == "project.speaker_icons":
+                setter = self._speaker_icons_set
             elif action == "project.approval_queue":
                 setter = self._project_approval_queue_set
             elif action == "project.effort_max":
@@ -9000,8 +9020,7 @@ class AgentChannel:
             return False
         # Transport notices (held-handoff/stopped/refusal lines) are not holds; matching
         # "Held hand-off" or "Stopped ..." here would cancel unrelated running builds.
-        if prose.startswith(("⚠️", "⏹", "⛔", "▶", "⏸", "♻️", "🔎")) \
-                or is_notice_prose(prose):
+        if prose.startswith(_NOTICE_PREFIXES) or is_notice_prose(prose):
             return False
         low = prose.lower()
         if "held hand-off" in low or "stop building" in low \
@@ -9093,7 +9112,7 @@ class AgentChannel:
                 "item.nudge", "topic.new", "project.monitor",
                 "project.home_coordination", "project.clean_names",
                 "project.placement_guard", "project.home_placement",
-                "project.approval_queue",
+                "project.speaker_icons", "project.approval_queue",
                 "project.archive_after", "project.effort_max", "project.rules",
                 "project.memory", "schedule.add", "schedule.cancel")
 
@@ -9321,7 +9340,9 @@ class AgentChannel:
             sent = await self._paced_bot_call(
                 bot.send_message, **self._control_post(
                     chat_id, thread_id,
-                    text=control_mod.picker_text(action, self.config.identity.alias, target),
+                    text=self._decorate_transport_text(
+                        control_mod.picker_text(action, self.config.identity.alias, target),
+                        chat_id=chat_id, thread_id=thread_id, severity="decision"),
                     disable_web_page_preview=True, reply_markup=markup))
         self._note_control_post(chat_id, thread_id, sent)
         return f"{label}: {len(choices)} choice(s) offered"
@@ -9393,8 +9414,11 @@ class AgentChannel:
             with _api_kind("control"):
                 sent = await self._paced_bot_call(
                     bot.send_message, **self._control_post(
-                        chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
-                        reply_markup=markup))
+                        chat_id, thread_id,
+                        text=self._decorate_transport_text(
+                            decision.text, chat_id=chat_id, thread_id=thread_id,
+                            severity="decision"),
+                        disable_web_page_preview=True, reply_markup=markup))
         except Exception:                      # noqa: BLE001 - the answer still stands
             logger.warning("control centre: could not post the confirm button", exc_info=True)
         else:
@@ -10502,6 +10526,8 @@ class AgentChannel:
             return await self._placement_guard_set(target, value)
         if action == "project.home_placement":
             return await self._home_placement_set(target, value)
+        if action == "project.speaker_icons":
+            return await self._speaker_icons_set(target, value)
         if action == "project.approval_queue":
             return await self._project_approval_queue_set(target, value)
         if action == "project.archive_after":
@@ -10614,8 +10640,9 @@ class AgentChannel:
             raise ControlRefused(f"# {key}: the round records no owner, so there is nobody "
                                  "to nudge")
         handle = str(self.config.peers.get(owner, owner)).lstrip("@")
-        await self.send(f"@{handle} carry on with #{key} please — the dashboard has no "
-                        "movement on it.", notice=True)
+        mention = f", @{handle}" if handle else ""
+        await self.send(f"Carry on with #{key} please{mention} — the dashboard has no "
+                        "movement on it.", notice=True, severity="order")
         logger.info("control: nudged %s about #%s", owner, key)
 
     # -- the controls that change the swarm or this bot's own file (#345) ----------------
@@ -12701,8 +12728,17 @@ class AgentChannel:
             return self._round_note(stripped, f"state not saved: {exc}")
         return stripped
 
-    @staticmethod
-    def _round_note(body: str, note: str) -> str:
+    def _with_notes(self, body: str, notes: List[str]) -> str:
+        """Join a reply with transport notes, normalising refusal notes (#1098)."""
+        fixed = []
+        for note in notes:
+            if str(note).lstrip().startswith(("⚠️", "⛔")):
+                note = normalise_speaker_lines(
+                    str(note), handler=str(self.config.identity.alias or "the sender"))
+            fixed.append(note)
+        return "\n".join([part for part in (body, *fixed) if part]).strip()
+
+    def _round_note(self, body: str, note: str) -> str:
         """Say on the channel that the round state did not land (PR #89 review, S9).
 
         A silent refusal reads exactly like success: the next turn, and any successor, would
@@ -12711,7 +12747,10 @@ class AgentChannel:
         note = note.strip()
         if len(note) > 140:
             note = note[:139] + "\u2026"
-        return f"{body}\n\u26a0\ufe0f round state: {note}" if body else f"\u26a0\ufe0f round state: {note}"
+        line = normalise_speaker_lines(
+            f"⚠️ round state: {note}",
+            handler=str(self.config.identity.alias or "the sender"))
+        return f"{body}\n{line}" if body else line
 
     # -- self-wake timers (issue #81) ---------------------------------------------------
 
@@ -12770,8 +12809,7 @@ class AgentChannel:
                 logger.warning("WAKE: the rows could not be recorded", exc_info=True)
                 # A note never opens with WAIT/WAKE: copied back, it would be refused (#353).
                 notes.extend(f"⚠️ WAKE not recorded: {exc}" for _row in rows)
-        joined = "\n".join([body, *notes]).strip() if body else "\n".join(notes)
-        return joined
+        return self._with_notes(body, notes)
 
     def apply_wait_lines(self, text: str, event: ChannelEvent) -> str:
         """Record the ``WAIT`` lines in a reply as rows, and strip them from it (#165).
@@ -12857,8 +12895,7 @@ class AgentChannel:
                 logger.warning("WAIT: the rows could not be recorded", exc_info=True)
                 notes.extend(f"⚠️ WAIT not recorded: {exc}" for _row in rows)
         notes.extend(f"⚠️ WAIT refused: {reason}" for reason in reasons)
-        joined = "\n".join([body, *notes]).strip() if body else "\n".join(notes)
-        return joined
+        return self._with_notes(body, notes)
 
     def apply_next_step_lines(self, text: str, event: ChannelEvent) -> str:
         """Persist coordinator NEXT_STEP declarations so the idle wake survives restarts."""
@@ -12868,7 +12905,7 @@ class AgentChannel:
             return text
         body = pattern.sub("", text or "").strip()
         if not self.is_coordinator():
-            return (body + "\n⚠️ NEXT_STEP is coordinator only").strip()
+            return self._with_notes(body, ["⚠️ NEXT_STEP is coordinator only"])
         from swarmly.telegram.owed import self_step_row
         rows = [self_step_row(debtor=self.config.identity.alias, step=m.group(1).strip(),
                               topic=self._topic_token(event.chat_id, event.thread_id))
@@ -12879,7 +12916,7 @@ class AgentChannel:
         except Exception as exc:  # noqa: BLE001
             logger.warning("NEXT_STEP: could not record row", exc_info=True)
             notes = [f"⚠️ NEXT_STEP not recorded: {exc}"]
-        return "\n".join([body, *notes]).strip()
+        return self._with_notes(body, notes)
 
     def _note_admin_topic_message(self, event: Optional[ChannelEvent]) -> None:
         """Remember the latest real admin message in a topic (#1017).
@@ -13132,14 +13169,14 @@ class AgentChannel:
             return text
         notes: List[str] = [f"⚠️ OWED CLOSE refused: {reason}" for reason in malformed]
         if not lines:
-            return "\n".join([part for part in (body, *notes) if part]).strip()
+            return self._with_notes(body, notes)
         moment = self._clock() if now is None else float(now)
         me = str(self.config.identity.alias or "").strip()
         if event is None or not self._is_topic_coordinator_for(
                 event, event.chat_id, event.thread_id):
             notes.extend("⚠️ OWED CLOSE refused: only this topic's coordinator can close owed "
                          "rows" for _line in lines)
-            return "\n".join([part for part in (body, *notes) if part]).strip()
+            return self._with_notes(body, notes)
         chat_id, thread_id = int(event.chat_id), event.thread_id
         place, token, linked, topic_repos = self._owed_topic_scope(chat_id, thread_id)
         linked_labels = {label for _repo, label in linked}
@@ -13149,7 +13186,7 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - never fail the reply
             logger.warning("owed: could not read the table for OWED CLOSE", exc_info=True)
             notes.append("⚠️ OWED CLOSE refused: the owed table could not be read")
-            return "\n".join([part for part in (body, *notes) if part]).strip()
+            return self._with_notes(body, notes)
         open_rows = [row for row in rows if row.is_open]
         closed: List[Any] = []
         closed_meta: List[Tuple[Any, str, str]] = []
@@ -13280,7 +13317,7 @@ class AgentChannel:
                     except Exception:              # noqa: BLE001 - link sync is best effort
                         logger.warning("owed: could not sync the Admin inbox after closes",
                                        exc_info=True)
-        return "\n".join([part for part in (body, *notes) if part]).strip()
+        return self._with_notes(body, notes)
 
     def apply_memory_block(self, text: str, event: ChannelEvent) -> str:
         """Take a ``MEMORY:`` block out of a reply and save it as this bot's lessons (#226).
@@ -18199,35 +18236,26 @@ class AgentChannel:
             logger.warning("inbox: abandoned an unreadable interrupted message: %s",
                            str(data)[:200])
             return
-        lead = self._stall_lead()
         admin = self.config.identity.maintainer_username
-        at = f"@{str(admin).lstrip('@')} " if admin and lead else ""
+        at = f"@{str(admin).lstrip('@')} " if admin else ""
         chat_id, thread_id = event.chat_id, event.thread_id
         topic = self.topics.name(chat_id, thread_id)
         if reason == "aged":
             hours = max(1, int(round(self._inbox.resume_max_age / 3600)))
-            said = (f"⚠️ {lead}did not resume the turn on message {event.message_id} in {topic}: "
+            said = (f"⚠️ did not resume the turn on message {event.message_id} in {topic}: "
                     f"it was cut off more than {hours} h ago, so restarting it would act on "
                     "stale work. Whoever is waiting on it should ask again.")
             logger.warning("inbox: message %s is older than %s; not resuming it",
                            event.message_id, self._inbox.resume_max_age)
         else:
-            # The coordinator leads; when this bot *is* the coordinator, the admin is told.
-            said = (f"⚠️ {at}{lead}could not finish the turn on message {event.message_id} in "
-                    f"{topic} after two restarts; dropping it.")
+            said = (f"⚠️ could not finish the turn on message {event.message_id} in "
+                    f"{topic} after two restarts; dropping it. {at}deals with it.")
             logger.warning("inbox: dropped message %s after two restarts", event.message_id)
         self._self_tasks.add(asyncio.create_task(self.send(
             said, silent=True, notice=True, allow_when_frozen=True)))
 
     def _stall_lead(self) -> str:
-        """Who is told about a stalled item: the coordinator, or the admin when it is me (#84)."""
-        try:
-            leader = str(self.current_coordinator() or self.membership.state.coordinator or "")
-        except Exception:                       # noqa: BLE001 - the admin hears it anyway
-            leader = ""
-        leader = leader.strip()
-        if leader and leader.lower() != self.config.identity.alias.strip().lower():
-            return f"{leader}: "
+        """Empty since #1098: a notice starts with its sender, never another bot's name."""
         return ""
 
     async def _route_event(self, event: ChannelEvent) -> Optional[str]:
@@ -18347,7 +18375,7 @@ class AgentChannel:
                         names = ", ".join(f"{repo}#{int(num)}"
                                           for repo, num in unapproved)
                         await self.send(
-                            f"✖️ Unapproved: {names}", chat_id=event.chat_id,
+                            f"❌ Unapproved: {names}", chat_id=event.chat_id,
                             thread_id=event.thread_id, notice=True, silent=True,
                             address_peers=False)
                 # #979: an admin's clear request in a topic for work already open
@@ -18432,21 +18460,25 @@ class AgentChannel:
                 self._save_turn_state()
 
         if event.author_is_bot and event.thread_id is not None and not event.from_model \
-                and "paused after" in machine_prose(event.text or "")[:40]:
+                and "paused after" in notice_prose(machine_prose(event.text or ""))[:60]:
             # A peer already said this topic is paused: one notice per pause, not one per bot,
             # and no "still paused" reminder right behind it (live run: three notices in 14 s).
             self._paused_topics.add((event.chat_id, event.thread_id))
             self._pause_reminded[(event.chat_id, event.thread_id)] = self._clock()
             self._save_turn_state()
         if event.author_is_bot and event.thread_id is not None and not event.from_model \
-                and "still paused here" in machine_prose(event.text or "")[:40]:
+                and "still paused here" in notice_prose(machine_prose(event.text or ""))[:60]:
             # The same for the reminder: one per topic per window, whichever bot posts it.
             self._pause_reminded[(event.chat_id, event.thread_id)] = self._clock()
         if event.author_is_bot:
             self._handoff_answered(event)
+        icons_on = self._speaker_icons_on(event.chat_id, event.thread_id)
         if self.config.is_member(event.author_id, event.author_username, event.author_is_bot) \
-                and not event.self_task and not self._presence_traffic(event):
-            # Only the swarm's words go into a recap: a stranger's text never reaches a prompt.
+                and not event.self_task \
+                and not self._presence_traffic(event, icons_on=icons_on):
+            # Only the swarm's words go into a recap: a stranger's text never reaches a prompt,
+            # and transport notices stay out of catch-up (#1098) unless a project switched
+            # the icons off.
             self._log_topic(event.chat_id, event.thread_id, self._alias_for(event),
                             event.text or "", event.message_id)
 
@@ -19489,7 +19521,8 @@ class AgentChannel:
     #: transport prefixes a bot's post with ``[Alias] ``, and §4.4.1 puts the reason, the
     #: time and the released aliases after the code: parse only the event and the code.
     _RELEASE_CARD = re.compile(
-        r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?RELEASE\s+"
+        r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?"
+        r"(?:⚙️\s+(?:ℹ️|📌|🔑|⚠️|❌)\s+)?RELEASE\s+"
         r"event=(?P<event>[A-Za-z0-9:._-]{1,80})\s+code=(?P<code>\d{6})\b")
 
     def _writer_of(self, record: Any) -> str:
@@ -19863,7 +19896,9 @@ class AgentChannel:
                 try:
                     send_kw: Dict[str, Any] = {
                         "chat_id": chat_id,
-                        "text": text,
+                        "text": self._decorate_transport_text(
+                            text, chat_id=chat_id, thread_id=inbox_tid,
+                            severity="decision"),
                         "parse_mode": None,
                         "reply_markup": self._markup(approval_mod.keyboard(
                             release_request, allow_approve=allow_approve)),
@@ -19882,7 +19917,8 @@ class AgentChannel:
             if not delivered:
                 sent = await self.send(
                     text, thread_id=(int(inbox_tid) if inbox_tid else None),
-                    allow_when_frozen=True, address_peers=False)
+                    allow_when_frozen=True, address_peers=False,
+                    severity="decision")
                 if sent is None:
                     # The code was never delivered: keep no card, so the next tick posts one.
                     logger.warning("quarantine: the release card for %s was not sent", event)
@@ -19926,10 +19962,13 @@ class AgentChannel:
                     f"🔓 Expired release card (`{event}`).",
                     pointer_chat_id=old_card.extra.get("origin_chat_id"),
                     pointer_message_id=old_card.extra.get("pointer_message_id"),
-                    pointer_text=f"🔓 Release card replaced (`{event}`).")
+                    pointer_text=f"🔓 Release card replaced (`{event}`).",
+                    thread_id=old_card.thread_id,
+                    pointer_thread_id=old_card.extra.get("origin_thread_id"))
             elif isinstance(old_mid, int) and old_mid != message_id and chat_id:
                 await self._retire_inbox_message(
-                    chat_id, old_mid, f"🔓 Expired release card (`{event}`).")
+                    chat_id, old_mid, f"🔓 Expired release card (`{event}`).",
+                    thread_id=self._admin_inbox_topic())
             logger.warning("quarantine: %s posts the release card for %s", me, event)
 
     def _record_release_card(self, event: ChannelEvent, alias: str) -> bool:
@@ -20016,7 +20055,9 @@ class AgentChannel:
                     f"🔓 Superseded release card (`{event_id}`).",
                     pointer_chat_id=old_card.extra.get("origin_chat_id"),
                     pointer_message_id=old_card.extra.get("pointer_message_id"),
-                    pointer_text=f"🔓 Release card superseded (`{event_id}`)."))
+                    pointer_text=f"🔓 Release card superseded (`{event_id}`).",
+                    thread_id=old_card.thread_id,
+                    pointer_thread_id=old_card.extra.get("origin_thread_id")))
         logger.warning("quarantine: keeping %s's release card for %s", sender, event_id)
         return True
 
@@ -20173,14 +20214,15 @@ class AgentChannel:
         if card is not None and self._is_admin_inbox(card.chat_id, card.thread_id):
             if target_mid is not None:
                 await self._retire_inbox_message(int(card.chat_id), int(target_mid),
-                                                 done_text)
+                                                 done_text, thread_id=card.thread_id)
                 card.message_id = None
                 self._save_approval_cards()
             return
         home = int(self.config.identity.home_channel_id or 0)
         inbox_tid = self._admin_inbox_topic()
         if target_mid is not None and home and inbox_tid:
-            await self._retire_inbox_message(home, int(target_mid), done_text)
+            await self._retire_inbox_message(home, int(target_mid), done_text,
+                                             thread_id=self._admin_inbox_topic())
 
     def _live_release_card_hint(self, now: float) -> str:
         """Where the newest live release card lives (with link, never the code)."""
@@ -22757,7 +22799,8 @@ class AgentChannel:
         alias = self.config.identity.alias if mine else self.config.peer_alias_for(handle)
         if not alias:
             if speaker:
-                await say(f"⚠️ {handle} is not in my peer list, so I kept no role for it")
+                await say(f"⚠️ The bot {handle} is not in my peer list, so I kept no role "
+                          "for it")
             return True
         # Every bot consumes a role-changing project-topic /role so the global membership
         # command does not run. All bots write the project record (owner anyone) so the
@@ -23526,7 +23569,9 @@ class AgentChannel:
         bot = getattr(self, "bot", None)
         kwargs: Dict[str, Any] = {
             "chat_id": int(local.chat_id),
-            "text": self.format_outgoing(text),
+            "text": self.format_outgoing(
+                text, chat_id=int(local.chat_id), thread_id=local.thread_id,
+                severity="decision"),
             "reply_markup": self._markup(approval_mod.keyboard(
                 request, allow_approve=self._approval_allow_approve(request))),
             "disable_web_page_preview": True,
@@ -23559,8 +23604,10 @@ class AgentChannel:
             await self._paced_bot_call(
                 bot.edit_message_text, chat_id=int(local.chat_id),
                 message_id=int(local.message_id),
-                text=self.format_outgoing(text), reply_markup=self._markup(rows),
-                disable_web_page_preview=True)
+                text=self.format_outgoing(
+                    text, chat_id=int(local.chat_id), thread_id=local.thread_id,
+                    severity="decision"),
+                reply_markup=self._markup(rows), disable_web_page_preview=True)
         except Exception as exc:                   # noqa: BLE001 - probe result below
             low = str(exc).lower()
             if "not modified" in low:
@@ -23894,7 +23941,12 @@ class AgentChannel:
                             bot.edit_message_text, chat_id=chat,
                             message_id=int(mid),
                             text=self.format_outgoing(
-                                "↩️ This approval card was replaced by the current one."),
+                                "↩️ This approval card was replaced by the current one.",
+                                chat_id=chat,
+                                thread_id=(card.get("thread_id")
+                                           if card.get("thread_id") is not None
+                                           else local.thread_id),
+                                severity="info"),
                             reply_markup=None, disable_web_page_preview=True)
                         proven = True
                     except Exception as exc:       # noqa: BLE001 - decide by refusal
@@ -24010,7 +24062,10 @@ class AgentChannel:
                                       thread_id: Optional[int],
                                       message_id: int = 0) -> None:
         """Add the card link for a bot's /approve ask, once per ask and card (#1091)."""
-        if not text or text.startswith("🔐 Approval card:"):
+        if not text:
+            return
+        _card_body = notice_prose(machine_prose(text))
+        if _card_body.startswith("Approval card:") or _card_body.startswith("🔐 Approval card:"):
             return
         if "/approve" not in text:
             return
@@ -24147,7 +24202,7 @@ class AgentChannel:
                 await self._retire_inbox_message(
                     int(card.chat_id), card.message_id,
                     "✅ Done." if str(reason or "").lower() in ("approved", "merged", "closed")
-                    else "⏹ Closed.")
+                    else "⏹ Closed.", thread_id=card.thread_id)
             card.message_id = None
             done = True
         elif not done:
@@ -25545,7 +25600,10 @@ class AgentChannel:
         if card.extra.get("origin_chat_id") and card.extra.get("origin_thread_id") is not None:
             text += f"\nOrigin: {topic_link(card.extra['origin_chat_id'], card.extra['origin_thread_id'])}"
         kwargs: Dict[str, Any] = {
-            "chat_id": int(card.chat_id), "text": self.format_outgoing(text),
+            "chat_id": int(card.chat_id),
+            "text": self.format_outgoing(
+                text, chat_id=int(card.chat_id), thread_id=card.thread_id,
+                severity="decision"),
             "reply_markup": self._markup(approval_mod.keyboard(card.request)),
             "disable_web_page_preview": True}
         if card.thread_id is not None:
@@ -25592,7 +25650,8 @@ class AgentChannel:
             # Not ``notice``: an ephemeral notice is swept, and a fallback approval line must
             # outlive the sweep -- it is the admin's only way to approve from the chat.
             sent = await self.send(text, chat_id=card.chat_id or None,
-                                   thread_id=card.thread_id, return_message_id=True)
+                                   thread_id=card.thread_id, return_message_id=True,
+                                   severity="decision")
         except Exception:                          # noqa: BLE001 - the report is not a turn
             logger.warning("approval cards: the fallback line for %s did not go out",
                            card.request.binding, exc_info=True)
@@ -25649,7 +25708,13 @@ class AgentChannel:
                     try:
                         await self._paced_bot_call(
                             bot.edit_message_text, chat_id=chat, message_id=int(mid),
-                            text=self.format_outgoing("↩️ Replaced by the approval card."),
+                            text=self.format_outgoing(
+                                "↩️ Replaced by the approval card.", chat_id=chat,
+                                thread_id=(card.get("thread_id")
+                                           if card.get("thread_id") is not None
+                                           else (local.thread_id if local is not None
+                                                 else None)),
+                                severity="info"),
                             reply_markup=None, disable_web_page_preview=True)
                         done = True
                     except Exception:              # noqa: BLE001 - retried next beat
@@ -25674,7 +25739,9 @@ class AgentChannel:
             await self._paced_bot_call(
                 bot.edit_message_text, chat_id=int(card.chat_id),
                 message_id=int(card.message_id),
-                text=self.format_outgoing(text),
+                text=self.format_outgoing(
+                    text, chat_id=int(card.chat_id), thread_id=card.thread_id,
+                    severity="decision"),
                 reply_markup=self._markup(rows),
                 disable_web_page_preview=True)
         except Exception:                          # noqa: BLE001 - the card still stands
@@ -25699,7 +25766,9 @@ class AgentChannel:
                 card.chat_id, card.message_id, f"⏹ Superseded (`{short}`).",
                 pointer_chat_id=card.extra.get("origin_chat_id"),
                 pointer_message_id=card.extra.get("pointer_message_id"),
-                pointer_text=f"🔐 Approval card superseded (`{short}`).")
+                pointer_text=f"🔐 Approval card superseded (`{short}`).",
+                thread_id=card.thread_id,
+                pointer_thread_id=card.extra.get("origin_thread_id"))
         else:
             await self._edit_approval_card(card, text,
                                            self._approval_keyboard(card, stale=True))
@@ -26036,7 +26105,9 @@ class AgentChannel:
                 f"✖️ Dismissed `{card.request.short}`.",
                 pointer_chat_id=card.extra.get("origin_chat_id"),
                 pointer_message_id=card.extra.get("pointer_message_id"),
-                pointer_text=f"✖️ Approval dismissed (`{card.request.short}`).")
+                pointer_text=f"✖️ Approval dismissed (`{card.request.short}`).",
+                thread_id=card.thread_id,
+                pointer_thread_id=card.extra.get("origin_thread_id"))
         else:
             await self._edit_approval_card(
                 card, text, self._approval_keyboard(card, dismissed=True))
@@ -26087,7 +26158,9 @@ class AgentChannel:
                 f"✅ Released {', '.join(released) or 'the quarantine'} at {stamp}.",
                 pointer_chat_id=card.extra.get("origin_chat_id"),
                 pointer_message_id=card.extra.get("pointer_message_id"),
-                pointer_text=f"✅ Released {', '.join(released) or 'the quarantine'}.")
+                pointer_text=f"✅ Released {', '.join(released) or 'the quarantine'}.",
+                thread_id=card.thread_id,
+                pointer_thread_id=card.extra.get("origin_thread_id"))
         else:
             await self._edit_approval_card(card, text,
                                            self._approval_keyboard(card, approved=True))
@@ -26181,7 +26254,9 @@ class AgentChannel:
                     f"✅ Approved `{card.request.short}` at {entry['approved_at']}.",
                     pointer_chat_id=card.extra.get("origin_chat_id"),
                     pointer_message_id=card.extra.get("pointer_message_id"),
-                    pointer_text=f"✅ Approved `{card.request.short}`.")
+                    pointer_text=f"✅ Approved `{card.request.short}`.",
+                    thread_id=card.thread_id,
+                    pointer_thread_id=card.extra.get("origin_thread_id"))
         else:
             await self._edit_approval_card(card, text,
                                            self._approval_keyboard(card, approved=True))
@@ -27400,6 +27475,7 @@ class AgentChannel:
             clean_names = "on" if project_clean_names(proj) else "off"
             placement_guard = "on" if project_placement_guard(proj) else "off"
             placement = "on" if project_home_placement(proj) else "off"
+            speaker_icons = "on" if project_speaker_icons(proj) else "off"
             effort_max = project_effort_max(proj) or "unset"
             home = project_home_topic(proj)
             home_text = str(home) if home is not None else "none"
@@ -27407,7 +27483,7 @@ class AgentChannel:
                 f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text} "
                 f"monitoring={monitoring} home_coordination={coordination} "
                 f"clean_names={clean_names} placement_guard={placement_guard} "
-                f"home_placement={placement} "
+                f"home_placement={placement} speaker_icons={speaker_icons} "
                 f"effort_max={effort_max} home={home_text}"
             )
         return "\n".join(lines)
@@ -27476,6 +27552,8 @@ class AgentChannel:
                 "monitoring": True,
                 # #1095: PR placement / ROUTE moves default on for a new project.
                 "home_placement": True,
+                # #1098: fixed speaker/severity icons default on for a new project.
+                "speaker_icons": True,
                 # #1091: the shared approval request queue defaults on for a new project.
                 "approval_queue": True,
                 "home_topic": None,
@@ -29063,6 +29141,49 @@ class AgentChannel:
 
 
 
+    async def _project_speaker_icons(self, call: _ProjectCall) -> str:
+        """``/project speaker-icons <key> on|off``: fixed speaker/severity icons (#1098)."""
+        event, args, store = call.event, call.args, call.store
+        from swarmly.state.records import now_iso
+        usage = "Usage: /project speaker-icons <key> on|off"
+        if len(args) not in (2, 3):
+            return usage
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            record = None
+            try:
+                record = store.read(K.project(pkey)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                record = None
+            project = (self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if record is None and project is None:
+                return f"Unknown project '{pkey}'."
+            source = record if isinstance(record, dict) else project
+            state = "on" if project_speaker_icons(source) else "off"
+            return f"Speaker icons for '{pkey}' is {state}."
+        state = str(args[2] or "").strip().lower()
+        if state not in ("on", "off"):
+            return usage
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            return self._speaker_icons_payload(pkey, current, want)
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(getattr(event, "author_id", "0") or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.speaker_icons", pkey, author, time.time(),
+                done=True, value=state)
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
     async def _project_archive_after(self, call: _ProjectCall) -> str:
         """``/project archive-after <key> [<closed-hours> <inactive-days>]`` (#1021)."""
         event, args, store = call.event, call.args, call.store
@@ -29502,6 +29623,60 @@ class AgentChannel:
         def build(current: Optional[Dict[str, Any]]
                   ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             return self._home_placement_payload(pkey, current, want, project=project)
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    def _speaker_icons_payload(self, pkey: str, current: Optional[Dict[str, Any]],
+                               want: bool, *, project: Any = None
+                               ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        """The next project record for ``speaker_icons`` or a refusal (#1098)."""
+        from swarmly.state.records import now_iso
+        state = "on" if want else "off"
+        if current is None:
+            project = (project or self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if project is None:
+                return False, None, f"Unknown project '{pkey}'."
+            base = project_to_record(
+                project, updated_by=self.config.identity.alias,
+                updated_at=now_iso(),
+                home_chat_id=self.config.identity.home_channel_id)
+        else:
+            base = dict(current)
+        if project_speaker_icons(base) == want:
+            return False, None, f"Speaker icons for '{pkey}' is already {state}."
+        base["speaker_icons"] = want
+        base["updated_by"] = self.config.identity.alias
+        base["updated_at"] = now_iso()
+        return True, base, f"Speaker icons for '{pkey}' is now {state}."
+
+    async def _speaker_icons_set(self, target: str, value: str) -> str:
+        """Set one project's speaker icons on/off from the dashboard CONTROL (#1098)."""
+        key = str(target or "").strip().lstrip("@")
+        state = str(value or "").strip().lower()
+        usage = "Usage: /project speaker-icons <key> on|off"
+        if state not in ("on", "off") or not key:
+            return usage
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            return self._speaker_icons_payload(pkey, current, want, project=project)
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply
@@ -30673,7 +30848,8 @@ class AgentChannel:
         if bot is not None and callable(getattr(bot, "send_message", None)):
             kwargs: Dict[str, Any] = {
                 "chat_id": home, "message_thread_id": int(inbox_tid),
-                "text": self.format_outgoing(text),
+                "text": self.format_outgoing(
+                    text, chat_id=home, thread_id=int(inbox_tid)),
                 "disable_web_page_preview": True,
             }
             try:
@@ -30726,7 +30902,9 @@ class AgentChannel:
                 await self._paced_bot_call(
                     bot.edit_message_text,
                     chat_id=int(chat), message_id=int(mid),
-                    text=self.format_outgoing(done_text),
+                    text=self.format_outgoing(
+                        done_text, chat_id=int(chat),
+                        thread_id=rec.get("inbox_thread_id")),
                     disable_web_page_preview=True)
             except Exception:                      # noqa: BLE001
                 pass
@@ -30792,7 +30970,9 @@ class AgentChannel:
                         bot.edit_message_text,
                         chat_id=int(rec["inbox_chat_id"]),
                         message_id=int(rec["message_id"]),
-                        text=self.format_outgoing(body),
+                        text=self.format_outgoing(
+                            body, chat_id=int(rec["inbox_chat_id"]),
+                            thread_id=rec.get("inbox_thread_id")),
                         disable_web_page_preview=True)
                 except Exception as exc:           # noqa: BLE001 - deleted link is re-posted
                     low = str(exc).lower()
@@ -31031,7 +31211,10 @@ class AgentChannel:
                 bot.edit_message_text,
                 chat_id=int(rec.get("inbox_chat_id") or 0),
                 message_id=int(rec.get("message_id") or 0),
-                text=self.format_outgoing(str(rec.get("text") or "")),
+                text=self.format_outgoing(
+                    str(rec.get("text") or ""),
+                    chat_id=int(rec.get("inbox_chat_id") or 0),
+                    thread_id=rec.get("inbox_thread_id")),
                 disable_web_page_preview=True)
             return True
         except Exception as exc:                   # noqa: BLE001 - probe result below
@@ -31109,8 +31292,13 @@ class AgentChannel:
         pointer_chat_id: Optional[int] = None,
         pointer_message_id: Optional[int] = None,
         pointer_text: str = "",
+        thread_id: Optional[int] = None,
+        pointer_thread_id: Optional[int] = None,
     ) -> None:
         """Strip buttons, then delete an Admin inbox message (edit-collapse fallback) + retire pointer."""
+        inbox_thread = thread_id if thread_id is not None else self._admin_inbox_topic()
+        pointer_thread = (pointer_thread_id if pointer_thread_id is not None
+                          else inbox_thread)
         bot = getattr(self, "bot", None)
         if bot is not None and chat_id and message_id is not None:
             if callable(getattr(bot, "edit_message_reply_markup", None)):
@@ -31132,7 +31320,9 @@ class AgentChannel:
                     await self._paced_bot_call(
                         bot.edit_message_text,
                         chat_id=int(chat_id), message_id=int(message_id),
-                        text=self.format_outgoing(collapsed_text),
+                        text=self.format_outgoing(
+                            collapsed_text, chat_id=int(chat_id),
+                            thread_id=inbox_thread),
                         reply_markup=None, disable_web_page_preview=True)
                 except Exception:                  # noqa: BLE001
                     pass
@@ -31154,7 +31344,9 @@ class AgentChannel:
                 await self._paced_bot_call(
                     bot.edit_message_text,
                     chat_id=int(pointer_chat_id), message_id=int(pointer_message_id),
-                    text=self.format_outgoing(pointer_text),
+                    text=self.format_outgoing(
+                        pointer_text, chat_id=int(pointer_chat_id),
+                        thread_id=pointer_thread),
                     disable_web_page_preview=True)
             except Exception:                      # noqa: BLE001
                 pass
@@ -31328,7 +31520,8 @@ class AgentChannel:
             existing.state = cards_mod.HANDLED
             self._save_topic_cards()
             await self._retire_inbox_message(
-                existing.chat_id, existing.message_id, "📋 Admin owed card retired.")
+                existing.chat_id, existing.message_id, "📋 Admin owed card retired.",
+                thread_id=existing.thread_id)
         self._admin_owed_card_id = None
         if not is_coord:
             for action in list(self._inbox_links):
@@ -31439,7 +31632,8 @@ class AgentChannel:
             return
         bot = getattr(self, "bot", None)
 
-        async def delete_old(msg_chat: Any, msg_id: Any) -> None:
+        async def delete_old(msg_chat: Any, msg_id: Any,
+                             msg_thread: Optional[int] = None) -> None:
             if msg_chat is None or msg_id is None:
                 return
             if bot is None:
@@ -31456,7 +31650,10 @@ class AgentChannel:
                     await self._paced_bot_call(
                         bot.edit_message_text,
                         chat_id=int(msg_chat), message_id=int(msg_id),
-                        text=self.format_outgoing("✅ Done."),
+                        text=self.format_outgoing(
+                            "✅ Done.", chat_id=int(msg_chat),
+                            thread_id=(msg_thread if msg_thread is not None
+                                       else inbox_tid)),
                         disable_web_page_preview=True)
                 except Exception:              # noqa: BLE001
                     pass
@@ -31475,7 +31672,7 @@ class AgentChannel:
                 continue
             if card.message_id is not None \
                     and self._is_admin_inbox(card.chat_id, card.thread_id):
-                await delete_old(card.chat_id, card.message_id)
+                await delete_old(card.chat_id, card.message_id, card.thread_id)
             if card.is_open:
                 card.state = cards_mod.HANDLED
         self._admin_owed_card_id = None
@@ -31498,7 +31695,7 @@ class AgentChannel:
                     card.state = cards_mod.HANDLED
             if not card.is_open:
                 if card.message_id is not None:
-                    await delete_old(card.chat_id, card.message_id)
+                    await delete_old(card.chat_id, card.message_id, card.thread_id)
                 card.message_id = None
                 self._save_topic_cards()
                 continue
@@ -31516,9 +31713,9 @@ class AgentChannel:
             await self._send_topic_card(card, self._topic_card_text(card))
             self._save_topic_cards()
             if old_mid is not None:
-                await delete_old(old_chat, old_mid)
+                await delete_old(old_chat, old_mid, inbox_tid)
             if old_ptr is not None:
-                await delete_old(card.chat_id, old_ptr)
+                await delete_old(card.chat_id, old_ptr, card.thread_id)
 
         # 3. Approval cards living in the inbox: live ones move to their origin topic
         #    (when they have one); finished ones are cleared.
@@ -31569,7 +31766,8 @@ class AgentChannel:
             if not self._approval_card_live(card):
                 if card.message_id is not None:
                     await self._retire_inbox_message(
-                        int(card.chat_id), int(card.message_id), "✅ Done.")
+                        int(card.chat_id), int(card.message_id), "✅ Done.",
+                        thread_id=card.thread_id)
                     card.message_id = None
                     self._save_approval_cards()
                 continue
@@ -31599,7 +31797,8 @@ class AgentChannel:
             self._sync_approval_confirm(card)
             if card.message_id is not None:
                 await self._retire_inbox_message(
-                    int(card.chat_id), int(card.message_id), "⏹ Release card expired.")
+                    int(card.chat_id), int(card.message_id), "⏹ Release card expired.",
+                    thread_id=card.thread_id)
                 card.message_id = None
             self._save_approval_cards()
 
@@ -31636,7 +31835,7 @@ class AgentChannel:
                     continue
                 if not approved:
                     await self._finish_topic_pick(
-                        card, f"✖️ #{number} is not approved any more.")
+                        card, f"❌ #{number} is not approved any more.")
 
     async def _retire_superseded_local_cards(self) -> None:
         """A home card's shared record says handled/superseded: drop its local link too."""
@@ -31801,7 +32000,9 @@ class AgentChannel:
             return None
         kwargs: Dict[str, Any] = {
             "chat_id": int(card.chat_id),
-            "text": self.format_outgoing(text),
+            "text": self.format_outgoing(
+                text, chat_id=int(card.chat_id), thread_id=card.thread_id,
+                severity="decision"),
             "reply_markup": self._markup(rows),
             "disable_web_page_preview": True,
         }
@@ -31843,7 +32044,9 @@ class AgentChannel:
                 try:
                     await self._paced_bot_call(
                         edit, chat_id=chat, message_id=int(fallback),
-                        text=self.format_outgoing("↳ Replaced by a newer card."),
+                        text=self.format_outgoing(
+                            "↳ Replaced by a newer card.", chat_id=chat,
+                            thread_id=card.thread_id),
                         reply_markup=None, disable_web_page_preview=True)
                     done = True
                 except Exception:                   # noqa: BLE001 - a cosmetic cleanup
@@ -31931,7 +32134,9 @@ class AgentChannel:
                 await self._paced_bot_call(
                     bot.edit_message_text,
                     chat_id=int(card.chat_id), message_id=int(card.message_id),
-                    text=self.format_outgoing(text),
+                    text=self.format_outgoing(
+                        text, chat_id=int(card.chat_id), thread_id=card.thread_id,
+                        severity="decision"),
                     reply_markup=self._markup(cards_mod.keyboard(card)),
                     disable_web_page_preview=True)
         except Exception:                           # noqa: BLE001 - the card still stands
@@ -32019,7 +32224,9 @@ class AgentChannel:
         bot = getattr(self, "bot", None)
         if bot is not None and callable(getattr(bot, "send_message", None)):
             kwargs: Dict[str, Any] = {
-                "chat_id": int(chat_id), "text": self.format_outgoing(text),
+                "chat_id": int(chat_id),
+                "text": self.format_outgoing(text, chat_id=int(chat_id),
+                                             thread_id=thread_id),
                 "disable_web_page_preview": True}
             if thread_id is not None:
                 kwargs["message_thread_id"] = int(thread_id)
@@ -32289,7 +32496,8 @@ class AgentChannel:
                         card.chat_id, card.message_id, "✖️ Dismissed by the admin.",
                         pointer_chat_id=ptr_chat,
                         pointer_message_id=card.pointer_message_id,
-                        pointer_text="✖️ Dismissed by the admin.")
+                        pointer_text="✖️ Dismissed by the admin.",
+                        thread_id=card.thread_id, pointer_thread_id=card.target_thread_id)
                 else:
                     await self._edit_topic_card(
                         card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
@@ -33029,7 +33237,7 @@ class AgentChannel:
         from swarmly.state import approvals as approvals_mod
         if not approvals_mod.is_approved(self.state_link.store, repo, number):
             await self.state_link.clear_waiting(repo, number)
-            await self._finish_topic_pick(card, f"✖️ #{number} is not approved any more.")
+            await self._finish_topic_pick(card, f"❌ #{number} is not approved any more.")
             return f"#{number} is not approved any more."
         existing = self.state_link.open_work_topic(ref)
         if not self._home_coord_holder_ready():
@@ -33731,7 +33939,8 @@ class AgentChannel:
         kwargs: Dict[str, Any] = {
             "chat_id": int(chat_id),
             "message_thread_id": thread_id,
-            "text": self.format_outgoing(text),
+            "text": self.format_outgoing(text, chat_id=int(chat_id),
+                                         thread_id=thread_id),
             "reply_markup": self._markup(rows),
             "disable_web_page_preview": True,
         }
@@ -33767,7 +33976,8 @@ class AgentChannel:
             await self._paced_bot_call(
                 self.bot.edit_message_text,
                 chat_id=chat_id, message_id=message_id,
-                text=self.format_outgoing(text),
+                text=self.format_outgoing(
+                    text, chat_id=chat_id, thread_id=board.get("thread_id")),
                 reply_markup=self._markup(rows),
                 disable_web_page_preview=True)
         except Exception as exc:                   # noqa: BLE001 - refresh never breaks
@@ -35972,7 +36182,9 @@ class AgentChannel:
             edit = getattr(bot, "edit_message_text", None) if bot is not None else None
             if callable(edit):
                 kwargs = dict(chat_id=chat, message_id=int(post_id),
-                              text=self.format_outgoing(text),
+                              text=self.format_outgoing(
+                                  text, chat_id=chat, thread_id=thread,
+                                  severity="order"),
                               disable_web_page_preview=True)
                 try:
                     if callable(paced):
@@ -35987,7 +36199,9 @@ class AgentChannel:
         send_fn = getattr(bot, "send_message", None) if bot is not None else None
         if callable(send_fn):
             kwargs = dict(chat_id=chat, message_thread_id=int(thread),
-                          text=self.format_outgoing(text),
+                          text=self.format_outgoing(
+                              text, chat_id=chat, thread_id=thread,
+                              severity="order"),
                           disable_web_page_preview=True)
             try:
                 if callable(paced):
@@ -36028,7 +36242,9 @@ class AgentChannel:
             return False
         paced = getattr(self, "_paced_bot_call", None)
         kwargs = dict(chat_id=chat, message_id=int(post_id),
-                      text=self.format_outgoing(plans_mod.render_plan_post(plan)),
+                      text=self.format_outgoing(
+                          plans_mod.render_plan_post(plan), chat_id=chat,
+                          thread_id=plan.get("topic_thread"), severity="order"),
                       disable_web_page_preview=True)
         try:
             if callable(paced):
@@ -37698,7 +37914,8 @@ class AgentChannel:
                 card.chat_id, card.message_id, f"✅ Opened: {link}",
                 pointer_chat_id=card.source_chat_id,
                 pointer_message_id=card.pointer_message_id,
-                pointer_text=f"✅ Opened: {link}")
+                pointer_text=f"✅ Opened: {link}",
+                thread_id=card.thread_id, pointer_thread_id=card.source_thread_id)
         else:
             base = (f"{self.config.identity.alias or 'The agent'} suggests «{safe_title(card.title)}»."
                     if card.kind == cards_mod.CHOICE else self._topic_card_text(card))
@@ -37745,7 +37962,8 @@ class AgentChannel:
                 card.chat_id, card.message_id, f"↪ Continued in {link}",
                 pointer_chat_id=card.source_chat_id,
                 pointer_message_id=card.pointer_message_id,
-                pointer_text=f"↪ Continued in {link}")
+                pointer_text=f"↪ Continued in {link}",
+                thread_id=card.thread_id, pointer_thread_id=card.source_thread_id)
         else:
             await self._edit_topic_card(
                 card, self._topic_card_text(card) + f"\n\n↪ Continued in {link}")
@@ -37775,7 +37993,8 @@ class AgentChannel:
                 card.chat_id, card.message_id, "↩️ Stayed in source topic.",
                 pointer_chat_id=card.source_chat_id,
                 pointer_message_id=card.pointer_message_id,
-                pointer_text="↩️ Kept in this topic.")
+                pointer_text="↩️ Kept in this topic.",
+                thread_id=card.thread_id, pointer_thread_id=card.source_thread_id)
         else:
             await self._edit_topic_card(
                 card, self._topic_card_text(card) + "\n\n↩️ Stayed in this topic.")
@@ -38057,7 +38276,8 @@ class AgentChannel:
                 card.chat_id, card.message_id, done_text,
                 pointer_chat_id=card.target_chat_id,
                 pointer_message_id=card.pointer_message_id,
-                pointer_text=done_text)
+                pointer_text=done_text,
+                thread_id=card.thread_id, pointer_thread_id=card.target_thread_id)
         else:
             await self._edit_topic_card(card, done_text)
         src_chat = int(card.source_chat_id or card.chat_id)
@@ -38093,7 +38313,8 @@ class AgentChannel:
                 card.chat_id, card.message_id, done_text,
                 pointer_chat_id=card.target_chat_id,
                 pointer_message_id=card.pointer_message_id,
-                pointer_text=done_text)
+                pointer_text=done_text,
+                thread_id=card.thread_id, pointer_thread_id=card.target_thread_id)
         else:
             await self._edit_topic_card(card, done_text)
         await self._sync_card_inbox_link(card)
@@ -38406,7 +38627,7 @@ class AgentChannel:
         }, "topic turn counts")
 
     @staticmethod
-    def _presence_traffic(event: ChannelEvent) -> bool:
+    def _presence_traffic(event: ChannelEvent, *, icons_on: bool = False) -> bool:
         """A bot's online, seen, bye or receipt line: liveness, not discussion, so it stays
         out of topic memory (a restart once filled a catch-up with eleven of them)."""
         if not event.author_is_bot:
@@ -38415,8 +38636,12 @@ class AgentChannel:
         if envelope is not None and envelope.type in (MessageType.HELLO, MessageType.BYE,
                                                       MessageType.RECEIPT, MessageType.ACK):
             return True
-        return not event.from_model \
-            and machine_prose(event.text or "").startswith(("🟢", "👀", "⏳", "♻️"))
+        if event.from_model:
+            return False
+        prose = machine_prose(event.text or "")
+        if prose.startswith(("🟢", "👀", "⏳", "♻️", TRANSPORT_MARK)):
+            return True
+        return icons_on and (is_transport_notice(prose) or is_command_reply(event.text or ""))
 
     def _log_topic(self, chat_id: int, thread_id: Optional[int], who: str, text: str,
                    message_id: Optional[int]) -> None:
@@ -38457,7 +38682,8 @@ class AgentChannel:
             return ""
         return self._topic_memory.recap(
             event.chat_id, event.thread_id, current_id=event.message_id, fresh=True,
-            own_alias=self.config.identity.alias, mark_seen=False).strip()
+            own_alias=self.config.identity.alias, mark_seen=False,
+            hide_notices=self._speaker_icons_on(event.chat_id, event.thread_id)).strip()
 
     def _topic_recap(self, event: ChannelEvent) -> str:
         """What the discussion is about, before the new message. A runtime that starts every
@@ -38469,7 +38695,8 @@ class AgentChannel:
             return ""
         return self._topic_memory.recap(
             event.chat_id, event.thread_id, current_id=event.message_id,
-            fresh=mode == "fresh", own_alias=self.config.identity.alias)
+            fresh=mode == "fresh", own_alias=self.config.identity.alias,
+            hide_notices=self._speaker_icons_on(event.chat_id, event.thread_id))
 
     def _fresh_text(self, event: ChannelEvent, message: str) -> Optional[str]:
         """For a runtime that resumes the topic's session: the message as a fresh run would
@@ -38483,7 +38710,8 @@ class AgentChannel:
             return None
         return self._topic_memory.recap(
             event.chat_id, event.thread_id, current_id=event.message_id, fresh=True,
-            own_alias=self.config.identity.alias, mark_seen=False) + message
+            own_alias=self.config.identity.alias, mark_seen=False,
+            hide_notices=self._speaker_icons_on(event.chat_id, event.thread_id)) + message
 
     def _continues_after_timeout(self, event: ChannelEvent, reply: AdapterReply) -> bool:
         """A topic turn that hit the time limit in a resumable session goes on from where it
@@ -38514,8 +38742,11 @@ class AgentChannel:
         for alias, target in self.config.peers.items():
             if who and str(target).lstrip("@").lower() == who:
                 key = (int(event.chat_id), event.thread_id, alias)
-                if prose.startswith("⏳") and not event.from_model \
-                        and key in self._pending_handoffs:
+                if (prose.startswith("⏳") or (
+                        prose.startswith(TRANSPORT_MARK)
+                        and (" is busy " in notice_prose(prose)
+                             or " is still starting" in notice_prose(prose)))) \
+                        and not event.from_model and key in self._pending_handoffs:
                     self._pending_handoffs[key].update(at=self._clock(), nudged=False)
                 elif refused_start:
                     # #1079: a refused start is not an answer; the hand-off stays open and
@@ -38535,8 +38766,16 @@ class AgentChannel:
         entry = self._pending_handoffs.get(key)
         if entry is None:
             return
-        if re.search(rf"(?i)@{re.escape(handle)}\s+reminder: the hand-off above",
-                     event.text or ""):
+        text = event.text or ""
+        old_form = re.search(
+            rf"(?i)@{re.escape(handle)}\s+reminder: the hand-off above", text) \
+            if handle else None
+        new_form = re.search(
+            r"(?i)\breminder:\s+the hand-off above is still waiting\b",
+            notice_prose(machine_prose(text)))
+        mentions_peer = bool(handle and re.search(
+            rf"(?i)(?<![\w@])@{re.escape(handle)}\b", text))
+        if old_form or (new_form and mentions_peer):
             entry["nudged"] = True
         elif f"{alias} has not answered the hand-off above" in prose:
             self._pending_handoffs.pop(key, None)
@@ -38624,10 +38863,11 @@ class AgentChannel:
                 entry["nudged"] = True
                 logger.warning("hand-off to %s in %s has had no answer for %.0f min: reminding",
                                alias, thread_id or "General", age / 60)
-                await self.send(f"@{handle} reminder: the hand-off above is still waiting for "
-                                "you. Answer it, or say why you can't.",
+                await self.send(f"Reminder: the hand-off above is still waiting for you, "
+                                f"@{handle}. Answer it, or say why not.",
                                 chat_id=chat_id, thread_id=thread_id,
-                                reply_to_message_id=entry.get("message_id"), notice=True)
+                                reply_to_message_id=entry.get("message_id"), notice=True,
+                                severity="warning")
             elif entry["nudged"] and age >= 2 * wait:
                 self._pending_handoffs.pop(key, None)
                 logger.warning("hand-off to %s in %s is still unanswered after %.0f min",
@@ -39674,7 +39914,7 @@ class AgentChannel:
         chat = builder.get("chat") or home
         try:
             await self.send(
-                f"⏹ {who}: stop building {label} — it was routed to «{new_name}» "
+                f"Order for {label}: stop building — {who} moves to «{new_name}» "
                 f"(topic {int(new_topic)}).",
                 chat_id=int(chat), thread_id=old_topic, silent=True, notice=True,
                 allow_when_frozen=True, reroute=False)
@@ -41858,8 +42098,133 @@ class AgentChannel:
     # ----------------------------------------------------------------------------------
     # Outbound
     # ----------------------------------------------------------------------------------
-    def format_outgoing(self, text: str) -> str:
-        """Escape everything except the alias banner, then clamp to Telegram's 4096 limit."""
+    def _speaker_project(self, chat_id: Any, thread_id: Any,
+                         project_key: Optional[str] = None) -> Any:
+        """The project whose ``speaker_icons`` switch governs a place (#1098)."""
+        try:
+            if project_key:
+                wanted = str(project_key).strip().lower()
+                for key, proj in self.effective_projects().items():
+                    if str(key).lower() == wanted:
+                        return proj
+            if chat_id is not None and thread_id is not None:
+                try:
+                    pair = normalize_topic_pair(
+                        int(chat_id), int(thread_id),
+                        self.config.identity.home_channel_id)
+                except (TypeError, ValueError):
+                    pair = None
+                if pair is not None:
+                    for proj in self.effective_projects().values():
+                        try:
+                            if pair in parse_store_topics(getattr(proj, "topics", None)):
+                                return proj
+                        except Exception:          # noqa: BLE001
+                            pass
+                        mapping = getattr(proj, "topic_members", None)
+                        if isinstance(mapping, dict) and pair in mapping:
+                            return proj
+                owning = getattr(self, "_project_owning_topic", None)
+                if callable(owning):
+                    found = owning(int(chat_id), thread_id, include_disabled=True)
+                    if found is not None:
+                        return found
+                found = self.router.project_for(int(chat_id), thread_id,
+                                                include_disabled=True)
+                if found is not None:
+                    return found
+        except Exception:                          # noqa: BLE001 - never fail a send
+            return None
+        return None
+
+    def _speaker_icons_on(self, chat_id: Any, thread_id: Any,
+                          project_key: Optional[str] = None) -> bool:
+        """Whether the fixed speaker/severity icons are on at this place (#1098)."""
+        project = self._speaker_project(chat_id, thread_id, project_key)
+        if project is None:
+            return True
+        try:
+            return project_speaker_icons(project)
+        except Exception:                          # noqa: BLE001 - default on
+            return True
+
+    def _speaker_handler_for(self, project: Any, chat_id: Any,
+                             thread_id: Any) -> str:
+        """Who deals with a failure this transport reports at this place (#1098)."""
+        if project is not None:
+            alias = ""
+            try:
+                if chat_id is not None and thread_id is not None:
+                    alias = str(self.routing_coordinator(int(chat_id), thread_id)
+                                or "").strip()
+            except Exception:                      # noqa: BLE001
+                alias = ""
+            if not alias:
+                try:
+                    alias = str(self.current_coordinator() or "").strip()
+                except Exception:                  # noqa: BLE001
+                    alias = ""
+            if alias:
+                return alias
+            return "home"
+        return "the admin"
+
+    def _speaker_handler(self, chat_id: Any, thread_id: Any,
+                         project_key: Optional[str] = None) -> str:
+        """Who deals with a failure this transport reports at this place (#1098)."""
+        return self._speaker_handler_for(
+            self._speaker_project(chat_id, thread_id, project_key), chat_id, thread_id)
+
+    def _prepare_transport(self, text: Any, *, chat_id: Any = None,
+                           thread_id: Any = None, severity: Optional[str] = None,
+                           project_key: Optional[str] = None,
+                           enabled: Optional[bool] = None):
+        """Decorated transport text and its split lead, or ``(raw, None)`` when off."""
+        raw = str(text or "")
+        if not raw.strip() or is_machine_text(raw):
+            return raw, None
+        project = self._speaker_project(chat_id, thread_id, project_key)
+        if enabled is None:
+            if project is None:
+                on = True
+            else:
+                try:
+                    on = project_speaker_icons(project)
+                except Exception:                  # noqa: BLE001 - default on
+                    on = True
+        else:
+            on = bool(enabled)
+        if not on:
+            return raw, None
+        chosen = classify_speaker(raw, severity=severity)
+        decorated = decorate_speaker(
+            raw, severity=chosen,
+            handler=self._speaker_handler_for(project, chat_id, thread_id),
+            enabled=True)
+        return decorated, speaker_prefix(chosen)
+
+    def _decorate_transport_text(self, text: Any, *, chat_id: Any = None,
+                                 thread_id: Any = None, severity: Optional[str] = None,
+                                 project_key: Optional[str] = None) -> str:
+        decorated, _lead = self._prepare_transport(
+            text, chat_id=chat_id, thread_id=thread_id, severity=severity,
+            project_key=project_key)
+        return decorated
+
+    def format_outgoing(self, text: str, *, chat_id: Any = None,
+                        thread_id: Any = None, severity: Optional[str] = None,
+                        project_key: Optional[str] = None, token: bool = False,
+                        decorate: bool = True) -> str:
+        """Escape everything except the alias banner, then clamp to Telegram's 4096 limit.
+
+        Transport messages carry the fixed speaker/severity icons (#1098) unless the
+        project switch is off; ``token=True`` and ``decorate=False`` leave the text alone
+        (``send`` has already marked a model reply or decorated a transport message).
+        """
+        if decorate and not token:
+            text = self._decorate_transport_text(
+                text, chat_id=chat_id, thread_id=thread_id, severity=severity,
+                project_key=project_key)
         body = html.escape(text, quote=False)
         limit = self.config.limits.max_message_chars
         if len(body) > limit:
@@ -42020,7 +42385,8 @@ class AgentChannel:
         return rendered, [bold] + [dict(entity, offset=int(entity["offset"]) + shift)
                                    for entity in found]
 
-    def split_outgoing(self, text: str, mark: bool = False) -> List[str]:
+    def split_outgoing(self, text: str, mark: bool = False,
+                       lead: Optional[str] = None) -> List[str]:
         """Split *text* into at most ``limits.max_reply_parts`` messages that each fit.
 
         Ported from ductor's ``split_html_message``: cut at a paragraph break, else a line
@@ -42038,7 +42404,8 @@ class AgentChannel:
         ``💬 ↪ (k/n)`` as well, so every part of a model's reply shows it came from a model;
         part 1 already starts with the mark. The receiver strips it before it reads the marker.
         """
-        lead = f"{MODEL_MARK} " if mark else ""
+        if lead is None:
+            lead = f"{MODEL_MARK} " if mark else ""
         max_parts = min(max(int(getattr(self.config.limits, "max_reply_parts", 1) or 1), 1),
                         MAX_SPLIT_PARTS)
         if max_parts == 1 or self._fits(text):
@@ -42368,7 +42735,7 @@ class AgentChannel:
                    allow_when_frozen: bool = False, silent: bool = False,
                    notice: bool = False, address_peers: bool = True, token: bool = False,
                    reroute: bool = True, item_repo: Optional[str] = None,
-                   item_number: Any = None):
+                   item_number: Any = None, severity: Optional[str] = None):
         """Post to the home channel, paced, escaped, and split when it is too long.
 
         A split message goes out as consecutive parts under one hold of the send lock, so
@@ -42423,13 +42790,18 @@ class AgentChannel:
                 logger.warning("%s is transport-only: a post from token space is not "
                                "posted there: %r", barred, text[:120])
                 return None
-        self._watch_ci(text, destination, thread_id)
+        split_lead = None
         if token:
             text = mark_model_text(text, self.config.limits.model_mark)
+        else:
+            text, split_lead = self._prepare_transport(
+                text, chat_id=destination, thread_id=thread_id, severity=severity)
+        self._watch_ci(text, destination, thread_id)
         topic = (destination, thread_id)
         async with self._send_lock_for(topic):
-            parts = self.split_outgoing(strip_autolinks(str(text)),
-                                        mark=bool(token and self.config.limits.model_mark))
+            parts = self.split_outgoing(
+                strip_autolinks(str(text)),
+                mark=bool(token and self.config.limits.model_mark), lead=split_lead)
             first = None
             self._gone_topics.discard(topic)
             for index, part in enumerate(parts):
@@ -42524,7 +42896,7 @@ class AgentChannel:
             return _SEND_SUPPRESSED if return_message_id else None
         self.last_sent_message_id = None
         destination = self.config.identity.home_channel_id if chat_id is None else chat_id
-        payload = self.format_outgoing(text)
+        payload = self.format_outgoing(text, decorate=False)
         rendered, entities = self.addressed_payload(text) if address_peers else (text, [])
         logger.info("outbound to chat %s: %r", destination, payload[:120])
         await self._pace((destination, thread_id))
@@ -42639,7 +43011,10 @@ class AgentChannel:
         if self._frozen:
             return result
         try:                            # the reply itself is out; the note is a courtesy
-            await self._post(f"(the message above was {note[1:]}", None, None, True,
+            note_text = self._decorate_transport_text(
+                f"(the message above was {note[1:]}", chat_id=destination,
+                thread_id=None, severity="info")
+            await self._post(note_text, None, None, True,
                              destination, None, silent)
         except Exception as exc:
             self.stats.errors += 1
@@ -43735,8 +44110,10 @@ def _current_task_cancelling() -> bool:
 
 # A later part of a split message, as received: optional leading mentions, the sender's
 # "[Alias]" banner, then the "↪ (k/n)" marker that split_outgoing puts on parts 2..n.
+_SPEAKER_OPT = r"(?:⚙️\s+(?:ℹ️|📌|🔑|⚠️|❌)\s+)?"
 _CONTINUATION_RE = re.compile(
-    r"^(?:@\w+\s+)*(?:\[[^\]\n]{1,64}\]\s*)?↪ \(\d+/\d+(?: #\w{1,16})?\)")
+    r"^(?:@\w+\s+)*(?:\[[^\]\n]{1,64}\]\s*)?" + _SPEAKER_OPT
+    + r"↪ \(\d+/\d+(?: #\w{1,16})?\)")
 
 # --------------------------------------------------------------------------------------
 # Split replies (issue #29): ↪ (k/n) parts are one message at the receiver
@@ -43759,6 +44136,7 @@ _SPLIT_FIRST_RE = re.compile(
 #: it), then the reply from where the previous part was cut.
 _SPLIT_PART_RE = re.compile(
     r"^(?:@\w+[:,]?\s*)*(?:\[[^\]\n]{1,64}\]\s*)?"
+    + _SPEAKER_OPT +
     r"↪ \((?P<index>" + _SPLIT_NUMBER + r")/(?P<total>" + _SPLIT_NUMBER
     + r")(?: #(?P<ref>\w{1,16}))?\)[ \t]?(?P<body>.*)\Z", re.S)
 #: How long the receiver holds the first part(s) of a split reply for the rest. A whole reply

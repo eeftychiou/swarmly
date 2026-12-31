@@ -491,9 +491,12 @@ class DeskApp:
                 from swarmly.telegram import schedule_runner
                 result = (f"{self.api_line()} "
                           f"schedules={schedule_runner.status_text(self.schedules())}")
+                from swarmly.telegram.speaker import decorate as speaker_decorate
                 kwargs: Dict[str, Any] = {
                     "chat_id": chat_id,
-                    "text": status_reply(alias, task="desk", result=result)}
+                    "text": speaker_decorate(
+                        status_reply(alias, task="desk", result=result),
+                        severity="info", handler="the admin")}
                 if getattr(message, "message_id", None) is not None:
                     kwargs["reply_to_message_id"] = message.message_id
                 if getattr(message, "message_thread_id", None) is not None:

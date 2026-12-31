@@ -118,11 +118,14 @@ class ControlCenter:
                  record: Optional[Callable[[int], Awaitable[Any]]] = None,
                  me_alias: str = "",
                  note: Optional[Callable[[int], Any]] = None,
-                 call: Optional[Callable[..., Awaitable[Any]]] = None):
+                 call: Optional[Callable[..., Awaitable[Any]]] = None,
+                 decorate: Optional[Callable[[str], str]] = None):
         self.bot = bot
         #: Optional paced-call wrapper (``call(method, **kwargs)``) so every edit and pin
         #: counts under the transport's shared group pacer (#1038).
         self._call_wrapper = call
+        #: Optional transport decorator (the fixed speaker/severity icons, #1098).
+        self._decorate = decorate
         #: This bot's own @username, so a pin it did not send is recognised as a failover's.
         self.me_username = str(me_username or "").lstrip("@").strip()
         self.chat_id = int(chat_id)
@@ -155,6 +158,8 @@ class ControlCenter:
         it reads the bus. Without it, ``render`` is called here.
         """
         text = self._render() if text is None else text
+        if self._decorate is not None:
+            text = self._decorate(text)
         if text == self.last_text and self.message_id is not None:
             self.status = UNCHANGED
             return Refreshed(UNCHANGED, self.message_id)

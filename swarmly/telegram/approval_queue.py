@@ -36,7 +36,8 @@ MAX_ENTRIES = 12
 
 #: The card headers `parse_card_message` recognises (old and new renders).
 _HEADER = re.compile(
-    r"(?:🔐\s*Approval needed|✅\s*Approval ready|⚠️\s*Conflict)\s*—\s*"
+    r"^(?:⚙️\s+(?:ℹ️|📌|🔑|⚠️|❌)\s+)?"
+    r"(?:(?:🔐|✅|⚠️)\s*)?(?:Approval needed|Approval ready|Conflict)\s*—\s*"
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
 _COMMIT = re.compile(r"(?im)^Commit\s+(?:<code>|`)?([0-9a-f]{7,40})(?:</code>|`)?")
 _FALLBACK = ("could not be delivered", "no approval is needed for a conflicting head")

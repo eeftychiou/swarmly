@@ -120,7 +120,7 @@ class RoutingCase(unittest.TestCase):
 
     def cards(self, channel):
         return [row.get("message_thread_id") for row in channel.bot.sent
-                if str(row.get("text", "")).startswith("🔐 Approval needed")]
+                if str(row.get("text", "")).startswith(("⚙️ 🔑 Approval needed", "🔐 Approval needed"))]
 
 
 class ApprovalCardTests(RoutingCase):

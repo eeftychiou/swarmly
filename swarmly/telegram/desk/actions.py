@@ -493,7 +493,7 @@ class DeskActions:
                 "members": {}, "worktrees": False, "reply_chars": None,
                 "monitoring": True, "home_coordination": False,
                 "clean_names": True, "placement_guard": True, "home_placement": True,
-                "approval_queue": True, "home_topic": None})
+                "speaker_icons": True, "approval_queue": True, "home_topic": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
         # §5.4 parity with ``/project new``: check duplicates and readability first, then
@@ -817,8 +817,8 @@ class DeskActions:
                                     action=action, target=target)
         if action in ("project.monitor", "project.home_coordination",
                       "project.clean_names", "project.placement_guard", "project.home_placement",
-                      "project.approval_queue", "project.archive_after",
-                      "project.effort_max"):
+                      "project.speaker_icons", "project.approval_queue",
+                      "project.archive_after", "project.effort_max"):
             if not target or target.strip().lower() == "self":
                 return self._answer("that control needs a project; pick one from its card",
                                     refused=press_mod.TARGET, action=action, target=target)
@@ -843,6 +843,8 @@ class DeskActions:
                         "Usage: /project placement-guard <key> on|off",
                     "project.home_placement":
                         "Usage: /project home-placement <key> on|off",
+                    "project.speaker_icons":
+                        "Usage: /project speaker-icons <key> on|off",
                     "project.approval_queue":
                         "Usage: /project approval-queue <key> on|off",
                 }.get(action, "Usage: /project <setting> <key> on|off")

@@ -193,6 +193,11 @@ CONTROLS: Tuple[Control, ...] = (
             typed="on|off", confirm=True, one_tap_values=("off",),
             note="lets a swarm PR use its issue's placement and lets home move a placed "
                  "item with ROUTE"),
+    # #1098: fixed speaker and severity icons on transport messages.
+    Control("project.speaker_icons", "Speaker icons", page_only=True,
+            typed="on|off", confirm=True, one_tap_values=("off",),
+            note="puts fixed speaker and severity icons on transport messages and keeps "
+                 "notices out of catch-up; off restores the old message formats"),
     # #1091: transport-owned approval requests for protected-path PRs.
     Control("project.approval_queue", "Approval queue", page_only=True,
             typed="on|off", confirm=True, one_tap_values=("off",),
@@ -474,7 +479,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "and when no button can be delivered.")),
     Coverage("project", actions=("project.rules", "project.memory",
                                  "project.effort_max", "project.clean_names",
-                                 "project.placement_guard", "project.approval_queue"), why=(
+                                 "project.placement_guard", "project.home_placement",
+                                 "project.speaker_icons", "project.approval_queue"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store; rules and project memory are the Rules and "

@@ -21,7 +21,8 @@ REAL_NOW = 1_700_000_000.0
 
 
 def busy_notices(channel):
-    return [message["text"] for message in channel._test_sender.sent if "⏳" in message["text"]]
+    return [message["text"] for message in channel._test_sender.sent
+            if " is busy " in message["text"]]
 
 
 def expected_since(elapsed: float) -> str:

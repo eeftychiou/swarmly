@@ -142,7 +142,7 @@ class ResumedTurnTests(unittest.TestCase):
 
         asyncio.run(scenario())
         sent = [m["text"] for m in second._test_sender.sent]
-        notices = [t for t in sent if "↻ resuming the turn cut off at" in t]
+        notices = [t for t in sent if "resuming the turn cut off at" in t]
         self.assertEqual(len(notices), 1, sent)
         prompts = [t for t in sent if "cut off by a restart" in t]
         # The prompt names the sender, quotes the request, and tells it to check first -- and

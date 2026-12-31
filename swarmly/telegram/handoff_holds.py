@@ -367,7 +367,7 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
         chat = rec.get("chat") or event.chat_id
         thread = rec.get("topic") if rec.get("topic") is not None else event.thread_id
         await _notice(channel, chat, thread,
-                      f"⏹ @{handle}: stop building {label} — {reason}.")
+                      f"Order for {label}: stop building — @{handle} ({reason}).")
         lead = builds._lead(channel)
         await _notice(channel, event.chat_id, event.thread_id,
                       f"⚠️ {lead}Stopped {handle} on {label}: {reason}.")
