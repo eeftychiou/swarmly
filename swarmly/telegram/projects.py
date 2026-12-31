@@ -753,6 +753,7 @@ def project_to_record(
         "clean_names": project_clean_names(project),
         "placement_guard": project_placement_guard(project),
         "home_placement": project_home_placement(project),
+        "approval_queue": project_approval_queue(project),
         "home_topic": project_home_topic(project),
         "archive_closed_hours": project_archive_closed_hours(project),
         "archive_inactive_days": project_archive_inactive_days(project),
@@ -852,6 +853,29 @@ def project_home_placement(record: Any, default: bool = True) -> bool:
     """``home_placement`` off a project record / project, defaulting **on** (#1095)."""
     raw = record.get("home_placement") if isinstance(record, Mapping) else getattr(
         record, "home_placement", None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    word = str(raw).strip().lower()
+    if word in ("off", "false", "no", "0", "disabled"):
+        return False
+    if word in ("on", "true", "yes", "1", "enabled"):
+        return True
+    return default
+
+
+def project_approval_queue(record: Any, default: bool = True) -> bool:
+    """Whether the shared approval request queue is on for this project (#1091).
+
+    On by default: the transport creates one request per PR and head in the shared store,
+    queues and confirms its card, and reports readiness. Turning it off restores the older
+    per-bot card file and immediate post behaviour for this project.
+    """
+    raw = record.get("approval_queue") if isinstance(record, Mapping) else getattr(
+        record, "approval_queue", None)
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -1194,6 +1218,7 @@ def effective_project_views(
             "clean_names": project_clean_names(project),
             "placement_guard": project_placement_guard(project),
             "home_placement": project_home_placement(project),
+            "approval_queue": project_approval_queue(project),
             "home_topic": project_home_topic(project),
             "archive_closed_hours": project_archive_closed_hours(project),
             "archive_inactive_days": project_archive_inactive_days(project),
@@ -1305,6 +1330,9 @@ def merge_projects(
                 home_placement=(project_home_placement(rec)
                                 if "home_placement" in rec
                                 else project_home_placement(local)),
+                approval_queue=(project_approval_queue(rec)
+                                if "approval_queue" in rec
+                                else project_approval_queue(local)),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
                 archive_closed_hours=(
@@ -1346,6 +1374,7 @@ def merge_projects(
             clean_names=project_clean_names(local),
             placement_guard=project_placement_guard(local),
             home_placement=project_home_placement(local),
+            approval_queue=project_approval_queue(local),
             home_topic=project_home_topic(local),
             archive_closed_hours=project_archive_closed_hours(local),
             archive_inactive_days=project_archive_inactive_days(local),

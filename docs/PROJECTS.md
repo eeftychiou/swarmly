@@ -250,6 +250,11 @@ and an optional `home_topic`. GitHub polling is per project:
   `CONTROL project.placement_guard` line (on by default): reminders, owed rows, item notices
   and Admin inbox lines are placed by repository, a last check redirects a wrong-project
   topic and logs an error, and new owed rows store their repository.
+  `/project approval-queue <key> on|off` and the **Approval queue** switch write the same
+  `CONTROL project.approval_queue` line (on by default): the transport keeps one shared
+  request per protected-path PR and head, confirms card delivery with retries, reports
+  readiness on the card and in the one Admin inbox line, owns the one owed line, and closes
+  old copies on a new head, a merged/closed PR or a coordinator change.
   Round reports go to the topic whose registry link names the tracking issue; the home topic
   is the fallback when no topic links it.
 

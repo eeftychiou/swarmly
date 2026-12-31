@@ -81,6 +81,8 @@ class Request:
     #: True when GitHub reports the PR head conflicts with its base branch (#1028). The card
     #: then says so and offers no Approve button; the updated head gets its own card.
     conflict: bool = False
+    #: #1091: why a shared request waits without offering Approve (mergeability unknown).
+    wait_reason: str = ""
 
     @property
     def binding(self) -> str:
@@ -162,8 +164,14 @@ def release_request(event: str, aliases: Sequence[str], *, asked_by: str = "",
                    aliases=names, asked_by=asked_by, at=at)
 
 
-def render(request: Request, *, allow_approve: bool = True) -> str:
-    """The card body: branch, subject, files and why -- readable without a commit id."""
+def render(request: Request, *, allow_approve: bool = True,
+           missing: Optional[Sequence[str]] = None, ready: bool = False) -> str:
+    """The card body: branch, subject, files and why -- readable without a commit id.
+
+    *missing* and *ready* are the shared request's readiness (#1091): before every check is
+    complete the card says what is still missing; once review, QA, Security and CI are done
+    it says it is ready for the admin's approval.
+    """
     if request.kind == RELEASE_KIND:
         names = ", ".join(f"`{alias}`" for alias in request.aliases) or "the quarantined bots"
         action_line = (
@@ -197,6 +205,14 @@ def render(request: Request, *, allow_approve: bool = True) -> str:
     record = f"Commit `{request.short}` on `{branch}`" if branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
+    if request.wait_reason:
+        lines.append(f"⏳ Waiting: {request.wait_reason}.")
+    if ready:
+        lines.append("✅ Ready for your approval — review, QA, Security and CI are "
+                     "complete for this head.")
+    elif missing:
+        lines.append("⏳ Still missing before ready: " + "; ".join(
+            str(item) for item in missing) + ".")
     if request.conflict:
         lines.append("⚠️ This head conflicts with the base branch. Update the PR (rebase or "
                      "merge the base branch) and push; the updated head gets its own card. "
@@ -319,7 +335,7 @@ def keyboard(request: Request, *, stale: bool = False,
         rows.append([{"text": UNDO_LABEL, "callback_data": undo_callback_data(request)}])
     elif not (stale or approved or dismissed):
         row: List[Dict[str, str]] = []
-        if allow_approve and not request.conflict:
+        if allow_approve and not request.conflict and not request.wait_reason:
             row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
         row.append({"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)})
         rows.append(row)
@@ -360,7 +376,8 @@ def request_from_dict(row: Any) -> Optional[Request]:
             asked_by=str(row.get("asked_by") or ""), at=float(row.get("at") or 0.0),
             kind=str(row.get("kind") or ""), event=str(row.get("event") or ""),
             aliases=tuple(str(a) for a in (row.get("aliases") or ())),
-            conflict=bool(row.get("conflict")))
+            conflict=bool(row.get("conflict")),
+            wait_reason=str(row.get("wait_reason") or ""))
     except (TypeError, ValueError):
         return None
 

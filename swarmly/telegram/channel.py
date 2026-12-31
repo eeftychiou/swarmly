@@ -90,6 +90,7 @@ from swarmly.telegram.presence import Presence, Pulse, hold_action
 
 from swarmly.telegram import admin_inbox as inbox_links
 from swarmly.telegram import approval_card as approval_mod
+from swarmly.telegram import approval_queue as approval_queue_mod
 from swarmly.telegram import topic_cards as cards_mod
 from swarmly.github.monitor_text import fenced_titles, safe_title
 from swarmly.telegram import authority
@@ -140,6 +141,7 @@ from swarmly.telegram.projects import (
     project_clean_names,
     project_placement_guard,
     project_home_placement,
+    project_approval_queue,
     project_home_topic,
     project_monitoring,
     project_members,
@@ -920,6 +922,10 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                     "_project_home_placement"),
     "home_placement": ProjectAction("/project home_placement <key> on|off",
                                     "_project_home_placement", alias=True),
+    "approval-queue": ProjectAction("/project approval-queue <key> on|off",
+                                    "_project_approval_queue"),
+    "approval_queue": ProjectAction("/project approval_queue <key> on|off",
+                                    "_project_approval_queue", alias=True),
     "archive-after": ProjectAction(
         "/project archive-after <key> [<closed-hours> <inactive-days>]",
         "_project_archive_after"),
@@ -1503,6 +1509,10 @@ class AgentChannel:
         #: Short cache of GitHub PR views by repo#number (#777 review): a status line or
         #: repeated mention must not cost one gh read per message.
         self._approval_view_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        # #1091: the shared approval request queue. One lock serialises every trigger in this
+        # transport (poll, bot mention, refused-merge report, restart) so one request yields
+        # one card even when two checks arrive at the same moment.
+        self._approval_queue_lock = asyncio.Lock()
         from swarmly.telegram.roster import Roster
         self.roster = Roster(config, clock=lambda: self._clock())   # bots admitted at runtime
         from swarmly.telegram.membership import Membership
@@ -3058,6 +3068,12 @@ class AgentChannel:
             result += f" replies={self.replies.summary()}"
         result += f" {self.api_line()}"
         result += f" schedules={schedule_mod.status_text(self.schedules())}"
+        queued_approvals = sum(
+            1 for card in (getattr(self, "_approval_cards", None) or {}).values()
+            if (getattr(card, "extra", None) or {}).get("queued")
+            and not getattr(card, "stale", False))
+        if queued_approvals:
+            result += f" approvals_queued={queued_approvals}"
         if self.config.adapter.model_switchable:
             result += f" model={self._model_for(event) or 'cli-default'}"
             result += f" effort={self._effort_for(event) or 'cli-default'}"
@@ -7391,7 +7407,9 @@ class AgentChannel:
             if getattr(card, "stale", False):
                 continue
             req = getattr(card, "request", None)
-            if req is None or getattr(req, "conflict", False):
+            extra = getattr(card, "extra", None) or {}
+            shared = bool(extra.get("shared_request"))
+            if req is None or (getattr(req, "conflict", False) and not shared):
                 continue
             mid = getattr(card, "message_id", None)
             token = hashlib.sha256(f"{alias}:{key}:{mid}".encode("utf-8")).hexdigest()[:12]
@@ -7407,13 +7425,26 @@ class AgentChannel:
                 summary = f"release: {aliases_s}" if aliases_s else "release"
             else:
                 summary = str(getattr(req, "subject", "") or getattr(req, "title", "") or kind_s)
+            if shared:
+                state_word = str(extra.get("shared_state") or "waiting").strip().lower()
+                if extra.get("queued") or not mid:
+                    status = "queued"
+                    err = str(extra.get("last_error") or "").strip()
+                    if err:
+                        summary = f"{summary} — send failed: {err}"
+                elif getattr(req, "conflict", False) or extra.get("shared_wait"):
+                    status = "waiting"
+                else:
+                    status = state_word if state_word in ("waiting", "ready") else "open"
+            else:
+                status = ("pending" if isinstance(extra.get("approve_pending"), dict)
+                          else "open")
             out.append({
                 "card_token": token,
                 "kind": kind_s,
                 "binding": safe_title(binding),
                 "short_head": short_head,
-                "status": "pending" if isinstance((getattr(card, "extra", None) or {}).get(
-                    "approve_pending"), dict) else "open",
+                "status": status,
                 "posted_at": float(getattr(card, "posted_at", 0.0) or 0.0),
                 "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
                 "summary": safe_title(summary),
@@ -8551,7 +8582,8 @@ class AgentChannel:
             target = str(sender or "").strip().lower()
         if note.action in ("project.monitor", "project.home_coordination",
                            "project.clean_names", "project.placement_guard",
-                           "project.home_placement", "project.archive_after",
+                           "project.home_placement", "project.approval_queue",
+                           "project.archive_after",
                            "project.effort_max", "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
@@ -8644,7 +8676,7 @@ class AgentChannel:
             return f"accepted: {action} -- audit only; the record was written directly"
         if action in ("project.monitor", "project.home_coordination",
                       "project.clean_names", "project.placement_guard",
-                      "project.home_placement",
+                      "project.home_placement", "project.approval_queue",
                       "project.archive_after", "project.effort_max"):
             # #827 / #980 / #1021 / #1070 / #1095 / #1096 / #1097: a project
             # setting from the desk/page. Only the coordinator writes the shared
@@ -8667,6 +8699,8 @@ class AgentChannel:
                 setter = self._placement_guard_set
             elif action == "project.home_placement":
                 setter = self._home_placement_set
+            elif action == "project.approval_queue":
+                setter = self._project_approval_queue_set
             elif action == "project.effort_max":
                 setter = self._effort_max_set
             else:
@@ -9059,6 +9093,7 @@ class AgentChannel:
                 "item.nudge", "topic.new", "project.monitor",
                 "project.home_coordination", "project.clean_names",
                 "project.placement_guard", "project.home_placement",
+                "project.approval_queue",
                 "project.archive_after", "project.effort_max", "project.rules",
                 "project.memory", "schedule.add", "schedule.cancel")
 
@@ -10467,6 +10502,8 @@ class AgentChannel:
             return await self._placement_guard_set(target, value)
         if action == "project.home_placement":
             return await self._home_placement_set(target, value)
+        if action == "project.approval_queue":
+            return await self._project_approval_queue_set(target, value)
         if action == "project.archive_after":
             return await self._archive_after_set(target, value)
         if action == "project.effort_max":
@@ -12799,6 +12836,16 @@ class AgentChannel:
                             notes.append(
                                 f"✅ {item} is already approved ({repo}) — no wait recorded.")
                             continue
+                        try:
+                            live, link = self._approval_request_link(repo, number)
+                        except Exception:          # noqa: BLE001 - unknown keeps the wait
+                            live, link = False, ""
+                        if live:
+                            notes.append(
+                                f"⏳ approval of {item} is on the card: {link}" if link
+                                else f"⏳ approval of {item} is already requested; the card "
+                                     "will be posted.")
+                            continue
                 kept.append(row)
             rows = kept
         if rows:
@@ -13979,9 +14026,16 @@ class AgentChannel:
                 if repo:
                     item_repos[str(item_key).lstrip("#")] = repo
                 if str(item.get("waits_on") or "").strip().lower() in ("admin", "owner", "human"):
-                    fresh.append(admin_row(
-                        question=str(item.get("note") or f"waiting on the admin on {label}"),
-                        item=label, at=moment, repo=repo))
+                    covered = False
+                    try:
+                        covered = bool(repo and self._approval_request_live_for(repo, label))
+                    except Exception:              # noqa: BLE001 - keep the old row
+                        covered = False
+                    if not covered:
+                        fresh.append(admin_row(
+                            question=str(item.get("note")
+                                         or f"waiting on the admin on {label}"),
+                            item=label, at=moment, repo=repo))
         # #183, and **before** the closing facts: a verdict still open on a head its item has
         # moved off is a rewrite under review -- and `settle` below closes exactly those rows,
         # so a check after it could never fire (review). Read from the table as loaded.
@@ -17461,6 +17515,15 @@ class AgentChannel:
                 logger.warning("build: hold check failed", exc_info=True)
         if getattr(getattr(event, "raw", None), "pinned_message", None) is not None:
             await self._on_store_pin(event)
+        if event.author_is_bot and event.text:
+            try:
+                await self._approval_observe_card(event)
+            except Exception:                      # noqa: BLE001 - observation is best effort
+                logger.debug("approval cards: observing a peer card failed", exc_info=True)
+            try:
+                await self._approval_note_bot_ask(event)
+            except Exception:                      # noqa: BLE001 - the ask link is best effort
+                logger.debug("approval cards: adding the card link failed", exc_info=True)
         if event.author_is_bot and self._record_release_card(
                 event, self._alias_for(event)):
             self.stats.ignored += 1
@@ -22847,7 +22910,1694 @@ class AgentChannel:
                 return True
         return changed
 
+    # -- #1091: the shared approval request queue ---------------------------------------
+    def _approval_now(self, now: Optional[float] = None) -> float:
+        """The approval queue's clock: a supplied beat/test time close to this channel's clock,
+        else the channel clock -- so wall and monotonic clocks never mix in one record."""
+        return float(self._approval_clock_now(now))
+
+    def _approval_queue_ready(self, repo: Any) -> bool:
+        """Whether the shared approval request queue is active for *repo* (#1091)."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return False
+        project = self._project_of_repo(repo)
+        if project is not None:
+            try:
+                if not project_approval_queue(project):
+                    return False
+            except Exception:                      # noqa: BLE001 - unknown keeps the queue off
+                return False
+        return True
+
+    def _approval_shared_get(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """The shared request record for one PR, or None when absent/unreadable."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not str(repo or "").strip():
+            return None
+        try:
+            raw = store.read(K.approval_request(repo, int(number)))
+        except Exception:                          # noqa: BLE001 - unreadable is absent
+            return None
+        return approval_queue_mod.clean_record(raw, repo=repo, number=int(number))
+
+    async def _approval_shared_save(self, record: Dict[str, Any], *,
+                                    now: float) -> bool:
+        """Write the shared request record; False when the store refused or lost the CAS."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None:
+            return False
+        record["updated_at"] = float(now or 0.0)
+        try:
+            result = await store.write(
+                K.approval_request(record["repo"], int(record["number"])), record)
+        except Exception:                          # noqa: BLE001 - retried on the task
+            logger.warning("approval cards: could not store request for %s#%s",
+                           record.get("repo"), record.get("number"), exc_info=True)
+            return False
+        if not getattr(result, "applied", False):
+            logger.info("approval cards: request write for %s#%s did not apply: %s",
+                        record.get("repo"), record.get("number"),
+                        getattr(result, "reason", ""))
+            return False
+        return True
+
+    def _approval_current_approvals(self) -> Dict[str, Any]:
+        """The recorded approvals including the shared store's latest fold."""
+        from swarmly.telegram import governance as gov
+        merged = dict(self._approvals or {})
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is not None and getattr(store, "ready", False):
+            try:
+                raw = store.read(K.GOVERNANCE_APPROVALS)
+                if isinstance(raw, dict):
+                    merged.update(gov.normalize_approvals(raw))
+            except Exception:                      # noqa: BLE001 - local copy still stands
+                pass
+        return merged
+
+    def _approval_recorded(self, repo: str, number: int, head: str) -> bool:
+        """Whether the admin already approved *head* of this PR (any order of arrival)."""
+        from swarmly.telegram import governance as gov
+        if not str(head or "").strip():
+            return False
+        try:
+            return bool(gov.has_approval(self._approval_current_approvals(),
+                                         str(head).strip(), pr_repo=repo,
+                                         pr_number=int(number)))
+        except Exception:                          # noqa: BLE001 - unknown is not approved
+            return False
+
+    @staticmethod
+    def _approval_shared_has_live(record: Any) -> bool:
+        if not isinstance(record, dict):
+            return False
+        return any(approval_queue_mod.is_live(entry)
+                   for entry in (record.get("requests") or {}).values()
+                   if isinstance(entry, dict))
+
+    def _approval_card_placement_parts(self, request: approval_mod.Request,
+                                      place: Optional[Tuple[int, Optional[int]]] = None
+                                      ) -> Dict[str, Any]:
+        """Where a card and its Admin-inbox link live (#674/#1026/#1091)."""
+        inbox_tid = self._admin_inbox_topic()
+        home = int(self.config.identity.home_channel_id or 0)
+        in_inbox = bool(inbox_tid and home)
+        origin = self._approval_card_place(request.repo, request.number, place)
+        if origin is None:
+            origin = self._approval_place()
+            owner = self._project_of_repo(request.repo)
+            unowned = (owner is not None and origin is not None
+                       and origin[1] is not None and self._topic_owner(origin) is None)
+            if self.foreign_topic(request.repo, origin) or unowned:
+                origin = (home, None)
+        origin_chat, origin_thread = origin
+        if origin_chat and origin_thread is not None \
+                and (self._is_pulse(int(origin_chat), origin_thread)
+                     or self._is_admin_inbox(int(origin_chat), origin_thread)):
+            origin_chat, origin_thread = home, (int(inbox_tid) if in_inbox else None)
+        has_topic = bool(origin_chat) and origin_thread is not None \
+            and not (in_inbox and int(origin_thread) == int(inbox_tid))
+        if in_inbox and has_topic:
+            chat_id, thread_id = int(origin_chat), int(origin_thread)
+        elif in_inbox:
+            chat_id, thread_id = home, int(inbox_tid)
+        else:
+            chat_id, thread_id = origin_chat, origin_thread
+        return {"chat_id": chat_id, "thread_id": thread_id, "in_inbox": in_inbox,
+                "has_topic": has_topic, "origin_chat": origin_chat,
+                "origin_thread": origin_thread}
+
+    async def _approval_shared_gate(self, repo: str, number: int, *,
+                                    client: Any = None,
+                                    view: Any = None
+                                    ) -> Tuple[Dict[str, Any], bool, bool]:
+        """Read the merge-gate view one PR: ``(gate, checks_read, read_ok)``.
+
+        Prefers ``pr_gate`` (one call with head, files, comments, commits and checks); falls
+        back to ``pr_view`` + ``pr_checks`` for clients/tests that only know those. *read_ok*
+        is False when GitHub could not be read at all, so a request keeps its earlier state
+        and says why it waits instead of closing or approving on an empty read.
+        """
+        reader = client if client is not None else self._github_client()
+        gate: Optional[Dict[str, Any]] = None
+        fn = getattr(reader, "pr_gate", None)
+        if callable(fn):
+            try:
+                got = await asyncio.to_thread(fn, str(repo), int(number))
+            except Exception:                      # noqa: BLE001 - fall back to pr_view
+                logger.warning("approval cards: pr_gate for %s#%s failed", repo, number,
+                               exc_info=True)
+                got = None
+            if isinstance(got, Mapping):
+                gate = dict(got)
+        if gate is None:
+            raw = None
+            try:
+                raw = await asyncio.to_thread(reader.pr_view, str(repo), int(number))
+            except Exception:                      # noqa: BLE001 - handled as unreadable
+                raw = None
+            meta = self._approval_pr_meta(raw if raw is not None else view)
+            comments: List[Dict[str, Any]] = []
+            raw_comments = None
+            if raw is not None:
+                raw_comments = getattr(raw, "comments", None)
+            if raw_comments is None and isinstance(view, Mapping):
+                raw_comments = view.get("comments")
+            for comment in raw_comments or ():
+                if isinstance(comment, Mapping):
+                    body = str(comment.get("body") or comment.get("text") or "")
+                else:
+                    body = str(getattr(comment, "body", "") or getattr(comment, "text", "")
+                               or "")
+                if body:
+                    comments.append({"body": body})
+            gate = {
+                "number": int(number), "title": meta.get("title") or "",
+                "url": meta.get("url") or f"https://github.com/{repo}/pull/{number}",
+                "headRefOid": meta.get("head") or "",
+                "headRefName": meta.get("branch") or "",
+                "state": meta.get("state") or "OPEN",
+                "author": {"login": meta.get("author") or ""},
+                "files": list(meta.get("files") or []),
+                "mergeable": meta.get("mergeable") or "",
+                "comments": comments, "commits": [],
+                "statusCheckRollup": None,
+            }
+        head = str(gate.get("headRefOid") or "").strip()
+        rollup = gate.get("statusCheckRollup")
+        checks_ok = isinstance(rollup, list)
+        if not checks_ok and head:
+            fn = getattr(reader, "pr_checks", None)
+            if callable(fn):
+                try:
+                    chk = await asyncio.to_thread(fn, str(repo), int(number))
+                except Exception:                  # noqa: BLE001 - checks unknown
+                    chk = None
+                state = str(getattr(chk, "state", "") or "").strip().lower()
+                chk_head = str(getattr(chk, "head_sha", "") or head).strip()
+                if state in ("success", "failure", "pending") and (
+                        not chk_head or chk_head.lower() == head.lower()):
+                    checks_ok = True
+                    if state == "success":
+                        rollup = [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
+                    elif state == "failure":
+                        rollup = [{"status": "COMPLETED", "conclusion": "FAILURE"}]
+                    else:
+                        rollup = [{"status": "IN_PROGRESS"}]
+                    gate["statusCheckRollup"] = rollup
+        if not isinstance(gate.get("statusCheckRollup"), list):
+            gate["statusCheckRollup"] = []
+        read_ok = bool(head)
+        return gate, bool(checks_ok), read_ok
+
+    def _approval_readiness_for(self, gate: Mapping[str, Any], *, repo: str,
+                                number: int, head: str,
+                                checks_ok: bool) -> Tuple[bool, List[str]]:
+        """Whether review, QA, Security and CI are complete for *head*, and what is missing."""
+        from swarmly.telegram import merge_gate as mg
+        from swarmly.telegram import governance as gov
+        view = dict(gate)
+        view["headRefOid"] = str(head or "")
+        view["files"] = list(view.get("files") or [])
+        view.setdefault("url", f"https://github.com/{repo}/pull/{int(number)}")
+        view["number"] = int(number)
+        view["comments"] = list(view.get("comments") or [])
+        aliases: Dict[str, str] = {}
+        try:
+            authors = mg._authors(view)
+            eligible = mg.eligibility_from_view(
+                view, str(head or ""), authors=authors, aliases=aliases) or {}
+        except Exception:                          # noqa: BLE001 - fail closed, retry
+            authors, eligible = set(), {}
+        security = getattr(getattr(self.config, "security", None), "review_paths", None)
+        security_paths = list(security if security is not None
+                              else gov.DEFAULT_SECURITY_REVIEW_PATHS)
+        try:
+            missing = mg.evaluate(
+                view, alias="", approvals=None, protected_paths=[],
+                pr_repo=str(repo), pr_number=int(number), patches=None,
+                eligible=eligible, security_paths=security_paths, aliases=aliases)
+        except Exception:                          # noqa: BLE001 - unreadable is not ready
+            logger.warning("approval cards: readiness check failed for %s#%s", repo, number,
+                           exc_info=True)
+            return False, ["the pull request checks (could not be read)"]
+        if not checks_ok:
+            missing = ["green CI (the checks could not be read)"
+                       if str(item).startswith("green CI") else str(item)
+                       for item in missing]
+        missing = [str(item) for item in missing if str(item).strip()]
+        return (not missing), missing
+
+    async def _approval_shared_check_pr(self, repo: str, number: int, *,
+                                        view: Any = None,
+                                        place: Optional[Tuple[int, Optional[int]]] = None,
+                                        asked_by: str = "",
+                                        now: Optional[float] = None,
+                                        client: Any = None,
+                                        fallback_request: Optional[approval_mod.Request] = None
+                                        ) -> Optional[approval_mod.Card]:
+        """The shared-queue entry point for any trigger checking one PR (#1091)."""
+        if not self._approval_queue_ready(repo):
+            return None
+        async with self._approval_queue_lock:
+            return await self._approval_shared_check_pr_locked(
+                repo, number, view=view, place=place, asked_by=asked_by, now=now,
+                client=client, fallback_request=fallback_request)
+
+    async def _approval_shared_check_pr_locked(
+            self, repo: str, number: int, *, view: Any = None,
+            place: Optional[Tuple[int, Optional[int]]] = None, asked_by: str = "",
+            now: Optional[float] = None, client: Any = None,
+            fallback_request: Optional[approval_mod.Request] = None
+    ) -> Optional[approval_mod.Card]:
+        """Create/update the one request for this PR and head; caller holds the queue lock."""
+        moment = self._approval_now(now)
+        if not self._approval_queue_ready(repo):
+            return None
+        try:
+            if not self.is_coordinator():
+                return None
+        except Exception:                          # noqa: BLE001 - no lease means no card
+            return None
+        repo = str(repo or "").strip()
+        try:
+            number_i = int(number)
+        except (TypeError, ValueError):
+            return None
+        if not repo or number_i <= 0:
+            return None
+        protected = [str(pth) for pth in (self.config.governance.protected_paths or ())
+                     if str(pth).strip()]
+        if not protected:
+            return None
+        from swarmly.telegram import governance as gov
+        gate, checks_ok, read_ok = await self._approval_shared_gate(
+            repo, number_i, client=client, view=view)
+        meta = self._approval_pr_meta(gate)
+        head = str(meta.get("head") or "").strip()
+        if not read_ok and fallback_request is not None:
+            head = str(fallback_request.head or "").strip()
+            if head:
+                gate = {
+                    "number": number_i, "title": fallback_request.title or "",
+                    "url": fallback_request.url or f"https://github.com/{repo}/pull/{number_i}",
+                    "headRefOid": head, "headRefName": fallback_request.branch or "",
+                    "state": "OPEN",
+                    "author": {"login": fallback_request.author or ""},
+                    "files": [{"path": str(p)} for p in (fallback_request.files or ())],
+                    "mergeable": "", "comments": [], "commits": [],
+                    "statusCheckRollup": [],
+                }
+                meta = self._approval_pr_meta(gate)
+        pr_state = str(meta.get("state") or "").upper()
+        record = self._approval_shared_get(repo, number_i)
+        if pr_state in ("CLOSED", "MERGED") and read_ok:
+            if isinstance(record, dict) and (
+                    self._approval_shared_has_live(record)
+                    or str(record.get("state") or "").lower() in ("waiting", "ready")):
+                await self._approval_shared_close_record(
+                    record, pr_state.lower(), now=moment)
+            return None
+        if not head:
+            return None
+        hit = gov.matching_protected_paths(list(meta.get("files") or []), protected)
+        approved = self._approval_recorded(repo, number_i, head)
+        me = K.norm(self.config.identity.alias)
+        if record is None:
+            if not hit or approved:
+                return None
+            record = approval_queue_mod.blank_record(repo, number_i, moment)
+        old_live = [old for old, entry in (record.get("requests") or {}).items()
+                    if old != head and approval_queue_mod.is_live(entry)]
+        head_changed = bool(record.get("head") and str(record.get("head")) != head)
+        if old_live or head_changed:
+            replaced = list(old_live)
+            for old_head in replaced:
+                old_entry = (record.get("requests") or {}).get(old_head)
+                if isinstance(old_entry, dict):
+                    approval_queue_mod.set_state(
+                        old_entry, approval_queue_mod.REPLACED, moment,
+                        reason=f"the head moved to {head[:7]}", replaced_by=head)
+            record["head"] = head
+            record["owner"] = me
+            if not hit or approved:
+                record["state"] = approval_queue_mod.CLOSED
+                record["closed_reason"] = ("already approved" if approved
+                                           else "the new head does not touch protected paths")
+                record["closed_at"] = moment
+                if not await self._approval_shared_save(record, now=moment):
+                    return None
+                for old_head in replaced:
+                    await self._approval_shared_finish_entry(
+                        record, old_head, moment,
+                        reason=("approved" if approved
+                                else "new head touches no protected paths"))
+                await self._approval_close_owed_for(
+                    repo, number_i, record, now=moment,
+                    reason=("approved" if approved else "new head touches no protected paths"))
+                return None
+            record["state"] = approval_queue_mod.WAITING
+            record["closed_reason"] = ""
+            if not await self._approval_shared_save(record, now=moment):
+                return None
+            for old_head in replaced:
+                await self._approval_shared_finish_entry(
+                    record, old_head, moment, reason=f"head moved to {head[:7]}")
+            await self._approval_close_owed_for(
+                repo, number_i, record, now=moment, reason=f"head moved to {head[:7]}")
+        entry = approval_queue_mod.entry_for(record, head)
+        if entry is not None and approval_queue_mod.entry_state(entry) in (
+                approval_queue_mod.APPROVED, approval_queue_mod.DISMISSED,
+                approval_queue_mod.REPLACED, approval_queue_mod.CLOSED):
+            req_closed = approval_queue_mod.request_from_entry(entry)
+            return self._approval_cards.get(req_closed.key) if req_closed is not None else None
+        if approved:
+            if entry is not None and approval_queue_mod.is_live(entry):
+                approval_queue_mod.set_state(entry, approval_queue_mod.APPROVED, moment,
+                                             reason="approved")
+                record["state"] = approval_queue_mod.APPROVED
+                record["closed_reason"] = "approved"
+                if not await self._approval_shared_save(record, now=moment):
+                    return None
+                await self._approval_shared_finish_entry(record, head, moment,
+                                                         entry=entry, reason="approved")
+                await self._approval_close_owed_for(
+                    repo, number_i, record, now=moment, reason="approved by the admin",
+                    entry=entry)
+            return None
+        if not hit:
+            if entry is not None and approval_queue_mod.is_live(entry):
+                approval_queue_mod.set_state(
+                    entry, approval_queue_mod.CLOSED, moment,
+                    reason="the pull request no longer touches protected paths")
+                record["state"] = approval_queue_mod.CLOSED
+                record["closed_reason"] = "no protected paths"
+                if not await self._approval_shared_save(record, now=moment):
+                    return None
+                await self._approval_shared_finish_entry(
+                    record, head, moment, entry=entry, reason="no protected paths")
+                await self._approval_close_owed_for(
+                    repo, number_i, record, now=moment, reason="no protected paths",
+                    entry=entry)
+            return None
+        return await self._approval_shared_apply_request_locked(
+            record, head, meta, gate, checks_ok, read_ok, repo=repo, number=number_i,
+            hit=hit, place=place, asked_by=asked_by, moment=moment,
+            fallback_request=fallback_request, entry=entry)
+
+    async def _approval_shared_apply_request_locked(
+            self, record: Dict[str, Any], head: str, meta: Dict[str, Any],
+            gate: Mapping[str, Any], checks_ok: bool, read_ok: bool, *,
+            repo: str, number: int, hit: Sequence[str],
+            place: Optional[Tuple[int, Optional[int]]], asked_by: str, moment: float,
+            fallback_request: Optional[approval_mod.Request] = None,
+            entry: Optional[Dict[str, Any]] = None
+    ) -> Optional[approval_mod.Card]:
+        me = K.norm(self.config.identity.alias)
+        entry = entry if entry is not None else approval_queue_mod.entry_for(record, head)
+        existing = entry if entry is not None and approval_queue_mod.is_live(entry) else None
+        prev = approval_queue_mod.request_from_entry(existing) if existing else None
+        if existing is not None:
+            created = float(existing.get("created_at") or moment)
+            asked = (prev.asked_by if prev is not None and prev.asked_by else asked_by)
+        else:
+            created = moment
+            asked = asked_by
+        conflict = str(meta.get("mergeable") or "").strip().upper() == "CONFLICTING"
+        wait_reason = ""
+        missing: List[str] = []
+        ready = False
+        state = approval_queue_mod.WAITING
+        request = approval_mod.Request(
+            repo=repo, head=head, branch=str(meta.get("branch") or ""),
+            subject=str(meta.get("subject") or ""), files=tuple(hit), number=number,
+            title=str(meta.get("title") or ""), author=str(meta.get("author") or ""),
+            asked_by=asked, at=created, conflict=conflict)
+        if not read_ok:
+            if existing is not None and prev is not None:
+                request = prev
+                missing = [str(item) for item in (existing.get("missing") or [])]
+                wait_reason = str(existing.get("wait_reason") or "")
+                state = approval_queue_mod.entry_state(existing) or approval_queue_mod.WAITING
+                ready = state == approval_queue_mod.READY
+            else:
+                wait_reason = ("GitHub could not be read yet, so this request waits for "
+                               "the pull request's files and checks")
+                request = dataclasses.replace(request, wait_reason=wait_reason)
+                state = approval_queue_mod.WAITING
+        else:
+            mergeable = str(meta.get("mergeable") or "").strip().upper()
+            if conflict:
+                wait_reason = ("the head conflicts with the base branch; update the PR and "
+                               "the new head gets its own card")
+                state = approval_queue_mod.WAITING
+            elif mergeable != "MERGEABLE":
+                wait_reason = "GitHub has not reported yet whether this pull request can merge"
+                request = dataclasses.replace(request, wait_reason=wait_reason)
+                state = approval_queue_mod.WAITING
+            else:
+                ready, missing = self._approval_readiness_for(
+                    gate, repo=repo, number=number, head=head, checks_ok=checks_ok)
+                state = approval_queue_mod.READY if ready else approval_queue_mod.WAITING
+        if existing is None:
+            entry = approval_queue_mod.new_entry(request, moment)
+            record.setdefault("requests", {})[head] = entry
+            entries = record["requests"]
+            if len(entries) > approval_queue_mod.MAX_ENTRIES:
+                ordered = sorted(
+                    entries.items(), key=lambda item: float(
+                        (item[1] or {}).get("updated_at") or 0.0))
+                for old_head, _old in ordered[:-approval_queue_mod.MAX_ENTRIES]:
+                    if old_head != head:
+                        entries.pop(old_head, None)
+        else:
+            entry = existing
+            entry["request"] = approval_mod.request_to_dict(request)
+        old_state = approval_queue_mod.entry_state(entry)
+        entry["missing"] = list(missing)
+        entry["wait_reason"] = str(wait_reason or request.wait_reason or "")
+        entry["state"] = state
+        if old_state != state:
+            entry["state_at"] = moment
+        entry["updated_at"] = moment
+        card = entry.get("card")
+        if not isinstance(card, dict):
+            card = approval_queue_mod.blank_card()
+            entry["card"] = card
+        prior_owner = K.norm(card.get("owner") or "")
+        local = self._approval_cards.get(request.key)
+        local_card: Optional[approval_mod.Card] = None
+        if existing is None:
+            if (local is not None and local.chat_id and local.message_id is not None
+                    and not local.stale and not local.dismissed
+                    and not local.extra.get("approved_at")
+                    and str(local.request.head).lower() == head.lower()
+                    and not local.extra.get("closed_reason")):
+                card.clear()
+                card.update(approval_queue_mod.blank_card(
+                    me, int(local.chat_id), local.thread_id))
+                card["message_id"] = int(local.message_id)
+                card["posted_at"] = float(local.posted_at or 0.0)
+                card["pending"] = ""
+                card["ready_card"] = state == approval_queue_mod.READY
+                if card["ready_card"]:
+                    card["ready_at"] = moment
+                local_card = local
+            else:
+                slot = self._approval_card_placement_parts(request, place)
+                card.clear()
+                card.update(approval_queue_mod.blank_card(
+                    me, int(slot["chat_id"] or 0), slot["thread_id"]))
+                card["origin_chat_id"] = slot.get("origin_chat")
+                card["origin_thread_id"] = slot.get("origin_thread")
+        elif prior_owner != me:
+            slot = self._approval_card_placement_parts(request, place)
+            card.clear()
+            card.update(approval_queue_mod.blank_card(
+                me, int(slot["chat_id"] or 0), slot["thread_id"]))
+            card["origin_chat_id"] = slot.get("origin_chat")
+            card["origin_thread_id"] = slot.get("origin_thread")
+            record["owner"] = me
+            entry["last_owner"] = prior_owner
+            local_card = self._approval_cards.get(request.key)
+            if local_card is not None:
+                local_card.stale = False
+                local_card.dismissed = False
+                local_card.message_id = None
+                local_card.extra.pop("closed_reason", None)
+                local_card.extra.pop("closed_shared", None)
+                local_card.extra.pop("closed_shared_done", None)
+        else:
+            if not card.get("chat_id"):
+                slot = self._approval_card_placement_parts(request, place)
+                filled = approval_queue_mod.blank_card(
+                    me, int(slot["chat_id"] or 0), slot["thread_id"])
+                filled["message_id"] = card.get("message_id")
+                filled["posted_at"] = card.get("posted_at", 0.0)
+                filled["pending"] = card.get("pending") or (
+                    "first" if not filled["message_id"] else "")
+                filled["origin_chat_id"] = slot.get("origin_chat")
+                filled["origin_thread_id"] = slot.get("origin_thread")
+                card.clear()
+                card.update(filled)
+            local_card = self._approval_cards.get(request.key)
+            if local_card is None and card.get("message_id"):
+                local_card = approval_mod.Card(
+                    request=request, chat_id=int(card.get("chat_id") or 0),
+                    thread_id=card.get("thread_id"), message_id=int(card["message_id"]),
+                    posted_at=float(card.get("posted_at") or 0.0),
+                    extra={"shared_request": {"repo": repo, "number": number,
+                                              "head": head}})
+                self._approval_cards[request.key] = local_card
+            elif local_card is not None and local_card.stale \
+                    and not card.get("message_id"):
+                local_card.stale = False
+                local_card.dismissed = False
+                local_card.message_id = None
+                local_card.extra.pop("closed_reason", None)
+                local_card.extra.pop("closed_shared", None)
+                local_card.extra.pop("closed_shared_done", None)
+        record["head"] = head
+        record["state"] = state
+        record["owner"] = me
+        record["closed_reason"] = ""
+        if not await self._approval_shared_save(record, now=moment):
+            return None
+        local = await self._approval_shared_apply_card(
+            record, entry, request, now=moment, existing_card=local_card)
+        await self._approval_shared_sync_inbox(record, entry, request, now=moment)
+        self._approval_owed_open(record, entry, request, now=moment)
+        return local
+
+    def _approval_shared_render(self, request: approval_mod.Request,
+                                *, ready: bool, missing: Optional[Sequence[str]] = None,
+                                wait_reason: str = "") -> str:
+        req = request
+        if wait_reason and not getattr(req, "wait_reason", "") \
+                and not getattr(req, "conflict", False):
+            req = dataclasses.replace(req, wait_reason=wait_reason)
+        if getattr(req, "conflict", False):
+            req = dataclasses.replace(req, wait_reason="")
+        show_missing = None if (ready or req.conflict or req.wait_reason) else missing
+        return approval_mod.render(req, missing=show_missing, ready=ready)
+
+    async def _approval_shared_send_card(
+            self, local: approval_mod.Card, request: approval_mod.Request, *,
+            ready: bool, missing: Optional[Sequence[str]],
+            wait_reason: str) -> Tuple[Optional[int], str]:
+        """Post one card message; returns ``(message_id, error)`` -- a failure never raises."""
+        text = self._approval_shared_render(
+            request, ready=ready, missing=missing, wait_reason=wait_reason)
+        bot = getattr(self, "bot", None)
+        kwargs: Dict[str, Any] = {
+            "chat_id": int(local.chat_id),
+            "text": self.format_outgoing(text),
+            "reply_markup": self._markup(approval_mod.keyboard(
+                request, allow_approve=self._approval_allow_approve(request))),
+            "disable_web_page_preview": True,
+        }
+        if local.thread_id is not None:
+            kwargs["message_thread_id"] = int(local.thread_id)
+        if bot is None or not local.chat_id:
+            await self._send_approval_fallback(local)
+            return None, "no Telegram bot is connected for the button card"
+        try:
+            sent = await self._paced_bot_call(bot.send_message, **kwargs)
+        except Exception as exc:                   # noqa: BLE001 - queue and retry
+            logger.warning("approval cards: the card for %s could not be sent",
+                           request.binding, exc_info=True)
+            await self._send_approval_fallback(local)
+            return None, str(exc) or exc.__class__.__name__
+        mid = getattr(sent, "message_id", None)
+        if isinstance(mid, int) and not isinstance(mid, bool):
+            return int(mid), ""
+        await self._send_approval_fallback(local)
+        return None, "Telegram returned no message id"
+
+    async def _approval_shared_edit_card(self, local: approval_mod.Card, text: str,
+                                         rows: List[List[Dict[str, Any]]]) -> str:
+        """Edit a posted card in place; ``ok``, ``gone`` (deleted) or ``error``."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not local.message_id or not local.chat_id:
+            return "error"
+        try:
+            await self._paced_bot_call(
+                bot.edit_message_text, chat_id=int(local.chat_id),
+                message_id=int(local.message_id),
+                text=self.format_outgoing(text), reply_markup=self._markup(rows),
+                disable_web_page_preview=True)
+        except Exception as exc:                   # noqa: BLE001 - probe result below
+            low = str(exc).lower()
+            if "not modified" in low:
+                return "ok"
+            if ("message to edit not found" in low or "message_id_invalid" in low
+                    or "not found" in low):
+                return "gone"
+            logger.warning("approval cards: could not edit %s", local.message_id,
+                           exc_info=True)
+            return "error"
+        return "ok"
+
+    async def _approval_shared_apply_card(
+            self, record: Dict[str, Any], entry: Dict[str, Any],
+            request: approval_mod.Request, *, now: float,
+            existing_card: Optional[approval_mod.Card] = None
+    ) -> Optional[approval_mod.Card]:
+        """Deliver, re-post or refresh one live request's card and clean old copies."""
+        await self._approval_shared_refresh()
+        card = entry.get("card")
+        if not isinstance(card, dict):
+            card = approval_queue_mod.blank_card()
+            entry["card"] = card
+        key = request.key
+        local = existing_card if isinstance(existing_card, approval_mod.Card) else None
+        if local is None:
+            local = self._approval_cards.get(key)
+        if not isinstance(local, approval_mod.Card):
+            local = None
+        state = approval_queue_mod.entry_state(entry)
+        ready = state == approval_queue_mod.READY
+        missing = list(entry.get("missing") or [])
+        wait_reason = str(entry.get("wait_reason") or "")
+        request_local = approval_queue_mod.request_from_entry(entry) or request
+        if local is None:
+            local = approval_mod.Card(
+                request=request_local,
+                chat_id=int(card.get("chat_id") or 0), thread_id=card.get("thread_id"),
+                message_id=(int(card["message_id"])
+                            if card.get("message_id") is not None else None),
+                posted_at=float(card.get("posted_at") or 0.0), extra={})
+            self._approval_cards[key] = local
+        local.request = request_local
+        local.chat_id = int(card.get("chat_id") or local.chat_id or 0)
+        local.thread_id = card.get("thread_id")
+        local.message_id = (int(card["message_id"])
+                            if card.get("message_id") is not None else None)
+        local.extra["shared_request"] = {"repo": request.repo,
+                                         "number": int(request.number),
+                                         "head": request.head}
+        local.extra["shared_state"] = state
+        local.extra["shared_ready"] = ready
+        local.extra["shared_missing"] = list(missing)
+        local.extra["shared_wait"] = wait_reason
+        local.extra["queued"] = bool(card.get("message_id") is None)
+        local.extra["last_error"] = str(card.get("last_error") or "")
+        local.extra["attempts"] = int(card.get("attempts") or 0)
+        if card.get("origin_chat_id") and card.get("origin_thread_id") is not None:
+            local.extra["origin_chat_id"] = card.get("origin_chat_id")
+            local.extra["origin_thread_id"] = card.get("origin_thread_id")
+        self._save_approval_cards()
+        observed = self._approval_shared_observed(request)
+        if card.get("message_id") is None:
+            if observed:
+                first = sorted(observed,
+                               key=lambda msg: int(msg.get("message_id") or 0))[0]
+                card["message_id"] = int(first["message_id"])
+                if not card.get("chat_id") and first.get("chat_id"):
+                    card["chat_id"] = int(first["chat_id"])
+                if first.get("thread_id") is not None:
+                    card["thread_id"] = int(first["thread_id"])
+                card["pending"] = ""
+                card["posted_at"] = float(card.get("posted_at") or now)
+                local.message_id = int(card["message_id"])
+                local.chat_id = int(card.get("chat_id") or local.chat_id)
+                local.thread_id = card.get("thread_id")
+                local.extra["queued"] = False
+                self._save_approval_cards()
+                await self._approval_shared_save(record, now=now)
+            for msg in observed:
+                mid = int(msg.get("message_id") or 0)
+                if mid and mid != card.get("message_id") \
+                        and mid not in card["duplicates"]:
+                    card["duplicates"].append(mid)
+        else:
+            for msg in observed:
+                mid = int(msg.get("message_id") or 0)
+                if mid and mid != int(card["message_id"]) \
+                        and mid not in card["duplicates"]:
+                    card["duplicates"].append(mid)
+        if card.get("message_id") is None:
+            if approval_queue_mod.due(card, now):
+                mid, error = await self._approval_shared_send_card(
+                    local, request, ready=ready, missing=missing,
+                    wait_reason=wait_reason)
+                if mid is not None:
+                    card["message_id"] = int(mid)
+                    card["posted_at"] = float(now)
+                    card["pending"] = ""
+                    card["attempts"] = 0
+                    card["last_error"] = ""
+                    card["ready_card"] = ready
+                    card["ready_at"] = float(now) if ready else 0.0
+                    local.message_id = int(mid)
+                    local.extra["queued"] = False
+                    local.extra["last_error"] = ""
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+                else:
+                    approval_queue_mod.queue_failure(card, error, now)
+                    local.extra["queued"] = True
+                    local.extra["last_error"] = str(card.get("last_error") or "")
+                    local.extra["attempts"] = int(card.get("attempts") or 0)
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+        else:
+            text = self._approval_shared_render(
+                request, ready=ready, missing=missing, wait_reason=wait_reason)
+            status = await self._approval_shared_edit_card(
+                local, text, self._approval_keyboard(local))
+            if status == "gone":
+                card["message_id"] = None
+                card["pending"] = "first"
+                card["attempts"] = 0
+                card["next_try"] = float(now)
+                card["ready_card"] = False
+                card["ready_at"] = 0.0
+                local.message_id = None
+                local.extra["queued"] = True
+                self._save_approval_cards()
+                await self._approval_shared_save(record, now=now)
+                mid, error = await self._approval_shared_send_card(
+                    local, request, ready=ready, missing=missing,
+                    wait_reason=wait_reason)
+                if mid is not None:
+                    card["message_id"] = int(mid)
+                    card["posted_at"] = float(now)
+                    card["pending"] = ""
+                    card["ready_card"] = ready
+                    card["ready_at"] = float(now) if ready else 0.0
+                    local.message_id = int(mid)
+                    local.extra["queued"] = False
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+                else:
+                    approval_queue_mod.queue_failure(card, error, now)
+                    local.extra["queued"] = True
+                    local.extra["last_error"] = str(card.get("last_error") or "")
+                    local.extra["attempts"] = int(card.get("attempts") or 0)
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+            elif status == "ok":
+                if ready and not card.get("ready_card") and not card.get("pending"):
+                    card["pending"] = "ready"
+                    card["attempts"] = 0
+                    card["next_try"] = float(now)
+                    local.extra["shared_ready"] = True
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+                if not ready:
+                    card["ready_card"] = False
+                    card["ready_at"] = 0.0
+            if card.get("pending") == "ready" and approval_queue_mod.due(card, now):
+                old_mid = int(card["message_id"])
+                mid, error = await self._approval_shared_send_card(
+                    local, request, ready=True, missing=missing,
+                    wait_reason=wait_reason)
+                if mid is not None:
+                    card["message_id"] = int(mid)
+                    card["posted_at"] = float(now)
+                    card["pending"] = ""
+                    card["attempts"] = 0
+                    card["last_error"] = ""
+                    card["ready_card"] = True
+                    card["ready_at"] = float(now)
+                    if old_mid and old_mid != int(mid) \
+                            and old_mid not in card["old_message_ids"]:
+                        card["old_message_ids"].append(old_mid)
+                    local.message_id = int(mid)
+                    local.extra["queued"] = False
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+                else:
+                    approval_queue_mod.queue_failure(card, error, now)
+                    local.extra["last_error"] = str(card.get("last_error") or "")
+                    local.extra["attempts"] = int(card.get("attempts") or 0)
+                    self._save_approval_cards()
+                    await self._approval_shared_save(record, now=now)
+        await self._approval_shared_cleanup_messages(record, entry, local, now=now)
+        local.extra["shared_state"] = approval_queue_mod.entry_state(entry)
+        local.extra["shared_ready"] = ready
+        local.extra["shared_missing"] = list(missing)
+        local.extra["shared_wait"] = wait_reason
+        local.extra["queued"] = bool(card.get("message_id") is None)
+        local.extra["last_error"] = str(card.get("last_error") or "")
+        local.extra["attempts"] = int(card.get("attempts") or 0)
+        self._save_approval_cards()
+        return local
+
+    def _approval_shared_observed(self, request: approval_mod.Request
+                                  ) -> List[Dict[str, Any]]:
+        """Peer observations of this request's card messages posted by this bot's alias."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return []
+        repo_l = str(request.repo or "").strip().lower()
+        number = int(request.number or 0)
+        head = str(request.head or "").strip().lower()
+        if not repo_l or number <= 0 or not head:
+            return []
+        me = K.norm(self.config.identity.alias)
+        my_handle = K.norm(str(getattr(self.config.identity, "name", "") or "").lstrip("@"))
+        out: Dict[int, Dict[str, Any]] = {}
+        try:
+            keys = list(store.keys(K.APPROVAL_SEEN_PREFIX))
+        except Exception:                          # noqa: BLE001 - no observations is fine
+            return []
+        for key in keys:
+            parsed = K.approval_seen_of(key)
+            if parsed is None:
+                continue
+            _observer, obs_repo, obs_num, obs_head = parsed
+            if obs_repo != repo_l or obs_num != number:
+                continue
+            if not (head.startswith(obs_head) or obs_head.startswith(head)):
+                continue
+            value = store.read(key)
+            if not isinstance(value, dict):
+                continue
+            for msg in value.get("messages") or ():
+                if not isinstance(msg, dict):
+                    continue
+                try:
+                    mid = int(msg.get("message_id") or 0)
+                    chat = int(msg.get("chat_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if mid <= 0 or not chat:
+                    continue
+                sender = K.norm(msg.get("sender") or "")
+                handle = K.norm(msg.get("sender_handle") or "")
+                if sender != me and (not my_handle or handle != my_handle):
+                    continue
+                thread = msg.get("thread_id")
+                try:
+                    thread_i = int(thread) if thread is not None else None
+                except (TypeError, ValueError):
+                    thread_i = None
+                out[mid] = {"message_id": mid, "chat_id": chat, "thread_id": thread_i}
+        return list(out.values())
+
+    async def _approval_shared_cleanup_messages(
+            self, record: Dict[str, Any], entry: Dict[str, Any],
+            local: approval_mod.Card, *, now: float) -> None:
+        """Remove duplicate sends and the earlier copy replaced by a ready card."""
+        card = entry.get("card") or {}
+        current = card.get("message_id")
+        wanted: List[int] = []
+        for field in ("old_message_ids", "duplicates"):
+            for value in card.get(field) or ():
+                try:
+                    mid = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if mid and mid != current and mid not in wanted:
+                    wanted.append(mid)
+        cleaned = {int(x) for x in (card.get("cleaned_ids") or [])
+                   if isinstance(x, int) and not isinstance(x, bool)}
+        if not wanted:
+            return
+        bot = getattr(self, "bot", None)
+        chat = int(card.get("chat_id") or local.chat_id or 0)
+        changed = False
+        for mid in list(wanted):
+            if mid in cleaned or mid == current:
+                continue
+            done = False
+            if bot is not None and chat and callable(getattr(bot, "delete_message", None)):
+                try:
+                    await bot.delete_message(chat_id=chat, message_id=int(mid))
+                    done = True
+                except Exception as exc:           # noqa: BLE001 - fall back to an edit
+                    low = str(exc).lower()
+                    if "not found" in low or "message_id_invalid" in low:
+                        done = True
+                    elif callable(getattr(bot, "edit_message_text", None)):
+                        try:
+                            await self._paced_bot_call(
+                                bot.edit_message_text, chat_id=chat,
+                                message_id=int(mid),
+                                text=self.format_outgoing(
+                                    "↩️ This approval card was replaced by the current one."),
+                                reply_markup=None, disable_web_page_preview=True)
+                            done = True
+                        except Exception:          # noqa: BLE001 - retried next beat
+                            done = False
+            if done:
+                cleaned.add(int(mid))
+                changed = True
+        if changed:
+            card["cleaned_ids"] = sorted(cleaned)[-50:]
+            for field in ("old_message_ids", "duplicates"):
+                card[field] = [int(x) for x in (card.get(field) or ())
+                               if int(x) not in cleaned]
+            await self._approval_shared_save(record, now=now)
+
     # -- the approval card (#674) ------------------------------------------------------
+    async def _approval_shared_refresh(self) -> None:
+        """Take in other transports' writes before reading the shared request fold."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return
+        try:
+            await store.refresh()
+        except Exception:                          # noqa: BLE001 - refold is best effort
+            logger.debug("approval cards: could not refresh the shared store", exc_info=True)
+
+    async def _approval_observe_card(self, event: Any) -> None:
+        """Record a peer's approval-card message so a lost send reply can be recovered."""
+        if not getattr(event, "author_is_bot", False):
+            return
+        text = str(getattr(event, "text", "") or "")
+        parsed = approval_queue_mod.parse_card_message(text)
+        if not parsed:
+            return
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return
+        await self._approval_shared_refresh()
+        repo, number, short = parsed["repo"], int(parsed["number"]), parsed["short"]
+        record = self._approval_shared_get(repo, number)
+        if record is None:
+            return
+        entry_head = ""
+        for head, _entry in (record.get("requests") or {}).items():
+            if str(head).lower().startswith(short):
+                entry_head = str(head).lower()
+                break
+        if not entry_head:
+            return
+        me = K.norm(self.config.identity.alias)
+        my_handle = K.norm(str(getattr(self.config.identity, "name", "") or "").lstrip("@"))
+        sender_norm = K.norm(self._alias_for(event))
+        sender_handle = K.norm(str(getattr(event, "author_username", "") or "").lstrip("@"))
+        if sender_norm == me or (my_handle and sender_handle == my_handle):
+            return
+        msg_id = int(getattr(event, "message_id", 0) or 0)
+        chat_id = int(getattr(event, "chat_id", 0) or 0)
+        if msg_id <= 0 or not chat_id:
+            return
+        key = K.approval_seen(self.config.identity.alias, repo, number, entry_head)
+        now = self._approval_now(None)
+        current = store.read(key)
+        observation = dict(current) if isinstance(current, dict) else approval_queue_mod.observation()
+        observation.update({"version": 1, "alias": me, "repo": str(repo).lower(),
+                            "number": int(number), "head": entry_head})
+        observation = approval_queue_mod.add_observation(observation, {
+            "sender": sender_norm, "sender_handle": sender_handle,
+            "chat_id": chat_id, "thread_id": getattr(event, "thread_id", None),
+            "message_id": msg_id, "at": now})
+        try:
+            await store.write(key, observation)
+        except Exception:                          # noqa: BLE001 - observation is best effort
+            logger.debug("approval cards: could not record observed card", exc_info=True)
+
+    async def _approval_note_bot_ask(self, event: Any) -> None:
+        """A peer bot asking the admin for /approve gets the card link added in the topic."""
+        if not getattr(event, "author_is_bot", False):
+            return
+        if getattr(event, "self_task", False):
+            return
+        await self._approval_note_ask_text(
+            str(getattr(event, "text", "") or ""),
+            int(getattr(event, "chat_id", 0) or 0),
+            getattr(event, "thread_id", None),
+            int(getattr(event, "message_id", 0) or 0))
+
+    async def _approval_note_ask_text(self, text: str, chat_id: int,
+                                      thread_id: Optional[int],
+                                      message_id: int = 0) -> None:
+        """Add the card link for a bot's /approve ask, once per ask and card (#1091)."""
+        if not text or text.startswith("🔐 Approval card:"):
+            return
+        if "/approve" not in text \
+                and not re.search(r"(?i)\b(?:admin|approval|approve)\b", text):
+            return
+        project = self._project_for_refs(int(chat_id or 0), thread_id)
+        refs = pr_refs(text, project.repo if project is not None else "",
+                       topic_ids=self._known_topic_ids(int(chat_id or 0), thread_id))
+        if not refs:
+            return
+        sha_match = re.search(r"\b([0-9a-f]{7,40})\b", text)
+        asked_short = sha_match.group(1).lower() if sha_match else ""
+        me = K.norm(self.config.identity.alias)
+        seen_local = self.__dict__.setdefault("_approval_ask_seen", set())
+        for repo, number in refs:
+            if not self._approval_queue_ready(repo):
+                continue
+            record = self._approval_shared_get(repo, int(number))
+            if not isinstance(record, dict):
+                continue
+            entry = approval_queue_mod.current_entry(record)
+            request = approval_queue_mod.request_from_entry(entry)
+            if not approval_queue_mod.is_live(entry) or request is None:
+                continue
+            if asked_short:
+                head_l = str(request.head or "").lower()
+                if not (head_l.startswith(asked_short)
+                        or asked_short.startswith(head_l[:7])):
+                    continue
+            card = entry.get("card") or {}
+            if K.norm(card.get("owner") or "") != me:
+                continue
+            mid = card.get("message_id")
+            if not mid:
+                continue
+            chat = int(card.get("chat_id") or 0)
+            link = inbox_links.message_link(chat, card.get("thread_id"), int(mid))
+            if not link:
+                continue
+            seen = [int(x) for x in (card.get("asked_link_for") or [])
+                    if isinstance(x, int) and not isinstance(x, bool)]
+            local_key = (request.key, int(message_id) if message_id else
+                         abs(hash(text)) % (10 ** 12))
+            if message_id and message_id in seen:
+                continue
+            if not message_id and local_key in seen_local:
+                continue
+            try:
+                await self.send(f"🔐 Approval card: {link}",
+                                chat_id=int(chat_id or 0), thread_id=thread_id,
+                                notice=False, address_peers=False)
+            except Exception:                      # noqa: BLE001 - the card link is best effort
+                logger.warning("approval cards: could not add the card link", exc_info=True)
+                continue
+            if message_id:
+                seen.append(message_id)
+                card["asked_link_for"] = seen[-20:]
+                await self._approval_shared_save(record, now=self._approval_now(None))
+            else:
+                seen_local.add(local_key)
+
+    async def _approval_shared_sync_inbox(self, record: Dict[str, Any],
+                                          entry: Dict[str, Any],
+                                          request: approval_mod.Request, *,
+                                          now: float, verify: bool = False) -> None:
+        card = entry.get("card") or {}
+        if K.norm(card.get("owner") or "") != K.norm(self.config.identity.alias):
+            return
+        local = self._approval_cards.get(request.key)
+        if local is None:
+            return
+        try:
+            await self._sync_approval_inbox_link(local, verify=verify)
+        except Exception:                          # noqa: BLE001 - one link, not the beat
+            logger.warning("approval cards: could not sync the Admin inbox link",
+                           exc_info=True)
+
+    @staticmethod
+    def _approval_closed_refusal(entry: Any, request: approval_mod.Request,
+                                 reason: str = "") -> str:
+        from swarmly.telegram import approval_queue as aq
+        state = aq.entry_state(entry)
+        short = request.short
+        if state == aq.APPROVED:
+            return f"That commit is already approved (`{short}`)."
+        if state == aq.DISMISSED:
+            return (f"That approval card for `{short}` was dismissed by the admin; a "
+                    "fresh card posts only if the commit is pushed again.")
+        if state == aq.REPLACED:
+            moved = str((entry or {}).get("replaced_by") or "")[:7]
+            return (f"head moved to `{moved}`; a fresh card follows — press that one."
+                    if moved else
+                    "The head moved; a fresh card follows — press that one.")
+        closed = str((entry or {}).get("closed_reason") or reason or "").strip().lower()
+        if closed in ("merged", "closed"):
+            return f"That approval request is closed: the pull request is {closed}."
+        if "current coordinator" in closed:
+            return "That card was replaced by the current coordinator; use the current card."
+        if "new head" in closed or "no longer touches" in closed:
+            return "That approval request is closed: the head no longer needs approval."
+        return f"That approval card for `{short}` is closed."
+
+    @staticmethod
+    def _approval_closed_text(entry: Any, request: approval_mod.Request,
+                             reason: str = "") -> str:
+        from swarmly.telegram import approval_queue as aq
+        state = aq.entry_state(entry)
+        if state == aq.APPROVED:
+            return f"✅ {request.repo}#{request.number} at {request.short} is approved."
+        if state == aq.DISMISSED:
+            return (f"✖️ {request.repo}#{request.number} at {request.short} was dismissed "
+                    "by the admin.")
+        if state == aq.REPLACED:
+            moved = str((entry or {}).get("replaced_by") or "")[:7]
+            return (f"⚠️ Superseded — {request.repo}#{request.number}: the head moved to "
+                    f"{moved}. Press the fresh card.")
+        closed = str((entry or {}).get("closed_reason") or reason or "").strip().lower()
+        if closed in ("merged", "closed"):
+            return (f"✅ {request.repo}#{request.number} is {closed}; no approval is needed.")
+        return (f"⏹ {request.repo}#{request.number} at {request.short} is closed: "
+                f"{reason or closed or 'no approval is needed'}.")
+
+    async def _approval_close_local_card(self, card: approval_mod.Card, *,
+                                         reason: str, text: str, now: float,
+                                         remove: bool = False) -> None:
+        """Close one local card message (delete when possible, else compact edit)."""
+        self._clear_approval_pending(card)
+        self._cancel_approval_timer(card.key)
+        card.stale = True
+        card.extra["closed_reason"] = str(reason or "")
+        card.extra["closed_shared"] = True
+        card.extra["queued"] = False
+        done = bool(card.extra.get("closed_shared_done"))
+        if not done and self._is_admin_inbox(card.chat_id, card.thread_id):
+            if card.message_id is not None:
+                await self._retire_inbox_message(
+                    int(card.chat_id), card.message_id,
+                    "✅ Done." if str(reason or "").lower() in ("approved", "merged", "closed")
+                    else "⏹ Closed.")
+            card.message_id = None
+            done = True
+        elif not done:
+            bot = getattr(self, "bot", None)
+            chat = int(card.chat_id or 0)
+            mid = card.message_id
+            if remove and mid is not None and chat and bot is not None \
+                    and callable(getattr(bot, "delete_message", None)):
+                try:
+                    await bot.delete_message(chat_id=chat, message_id=int(mid))
+                    card.message_id = None
+                    done = True
+                except Exception as exc:           # noqa: BLE001 - fall back to an edit
+                    low = str(exc).lower()
+                    if "not found" in low or "message_id_invalid" in low:
+                        card.message_id = None
+                        done = True
+                    else:
+                        done = False
+            if not done and mid is not None:
+                status = await self._approval_shared_edit_card(card, text, [])
+                if status in ("ok", "gone"):
+                    if status == "gone":
+                        card.message_id = None
+                    done = True
+            elif not done and mid is None:
+                done = True
+        card.extra["closed_shared_done"] = done
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        try:
+            await self._sync_approval_inbox_link(card)
+        except Exception:                          # noqa: BLE001 - link sync is best effort
+            logger.warning("approval cards: could not retire the card's inbox link",
+                           exc_info=True)
+
+    async def _approval_shared_close_entry_card(self, record: Dict[str, Any], head: str,
+                                                entry: Dict[str, Any], *, now: float,
+                                                reason: str = "") -> None:
+        from swarmly.telegram import approval_queue as aq
+        card = entry.get("card")
+        if not isinstance(card, dict):
+            card = approval_queue_mod.blank_card()
+            entry["card"] = card
+        request = approval_queue_mod.request_from_entry(entry)
+        state = aq.entry_state(entry)
+        me = K.norm(self.config.identity.alias)
+        owner = K.norm(card.get("owner") or "")
+        key = request.key if request is not None else ""
+        if owner == me and request is not None:
+            local = self._approval_cards.get(key)
+            if local is None and card.get("message_id") is not None:
+                local = approval_mod.Card(
+                    request=request, chat_id=int(card.get("chat_id") or 0),
+                    thread_id=card.get("thread_id"),
+                    message_id=int(card["message_id"]),
+                    posted_at=float(card.get("posted_at") or 0.0), extra={})
+                self._approval_cards[key] = local
+            if local is not None:
+                already_decided = bool(local.extra.get("approved_at") or local.dismissed)
+                if not already_decided:
+                    await self._approval_close_local_card(
+                        local, reason=self._approval_closed_refusal(entry, request, reason),
+                        now=now, text=self._approval_closed_text(entry, request, reason),
+                        remove=state != aq.APPROVED)
+                else:
+                    local.stale = True
+                    local.extra["closed_reason"] = self._approval_closed_refusal(
+                        entry, request, reason)
+                    local.extra["closed_shared"] = True
+                    local.extra["closed_shared_done"] = True
+                    self._save_approval_cards()
+                    try:
+                        await self._sync_approval_inbox_link(local)
+                    except Exception:              # noqa: BLE001
+                        pass
+            card["closed"] = True
+            card["closed_at"] = float(now)
+            card["pending"] = ""
+            entry["card"] = card
+            await self._approval_shared_save(record, now=now)
+        else:
+            card["closed"] = True
+            card["closed_at"] = float(now)
+            card["pending"] = ""
+            entry["card"] = card
+            await self._approval_shared_save(record, now=now)
+        if key:
+            action = inbox_links.approval_action(key)
+            if action in self._inbox_links:
+                await self._retire_inbox_link(action, "✅ Done.")
+
+    async def _approval_shared_finish_entry(self, record: Dict[str, Any], head: str,
+                                            now: float, *, reason: str = "",
+                                            entry: Optional[Dict[str, Any]] = None
+                                            ) -> None:
+        entry = entry if entry is not None else approval_queue_mod.entry_for(record, head)
+        if not isinstance(entry, dict):
+            return
+        await self._approval_shared_close_entry_card(
+            record, head, entry, now=now, reason=reason)
+        request = approval_queue_mod.request_from_entry(entry)
+        if request is not None:
+            action = inbox_links.approval_action(request.key)
+            if action in self._inbox_links:
+                await self._retire_inbox_link(action, "✅ Done.")
+
+    async def _approval_shared_close_record(self, record: Dict[str, Any], reason: str,
+                                            *, now: float) -> None:
+        from swarmly.telegram import approval_queue as aq
+        if not isinstance(record, dict):
+            return
+        repo = str(record.get("repo") or "")
+        number = int(record.get("number") or 0)
+        head = str(record.get("head") or "")
+        entry = approval_queue_mod.current_entry(record)
+        record["state"] = aq.CLOSED
+        record["closed_reason"] = str(reason or "closed")
+        record["closed_at"] = float(now)
+        record["updated_at"] = float(now)
+        if isinstance(entry, dict):
+            if aq.is_live(entry) or not aq.entry_state(entry):
+                aq.set_state(entry, aq.CLOSED, now, reason=reason)
+            saved = await self._approval_shared_save(record, now=now)
+            if saved:
+                await self._approval_shared_finish_entry(
+                    record, head, now, entry=entry, reason=reason)
+            await self._approval_close_owed_for(
+                repo, number, record, now=now, reason=reason, entry=entry)
+        else:
+            await self._approval_shared_save(record, now=now)
+
+    def _approval_owed_row(self, record: Dict[str, Any], entry: Dict[str, Any],
+                           request: approval_mod.Request, *, now: float,
+                           state: str = "open", reason: str = ""):
+        from swarmly.telegram import owed as owed_mod
+        from swarmly.telegram.owed import Row
+        from swarmly.telegram import approval_queue as aq
+        card = entry.get("card") or {}
+        topic = ""
+        try:
+            chat = card.get("chat_id")
+            thread = card.get("thread_id")
+            if chat and thread is not None:
+                topic = self._topic_token(int(chat), int(thread))
+        except Exception:                          # noqa: BLE001 - no topic, row still saves
+            topic = ""
+        owes = f"approval of {request.repo}#{int(request.number)} ({request.short})"
+        if state == "open":
+            if aq.entry_state(entry) == aq.READY:
+                owes += " — ready for your approval"
+            elif str(entry.get("wait_reason") or "").strip():
+                owes += f" — waiting: {str(entry.get('wait_reason'))[:60]}"
+        row = Row(kind="admin", item=f"#{int(request.number)}", debtor=owed_mod.ADMIN,
+                  owes=owes, head=str(request.head).lower(),
+                  repo=str(request.repo).lower(), topic=topic, key_extra="approval",
+                  opened_by=f"approval card request repo={str(request.repo).lower()}",
+                  created_at=float(entry.get("created_at") or now),
+                  updated_at=float(now))
+        if state != "open":
+            row.state = owed_mod.CLOSED
+            row.closed_by = str(reason or state)
+            row.updated_at = float(now)
+        return row
+
+    @staticmethod
+    def _approval_row_matches(row: Any, repo: str, number: int) -> bool:
+        from swarmly.telegram.owed import item_of
+        from swarmly.telegram.wait_line import row_repo
+        if item_of(getattr(row, "item", "")) != f"#{int(number)}":
+            return False
+        recorded = str(getattr(row, "repo", "") or "").strip().lower()
+        if not recorded:
+            recorded = str(row_repo(row) or "").strip().lower()
+        if not recorded:
+            return True
+        return recorded == str(repo or "").strip().lower()
+
+    @staticmethod
+    def _approval_row_is_about_approval(row: Any) -> bool:
+        from swarmly.telegram.owed import is_approval_wait
+        if is_approval_wait(row):
+            return True
+        if str(getattr(row, "debtor", "") or "").strip().lower() != "admin":
+            return False
+        text = (f"{getattr(row, 'owes', '') or ''} {getattr(row, 'opened_by', '') or ''} "
+                f"{getattr(row, 'item', '') or ''}").lower()
+        if "approv" in text:
+            return True
+        return str(getattr(row, "kind", "") or "").strip().lower() == "merge"
+
+    def _approval_owed_open(self, record: Dict[str, Any], entry: Dict[str, Any],
+                            request: approval_mod.Request, *, now: float,
+                            reopen: bool = False) -> None:
+        from swarmly.telegram import owed as owed_mod
+        store = self.owed_store()
+        owned = self._approval_owed_row(record, entry, request, now=now)
+        if reopen:
+            owned.created_at = float(now)
+        changed = [owned]
+        try:
+            rows = store.load(include_gone=True)
+        except Exception:                          # noqa: BLE001 - cannot link old rows
+            rows = []
+        for row in rows:
+            if not row.is_open or row.id == owned.id:
+                continue
+            if str(row.kind) not in ("admin", "merge"):
+                continue
+            if str(row.debtor or "").strip().lower() != owed_mod.ADMIN:
+                continue
+            if not self._approval_row_matches(row, request.repo, int(request.number)):
+                continue
+            if not self._approval_row_is_about_approval(row):
+                continue
+            row.state = owed_mod.CLOSED
+            row.closed_by = "linked to the approval card"
+            row.updated_at = float(now)
+            changed.append(row)
+        try:
+            store.save_all(changed)
+        except Exception:                          # noqa: BLE001 - card still works
+            logger.warning("approval cards: could not save the owned owed row",
+                           exc_info=True)
+
+    async def _approval_close_owed_for(self, repo: str, number: int, record: Dict[str, Any],
+                                 *, now: float, reason: str,
+                                 entry: Optional[Dict[str, Any]] = None) -> None:
+        from swarmly.telegram import owed as owed_mod
+        if not str(repo or "").strip() or int(number or 0) <= 0:
+            return
+        store = self.owed_store()
+        try:
+            rows = store.load(include_gone=True)
+        except Exception:                          # noqa: BLE001 - nothing to close
+            rows = []
+        changed = []
+        owned_id = ""
+        target = entry if entry is not None else (
+            approval_queue_mod.current_entry(record) if isinstance(record, dict) else None)
+        if isinstance(target, dict):
+            request = approval_queue_mod.request_from_entry(target)
+            if request is not None and int(request.number or 0) > 0:
+                owned = self._approval_owed_row(
+                    record or {}, target, request, now=now, state="closed", reason=reason)
+                owned_id = owned.id
+                changed.append(owned)
+        for row in rows:
+            if not row.is_open or row.id == owned_id:
+                continue
+            if str(row.kind) not in ("admin", "merge"):
+                continue
+            if str(row.debtor or "").strip().lower() != owed_mod.ADMIN:
+                continue
+            if not self._approval_row_matches(row, repo, int(number)):
+                continue
+            if not self._approval_row_is_about_approval(row):
+                continue
+            row.state = owed_mod.CLOSED
+            row.closed_by = str(reason or "approval decided")
+            row.updated_at = float(now)
+            changed.append(row)
+        if changed:
+            try:
+                store.save_all(changed)
+            except Exception:                      # noqa: BLE001 - best effort
+                logger.warning("approval cards: could not close the owed row", exc_info=True)
+
+    def _approval_request_live_for(self, repo: Any, item: Any) -> bool:
+        """Whether an open shared approval request covers *repo* and item *item*."""
+        from swarmly.telegram.owed import item_of
+        label = item_of(item)
+        if not label:
+            return False
+        try:
+            number = int(label.lstrip("#"))
+        except (TypeError, ValueError):
+            return False
+        if not self._approval_queue_ready(repo):
+            return False
+        record = self._approval_shared_get(str(repo), number)
+        if not isinstance(record, dict):
+            return False
+        entry = approval_queue_mod.current_entry(record)
+        request = approval_queue_mod.request_from_entry(entry)
+        if request is None or not approval_queue_mod.is_live(entry):
+            return False
+        return str(request.repo).strip().lower() == str(repo).strip().lower()
+
+    def _approval_request_link(self, repo: Any, number: Any) -> Tuple[bool, str]:
+        """``(live, link)`` for an open shared approval request of *repo*#*number*."""
+        try:
+            number_i = int(number)
+        except (TypeError, ValueError):
+            return False, ""
+        if number_i <= 0 or not self._approval_queue_ready(repo):
+            return False, ""
+        record = self._approval_shared_get(str(repo), number_i)
+        if not isinstance(record, dict):
+            return False, ""
+        entry = approval_queue_mod.current_entry(record)
+        if not approval_queue_mod.is_live(entry):
+            return False, ""
+        card = entry.get("card") or {}
+        mid = card.get("message_id")
+        if mid and card.get("chat_id"):
+            return True, inbox_links.message_link(
+                int(card.get("chat_id") or 0), card.get("thread_id"), int(mid))
+        return True, ""
+
+    async def _approval_shared_reconcile_local(self, *, now: Optional[float] = None) -> None:
+        """Close local cards a shared request replaced, decided, or gave to another bot."""
+        await self._approval_shared_refresh()
+        moment = self._approval_now(now)
+        me = K.norm(self.config.identity.alias)
+        for key, card in list((self._approval_cards or {}).items()):
+            request = getattr(card, "request", None)
+            if request is None or request.kind == approval_mod.RELEASE_KIND:
+                continue
+            if not request.number or not request.repo:
+                continue
+            if not self._approval_queue_ready(request.repo):
+                continue
+            if card.extra.get("closed_shared"):
+                if not card.extra.get("closed_shared_done"):
+                    entry = approval_queue_mod.entry_for(
+                        self._approval_shared_get(request.repo, int(request.number)),
+                        request.head)
+                    await self._approval_close_local_card(
+                        card, reason=str(card.extra.get("closed_reason") or ""), now=moment,
+                        text=self._approval_closed_text(
+                            entry, request, str(card.extra.get("closed_reason") or "")),
+                        remove=True)
+                continue
+            record = self._approval_shared_get(request.repo, int(request.number))
+            entry = (approval_queue_mod.entry_for(record, request.head)
+                     if isinstance(record, dict) else None)
+            state = approval_queue_mod.entry_state(entry)
+            refusal = ""
+            reason = ""
+            if entry is not None:
+                if state == approval_queue_mod.APPROVED:
+                    refusal = self._approval_closed_refusal(entry, request)
+                    reason = refusal
+                elif state == approval_queue_mod.DISMISSED:
+                    refusal = self._approval_closed_refusal(entry, request)
+                    reason = refusal
+                elif state == approval_queue_mod.REPLACED:
+                    refusal = self._approval_closed_refusal(entry, request)
+                    reason = refusal
+                elif state == approval_queue_mod.CLOSED:
+                    refusal = self._approval_closed_refusal(entry, request)
+                    reason = refusal
+                    if "merged" in reason.lower() or "closed" in reason.lower():
+                        pass
+                else:
+                    card_owner = K.norm((entry.get("card") or {}).get("owner") or "")
+                    rec_head = str((record or {}).get("head") or "")
+                    if rec_head and str(request.head).lower() != rec_head.lower():
+                        moved = rec_head[:7]
+                        refusal = (f"head moved to `{moved}`; a fresh card follows — "
+                                   "press that one.")
+                        reason = refusal
+                    elif card_owner and card_owner != me:
+                        refusal = ("That card was replaced by the current coordinator; "
+                                   "use the current card.")
+                        reason = refusal
+                    else:
+                        emid = (entry.get("card") or {}).get("message_id")
+                        if emid and card.message_id and int(emid) != int(card.message_id):
+                            refusal = ("That card was replaced; use the current approval "
+                                       "card.")
+                            reason = refusal
+            elif self._approval_recorded(request.repo, int(request.number), request.head) \
+                    and not card.extra.get("approved_at"):
+                refusal = self._approval_closed_refusal(
+                    {"state": approval_queue_mod.APPROVED}, request)
+                reason = refusal
+            if not refusal:
+                continue
+            await self._approval_close_local_card(
+                card, reason=reason, now=moment,
+                text=self._approval_closed_text(
+                    entry or {"state": approval_queue_mod.APPROVED
+                              if "approved" in refusal.lower() else approval_queue_mod.CLOSED,
+                              "closed_reason": reason},
+                    request, reason),
+                remove=True)
+
+    async def _approval_shared_tick_records(self, *, now: Optional[float] = None) -> int:
+        """Refresh every live shared request this bot owns as coordinator (#1091)."""
+        moment = self._approval_now(now)
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return 0
+        try:
+            if not self.is_coordinator():
+                return 0
+        except Exception:                          # noqa: BLE001 - no coordinator, no writes
+            return 0
+        await self._approval_shared_refresh()
+        try:
+            keys = list(store.keys(K.APPROVAL_REQUEST_PREFIX))
+        except Exception:                          # noqa: BLE001 - retried next beat
+            return 0
+        acted = 0
+        for key in keys:
+            parsed = K.approval_request_of(key)
+            if parsed is None:
+                continue
+            repo, number = parsed
+            if not self._approval_queue_ready(repo):
+                continue
+            record = self._approval_shared_get(repo, number)
+            if not isinstance(record, dict):
+                continue
+            entry = approval_queue_mod.current_entry(record)
+            if not approval_queue_mod.is_live(entry):
+                continue
+            async with self._approval_queue_lock:
+                fresh = self._approval_shared_get(repo, number)
+                current = approval_queue_mod.current_entry(fresh) if fresh else None
+                if not approval_queue_mod.is_live(current):
+                    continue
+                result = await self._approval_shared_check_pr_locked(
+                    repo, number, now=moment,
+                    fallback_request=approval_queue_mod.request_from_entry(current))
+                if result is not None:
+                    acted += 1
+        return acted
+
+    async def _approval_shared_mark_decided(self, card: approval_mod.Card, state: str,
+                                            *, by: Any = "", at: str = "",
+                                            reason: str = "") -> None:
+        """Update the shared request after a card was approved or dismissed (#1091)."""
+        from swarmly.telegram import approval_queue as aq
+        request = getattr(card, "request", None)
+        if request is None or request.kind == approval_mod.RELEASE_KIND:
+            return
+        if not request.number or not request.repo:
+            return
+        if not self._approval_queue_ready(request.repo):
+            return
+        now = self._approval_now(None)
+        async with self._approval_queue_lock:
+            record = self._approval_shared_get(request.repo, int(request.number))
+            if not isinstance(record, dict):
+                card.extra.setdefault("shared_request", {
+                    "repo": request.repo, "number": int(request.number),
+                    "head": request.head})
+                return
+            entry = approval_queue_mod.entry_for(record, request.head)
+            if not isinstance(entry, dict):
+                return
+            aq.set_state(entry, state, now, reason=reason or state,
+                         approved_at=str(at or ""),
+                         approved_by=by if by not in ("", None) else "")
+            record["state"] = state if state in (aq.APPROVED, aq.DISMISSED) else aq.CLOSED
+            record["closed_reason"] = reason or state
+            record["updated_at"] = now
+            if not await self._approval_shared_save(record, now=now):
+                return
+            await self._approval_shared_finish_entry(
+                record, request.head, now, entry=entry, reason=reason or state)
+            await self._approval_close_owed_for(
+                request.repo, int(request.number), record, now=now,
+                reason=reason or state, entry=entry)
+
+    async def _approval_shared_typed_approval(self, repo: str, number: int,
+                                              sha: str) -> None:
+        """A typed /approve closes the shared request for the head it names (#1091)."""
+        from swarmly.telegram import approval_queue as aq
+        if not self._approval_queue_ready(repo):
+            return
+        now = self._approval_now(None)
+        async with self._approval_queue_lock:
+            record = self._approval_shared_get(repo, int(number))
+            if not isinstance(record, dict):
+                return
+            wanted = str(sha or "").strip().lower()
+            entry = None
+            entry_head = ""
+            for head, candidate in (record.get("requests") or {}).items():
+                head_l = str(head).lower()
+                if wanted and (head_l.startswith(wanted) or wanted.startswith(head_l)):
+                    entry, entry_head = candidate, head
+                    break
+            if entry is None:
+                entry = approval_queue_mod.current_entry(record)
+                entry_head = str(record.get("head") or "")
+            if not isinstance(entry, dict) or not approval_queue_mod.is_live(entry):
+                return
+            request = approval_queue_mod.request_from_entry(entry)
+            if request is None:
+                return
+            if wanted and not (str(request.head).lower().startswith(wanted)
+                               or wanted.startswith(str(request.head).lower())):
+                return
+            aq.set_state(entry, aq.APPROVED, now, reason="approved",
+                         approved_by="admin")
+            record["state"] = aq.APPROVED
+            record["closed_reason"] = "approved"
+            record["updated_at"] = now
+            if not await self._approval_shared_save(record, now=now):
+                return
+            await self._approval_shared_finish_entry(
+                record, entry_head, now, entry=entry, reason="approved")
+            await self._approval_close_owed_for(
+                repo, int(number), record, now=now, reason="approved", entry=entry)
+
+    async def _approval_shared_reopen_card(self, card: approval_mod.Card) -> None:
+        """A revoked approval puts the shared request back to waiting/ready (#1091)."""
+        from swarmly.telegram import approval_queue as aq
+        request = getattr(card, "request", None)
+        if request is None or not request.number or not request.repo:
+            return
+        if not self._approval_queue_ready(request.repo):
+            return
+        now = self._approval_now(None)
+        async with self._approval_queue_lock:
+            record = self._approval_shared_get(request.repo, int(request.number))
+            if not isinstance(record, dict):
+                return
+            entry = approval_queue_mod.entry_for(record, request.head)
+            if not isinstance(entry, dict):
+                return
+            if approval_queue_mod.entry_state(entry) != aq.APPROVED:
+                return
+            new_state = (aq.READY if not (entry.get("missing") or [])
+                         else aq.WAITING)
+            aq.set_state(entry, new_state, now, reason="")
+            entry["approved_at"] = ""
+            entry["approved_by"] = ""
+            entry["closed_reason"] = ""
+            card_slot = entry.get("card") or {}
+            card_slot["closed"] = False
+            card_slot["closed_at"] = 0.0
+            if card_slot.get("message_id"):
+                card_slot["pending"] = ""
+            card_slot["ready_card"] = False
+            card_slot["ready_at"] = 0.0
+            entry["card"] = card_slot
+            record["state"] = new_state
+            record["closed_reason"] = ""
+            record["updated_at"] = now
+            if await self._approval_shared_save(record, now=now):
+                self._approval_owed_open(record, entry, request, now=now, reopen=True)
+            card.extra["shared_state"] = new_state
+            card.extra["shared_ready"] = new_state == aq.READY
+            self._save_approval_cards()
+
     def _approval_cards_path(self) -> Optional[Path]:
         return _state_file(self.config, "approval-cards")
 
@@ -23085,6 +24835,10 @@ class AgentChannel:
                      if str(p).strip()]
         if not repo or number <= 0 or not protected:
             return None
+        if self._approval_queue_ready(repo):
+            return await self._approval_shared_check_pr(
+                repo, number, view=view, place=place, asked_by=asked_by,
+                now=now, client=client)
         moment = self._clock() if now is None else float(now)
         meta = self._approval_pr_meta(view)
         view_fresh = bool(view is not None and meta.get("head") and meta.get("files") is not None)
@@ -23155,11 +24909,13 @@ class AgentChannel:
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
     async def _approvals_tick(self, *, now: Optional[float] = None) -> int:
-        """Turn every protected-push report on the drift ledger into one live card.
+        """Turn every protected-push report and shared request on the beat into one live card.
 
         The report is already durable (the guard wrote the inbox); this only reads it, so a
         beat that misses a card leaves the row for the next one. A card per bound commit, the
-        same commit edits in place, any other commit marks the old card stale (#674).
+        same commit edits in place, any other commit marks the old card stale (#674). With
+        the shared queue on (#1091), live requests refresh from GitHub, queued cards retry
+        with growing pauses, and old copies close.
         """
         moment = self.presence_clock() if now is None else float(now)
         await self._migrate_legacy_approval_cards()
@@ -23167,6 +24923,10 @@ class AgentChannel:
             self.drift.fold_inbox()
         except Exception:                          # noqa: BLE001 - the rows are already saved
             logger.debug("approval cards: the drift inbox did not fold", exc_info=True)
+        try:
+            await self._approval_shared_reconcile_local(now=now)
+        except Exception:                          # noqa: BLE001 - one local copy, not the beat
+            logger.warning("approval cards: local card reconcile failed", exc_info=True)
         for pruned in self._prune_approval_cards():
             await self._sync_approval_inbox_link(pruned)
         posted = 0
@@ -23181,6 +24941,20 @@ class AgentChannel:
             try:
                 request = await self._approval_request_from(row.data, now=moment)
                 if request is None:
+                    continue
+                if request.kind != approval_mod.RELEASE_KIND \
+                        and request.number and request.repo \
+                        and self._approval_shared_request_current(
+                            request.repo, request.number, request.head):
+                    continue                       # the shared tick refreshes this request
+                if request.kind != approval_mod.RELEASE_KIND \
+                        and request.number and request.repo \
+                        and self._approval_queue_ready(request.repo):
+                    shared_card = await self._approval_shared_check_pr(
+                        request.repo, request.number, now=now or moment,
+                        asked_by=request.asked_by, fallback_request=request)
+                    if shared_card is not None:
+                        posted += 1
                     continue
                 if request.kind != approval_mod.RELEASE_KIND \
                         and request.number and request.repo \
@@ -23215,10 +24989,22 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - one row, not the beat
                 logger.warning("approval cards: could not post for %r", row.data,
                                exc_info=True)
+        try:
+            posted += await self._approval_shared_tick_records(now=now)
+        except Exception:                          # noqa: BLE001 - shared refresh is best effort
+            logger.warning("approval cards: shared request tick failed", exc_info=True)
         # #1025: a one-tap approval whose Undo window ended is recorded now, after any new
         # head report above has had its chance to mark the old card stale and cancel it.
         await self._apply_due_approvals(now=moment)
         return posted
+
+    def _approval_shared_request_current(self, repo: str, number: int, head: str) -> bool:
+        """Whether the shared record already holds a live request for this exact head."""
+        record = self._approval_shared_get(repo, int(number))
+        if not isinstance(record, dict):
+            return False
+        entry = approval_queue_mod.entry_for(record, str(head or ""))
+        return approval_queue_mod.is_live(entry)
 
     async def _migrate_legacy_approval_cards(self) -> None:
         """#1025 upgrade: old two-tap cards go back to open; their Tap again notes are removed.
@@ -23661,16 +25447,26 @@ class AgentChannel:
         if message_id is not None:
             card.message_id = int(message_id)
 
-    async def _send_approval_fallback(self, card: approval_mod.Card) -> None:
+    def _approval_render_card_text(self, card: approval_mod.Card) -> str:
+        """The card's body including shared readiness detail when it has any (#1091)."""
+        extra = card.extra if isinstance(card.extra, dict) else {}
+        try:
+            return approval_mod.render(
+                card.request, missing=extra.get("shared_missing"),
+                ready=bool(extra.get("shared_ready")))
+        except TypeError:                          # an older render without readiness
+            return approval_mod.render(card.request)
+
+    async def _send_approval_fallback(self, card: approval_mod.Card) -> bool:
         """#674 criterion 6: no button means the literal `/approve` line, said out loud."""
         line = approval_mod.fallback_line(card.request)
         card.extra["fallback"] = True
         if getattr(card.request, "conflict", False):
-            text = (approval_mod.render(card.request)
+            text = (self._approval_render_card_text(card)
                     + "\n\n⚠️ The card could not be delivered with buttons; no approval is "
                       "needed for a conflicting head.")
         else:
-            text = (approval_mod.render(card.request)
+            text = (self._approval_render_card_text(card)
                     + "\n\n⚠️ The Approve button could not be delivered. To approve without "
                       "it, paste:\n" + f"`{line}`")
         try:
@@ -23680,6 +25476,8 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - the report is not a turn
             logger.warning("approval cards: the fallback line for %s did not go out",
                            card.request.binding, exc_info=True)
+            return False
+        return True
 
     async def _edit_approval_card(self, card: approval_mod.Card, text: str,
                                   rows: List[List[Dict[str, Any]]]) -> bool:
@@ -23740,9 +25538,15 @@ class AgentChannel:
                 card.extra.pop(field_name, None)
             self._clear_approval_pending(card)
             changed = True
+            if card.extra.get("shared_request"):
+                await self._approval_shared_reopen_card(card)
+                card.stale = False
+                card.extra.pop("closed_reason", None)
+                card.extra.pop("closed_shared", None)
+                card.extra.pop("closed_shared_done", None)
             if not card.stale and not getattr(card, "dismissed", False):
                 await self._edit_approval_card(
-                    card, approval_mod.render(card.request),
+                    card, self._approval_render_card_text(card),
                     self._approval_keyboard(card, pending=False))
             self._sync_approval_confirm(card)
         if changed:
@@ -23756,7 +25560,33 @@ class AgentChannel:
         if card is None:
             return ("That approval card is no longer live. Ask the bot that posted it for a "
                     "fresh card (the head may have moved).")
+        request = card.request
+        if request.kind != approval_mod.RELEASE_KIND and request.number \
+                and request.repo and self._approval_queue_ready(request.repo):
+            if self._approval_recorded(request.repo, int(request.number),
+                                       request.head):
+                return f"That commit is already approved (`{request.short}`)."
+            record = self._approval_shared_get(request.repo, int(request.number))
+            entry = (approval_queue_mod.entry_for(record, request.head)
+                     if isinstance(record, dict) else None)
+            if entry is not None:
+                state = approval_queue_mod.entry_state(entry)
+                if state in (approval_queue_mod.APPROVED,
+                             approval_queue_mod.DISMISSED,
+                             approval_queue_mod.REPLACED,
+                             approval_queue_mod.CLOSED):
+                    return self._approval_closed_refusal(entry, request)
+                card_owner = K.norm((entry.get("card") or {}).get("owner") or "")
+                me = K.norm(self.config.identity.alias)
+                if card_owner and card_owner != me:
+                    return ("That card was replaced by the current coordinator; use the "
+                            "current card.")
+                emid = (entry.get("card") or {}).get("message_id")
+                if emid and card.message_id and int(emid) != int(card.message_id):
+                    return "That card was replaced; use the current approval card."
         if card.stale:
+            if card.extra.get("closed_reason") and card.extra.get("closed_shared"):
+                return str(card.extra.get("closed_reason"))
             moved = str(card.extra.get("moved_to") or "")[:7]
             return (f"head moved to `{moved}`; a fresh card follows — press that one."
                     if moved else
@@ -24028,6 +25858,9 @@ class AgentChannel:
         self._sync_approval_confirm(card)
         self._save_approval_cards()
         await self._sync_approval_inbox_link(card)
+        await self._approval_shared_mark_decided(
+            card, approval_queue_mod.DISMISSED, by=presser,
+            reason="dismissed by the admin")
         logger.info("approval: dismissed %s by %s", card.request.binding,
                     presser or "unknown")
         return (f"✖️ Dismissed {approval_mod.summary(card.request)}. "
@@ -24184,6 +26017,9 @@ class AgentChannel:
                                                self._approval_keyboard(card, approved=True))
                 self._save_approval_cards()
                 await self._sync_approval_inbox_link(card)
+        await self._approval_shared_mark_decided(
+            card, approval_queue_mod.APPROVED, by=presser,
+            at=str(entry.get("approved_at") or ""), reason="approved")
         reply = f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
         if warning:
             reply += f"\n⚠️ {warning}"
@@ -24258,6 +26094,8 @@ class AgentChannel:
             if request.kind == approval_mod.RELEASE_KIND or not request.number \
                     or not request.repo:
                 continue
+            if card.extra.get("shared_request"):
+                continue            # #1091: the shared request owns its card's closure
             state = self._approval_pr_state(request.repo, request.number, states)
             if state in ("merged", "closed"):
                 card.stale = True
@@ -24278,7 +26116,8 @@ class AgentChannel:
         """Every card still awaiting a press, with its short head and age (#674 criterion 7)."""
         lines: List[str] = []
         waiting = [card for card in self._approval_cards.values()
-                   if not card.extra.get("approved_at")]
+                   if not card.extra.get("approved_at")
+                   and not card.extra.get("closed_shared")]
         for card in sorted(waiting, key=lambda item: item.posted_at):
             request = card.request
             where = (f"{request.repo}#{request.number}" if request.number
@@ -24751,6 +26590,10 @@ class AgentChannel:
             self._sync_approval_confirm(card)
             self._save_approval_cards()
             await self._sync_approval_inbox_link(card)
+            await self._approval_shared_mark_decided(
+                card, approval_queue_mod.APPROVED, by="admin", at=stamp,
+                reason="approved")
+        await self._approval_shared_typed_approval(repo, int(number), sha)
 
     def _wake_for_approval(self, event: ChannelEvent, repo: str, number: int, sha: str) -> None:
         """Start the coordinator's turn for a recorded admin approval (#691).
@@ -25448,6 +27291,8 @@ class AgentChannel:
                 "monitoring": True,
                 # #1095: PR placement / ROUTE moves default on for a new project.
                 "home_placement": True,
+                # #1091: the shared approval request queue defaults on for a new project.
+                "approval_queue": True,
                 "home_topic": None,
                 # The folder's *name*: each bot keeps its own checkout under its own root
                 # (admin, 17 Dec). An absolute path is one host's and no other bot's.
@@ -26915,6 +28760,67 @@ class AgentChannel:
                 ref=self._alias_ref()), line))
         return reply
 
+    async def _project_approval_queue(self, call: _ProjectCall) -> str:
+        """``/project approval-queue <key> on|off``: the shared approval queue (#1091)."""
+        event, args, store = call.event, call.args, call.store
+        from swarmly.state.records import now_iso
+        usage = "Usage: /project approval-queue <key> on|off"
+        if len(args) not in (2, 3):
+            return usage
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            record = None
+            try:
+                record = store.read(K.project(pkey)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                record = None
+            project = (self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if record is None and project is None:
+                return f"Unknown project '{pkey}'."
+            source = record if isinstance(record, dict) else project
+            state = "on" if project_approval_queue(source) else "off"
+            return f"Approval queue for '{pkey}' is {state}."
+        state = str(args[2] or "").strip().lower()
+        if state not in ("on", "off"):
+            return usage
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                project = (self.effective_projects().get(pkey)
+                           or self.config.projects.get(pkey))
+                if project is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_approval_queue(base)
+            if was == want:
+                return False, None, (
+                    f"Approval queue for '{pkey}' is already {state}.")
+            base["approval_queue"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Approval queue for '{pkey}' is now {state}."
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.approval_queue", pkey, author, time.time(),
+                done=True, value=state)
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
 
     def _home_placement_payload(self, pkey: str, current: Optional[Dict[str, Any]],
                                 want: bool, *,
@@ -27291,6 +29197,51 @@ class AgentChannel:
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, f"Placement guard for '{pkey}' is now {state}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def _project_approval_queue_set(self, target: str, value: str) -> str:
+        """Set one project's shared approval queue on/off from the dashboard CONTROL (#1091)."""
+        key = str(target or "").strip().lstrip("@")
+        state = str(value or "").strip().lower()
+        usage = "Usage: /project approval-queue <key> on|off"
+        if state not in ("on", "off") or not key:
+            return usage
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_approval_queue(base)
+            if was == want:
+                return False, None, (
+                    f"Approval queue for '{pkey}' is already {state}.")
+            base["approval_queue"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Approval queue for '{pkey}' is now {state}."
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply
@@ -28658,8 +30609,14 @@ class AgentChannel:
                         message_id=int(rec["message_id"]),
                         text=self.format_outgoing(body),
                         disable_web_page_preview=True)
-                except Exception:                  # noqa: BLE001 - the link text still stands
-                    pass
+                except Exception as exc:           # noqa: BLE001 - deleted link is re-posted
+                    low = str(exc).lower()
+                    if "not found" in low or "message_id_invalid" in low:
+                        self._inbox_links.pop(action, None)
+                        self._save_inbox_links()
+                        return await self._put_inbox_link(
+                            action, body, target_chat=target_chat,
+                            target_thread=target_thread, target_message=target_message)
             self._save_inbox_links()
         return rec.get("message_id")
 
@@ -28879,8 +30836,30 @@ class AgentChannel:
                                    target_thread=card.thread_id,
                                    target_message=card.message_id)
 
+    async def _inbox_link_alive(self, rec: Mapping[str, Any]) -> bool:
+        """Whether an inbox link message still exists (detects an admin's manual deletion)."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not callable(getattr(bot, "edit_message_text", None)):
+            return True
+        try:
+            await self._paced_bot_call(
+                bot.edit_message_text,
+                chat_id=int(rec.get("inbox_chat_id") or 0),
+                message_id=int(rec.get("message_id") or 0),
+                text=self.format_outgoing(str(rec.get("text") or "")),
+                disable_web_page_preview=True)
+            return True
+        except Exception as exc:                   # noqa: BLE001 - probe result below
+            low = str(exc).lower()
+            if "not modified" in low:
+                return True
+            if "not found" in low or "message_id_invalid" in low:
+                return False
+            return True
+
     async def _sync_approval_inbox_link(self, card: approval_mod.Card, *,
-                                        check_github: bool = False) -> None:
+                                        check_github: bool = False,
+                                        verify: bool = False) -> None:
         """Ensure one approval card has one inbox link while it can still be acted on."""
         if self._admin_inbox_topic() is None \
                 or not self.config.identity.home_channel_id:
@@ -28893,8 +30872,15 @@ class AgentChannel:
         if card.request.kind == approval_mod.RELEASE_KIND:
             await self._retire_inbox_link(action, "✅ Done.")
             return
+        shared = bool(card.extra.get("shared_request"))
+        if shared and (card.extra.get("queued") or not card.message_id):
+            # A card counts as posted only with a message id (#1091): no link until then.
+            if action in self._inbox_links:
+                await self._retire_inbox_link(action, "⏳ Waiting for the card.")
+            return
         live = self._approval_card_live(card)
-        if live and check_github and card.request.number and card.request.repo:
+        if live and check_github and not shared \
+                and card.request.number and card.request.repo:
             try:
                 state = self._approval_pr_state(card.request.repo, card.request.number)
             except Exception:                      # noqa: BLE001
@@ -28920,11 +30906,19 @@ class AgentChannel:
         project = self._project_of_repo(card.request.repo)
         project_key = (str(getattr(project, "key", "") or "")
                        if project is not None and project_placement_guard(project) else "")
-        text = inbox_links.approval_action_text(card.request, url, project=project_key)
+        state_word = str(card.extra.get("shared_state") or "") if shared else ""
+        text = inbox_links.approval_action_text(
+            card.request, url, project=project_key, state=state_word)
+        if verify and action in self._inbox_links:
+            rec = self._inbox_links.get(action)
+            if isinstance(rec, dict) and not rec.get("done") \
+                    and not rec.get("delete_pending"):
+                if not await self._inbox_link_alive(rec):
+                    self._inbox_links.pop(action, None)
+                    self._save_inbox_links()
         await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
                                    target_thread=card.thread_id,
                                    target_message=card.message_id)
-
     async def _retire_inbox_message(
         self, chat_id: int, message_id: Optional[int], collapsed_text: str, *,
         pointer_chat_id: Optional[int] = None,
@@ -29161,9 +31155,21 @@ class AgentChannel:
             rows = self.owed_store().open_rows(self._wall())
         except Exception:                          # noqa: BLE001
             rows = []
-        mine = [row for row in rows
-                if str(getattr(row, "debtor", "") or "").strip().lower() == owed_mod.ADMIN
-                and getattr(row, "is_open", True)]
+        mine = []
+        for row in rows:
+            if str(getattr(row, "debtor", "") or "").strip().lower() != owed_mod.ADMIN:
+                continue
+            if not getattr(row, "is_open", True):
+                continue
+            if str(getattr(row, "kind", "") or "").lower() in ("admin", "merge") \
+                    and self._approval_row_is_about_approval(row):
+                try:
+                    repo, number = self._owed_row_context(row)
+                except Exception:                  # noqa: BLE001 - unknown keeps the line
+                    repo, number = "", None
+                if repo and number and self._approval_request_live_for(repo, number):
+                    continue                       # the approval card's own line covers it
+            mine.append(row)
         wanted = {inbox_links.owed_action(row.id): row for row in mine}
         for action in list(self._inbox_links):
             if action.startswith("owed:") and action not in wanted:
@@ -29469,6 +31475,10 @@ class AgentChannel:
             return
         await self._retry_inbox_deletes()
         await self._upgrade_admin_inbox()
+        try:
+            await self._approval_shared_reconcile_local(now=now)
+        except Exception:                          # noqa: BLE001 - one local copy, not the beat
+            logger.warning("admin inbox: approval card reconcile failed", exc_info=True)
         await self._prune_inbox_release_cards(now=now)
         try:
             await self._retire_superseded_local_cards()
@@ -29476,7 +31486,9 @@ class AgentChannel:
             logger.warning("admin inbox: superseded card cleanup failed", exc_info=True)
         for card in list(self._approval_cards.values()):
             try:
-                await self._sync_approval_inbox_link(card, check_github=check_github)
+                await self._sync_approval_inbox_link(
+                    card, check_github=check_github,
+                    verify=bool(card.extra.get("shared_request")))
             except Exception:                      # noqa: BLE001 - one card, not the beat
                 logger.warning("admin inbox: approval link sync failed", exc_info=True)
         try:
@@ -40281,7 +42293,13 @@ class AgentChannel:
                 if result is _SEND_SUPPRESSED:
                     break
             self._gone_topics.discard(topic)
-            return first
+        try:
+            if destination is not None:
+                await self._approval_note_ask_text(
+                    str(text), int(destination), thread_id, 0)
+        except Exception:                          # noqa: BLE001 - a send never fails over it
+            logger.debug("approval cards: own ask link check failed", exc_info=True)
+        return first
 
     async def _send_rest_in_general(self, parts: List[str], start: int,
                                     chat_id: Optional[int], return_message_id: bool,

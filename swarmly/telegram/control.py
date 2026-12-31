@@ -193,6 +193,11 @@ CONTROLS: Tuple[Control, ...] = (
             typed="on|off", confirm=True, one_tap_values=("off",),
             note="lets a swarm PR use its issue's placement and lets home move a placed "
                  "item with ROUTE"),
+    # #1091: transport-owned approval requests for protected-path PRs.
+    Control("project.approval_queue", "Approval queue", page_only=True,
+            typed="on|off", confirm=True, one_tap_values=("off",),
+            note="creates one shared approval request per PR and head, confirms card "
+                 "delivery and reports readiness; off restores the older local cards"),
     # #1021: when the home coordinator may archive a closed/inactive topic.
     Control("project.archive_after", "Archive after", page_only=True,
             typed="<closed-hours> <inactive-days>", confirm=True,
@@ -469,7 +474,7 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "and when no button can be delivered.")),
     Coverage("project", actions=("project.rules", "project.memory",
                                  "project.effort_max", "project.clean_names",
-                                 "project.placement_guard"), why=(
+                                 "project.placement_guard", "project.approval_queue"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store; rules and project memory are the Rules and "
