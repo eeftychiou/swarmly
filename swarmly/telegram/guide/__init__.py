@@ -149,24 +149,28 @@ def help_reply(words: Sequence[str] = ()) -> str:
     query = " ".join(str(word).strip() for word in words if str(word).strip()).strip()
     lines = [f"Swarmly user guide: {path}"]
     if not query:
-        matches = pool
-    else:
-        tokens = [tok for tok in re.findall(r"[a-z0-9_-]+", query.lower())
-                  if tok and tok not in _STOPWORDS]
-        if not tokens:
-            tokens = re.findall(r"[a-z0-9_-]+", query.lower()) or [query.lower()]
-        def searchable(entry: GuideEntry) -> str:
-            return (entry.title + " " + " ".join(entry.keywords)).lower()
-        scored = [(sum(tok in searchable(entry) for tok in tokens), entry)
-                  for entry in pool]
-        matches = [entry for score, entry in scored if score == len(tokens)]
-        if not matches:
-            matches = [entry for score, entry in scored if score > 0]
-        if not matches:
-            lines.append(f"No guide entry matches '{query}'. Try /help projects, /help "
-                         "topics, /help roles, /help monitor, /help settings or /help setup.")
-            return "\n".join(lines)
-        lines.append(f"Matches for '{query}':")
+        # Bare /help is the entry index, one line per title: it stays a single message as the
+        # guide grows, and /help <words> carries the matching commands.
+        lines.append("Entries (use /help <words> for matching commands):")
+        lines += [f"- {entry.title}" for entry in pool]
+        return "\n".join(lines)
+    tokens = [tok for tok in re.findall(r"[a-z0-9_-]+", query.lower())
+              if tok and tok not in _STOPWORDS]
+    if not tokens:
+        tokens = re.findall(r"[a-z0-9_-]+", query.lower()) or [query.lower()]
+
+    def searchable(entry: GuideEntry) -> str:
+        return (entry.title + " " + " ".join(entry.keywords)).lower()
+
+    scored = [(sum(tok in searchable(entry) for tok in tokens), entry) for entry in pool]
+    matches = [entry for score, entry in scored if score == len(tokens)]
+    if not matches:
+        matches = [entry for score, entry in scored if score > 0]
+    if not matches:
+        lines.append(f"No guide entry matches '{query}'. Try /help projects, /help "
+                     "topics, /help roles, /help monitor, /help settings or /help setup.")
+        return "\n".join(lines)
+    lines.append(f"Matches for '{query}':")
     for entry in matches:
         commands = entry.commands or ("(see the guide)",)
         lines.append(f"- {entry.title}: " + "; ".join(f"`{command}`" for command in commands))
