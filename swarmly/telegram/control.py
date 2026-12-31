@@ -187,6 +187,12 @@ CONTROLS: Tuple[Control, ...] = (
             typed="on|off", confirm=True, one_tap_values=("on",),
             note="places reminders, owed lines and item notices by repository and checks "
                  "the project before sending; off restores the old raw placement"),
+    # #1095: per-project behaviour switch (on by default); turning it off restores the old
+    # PR placement and ROUTE refusals.
+    Control("project.home_placement", "Home placement", page_only=True,
+            typed="on|off", confirm=True, one_tap_values=("off",),
+            note="lets a swarm PR use its issue's placement and lets home move a placed "
+                 "item with ROUTE"),
     # #1021: when the home coordinator may archive a closed/inactive topic.
     Control("project.archive_after", "Archive after", page_only=True,
             typed="<closed-hours> <inactive-days>", confirm=True,

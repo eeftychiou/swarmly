@@ -34,6 +34,15 @@ class TypedApprovalRouteCase(HomeCase):
         home._rebuild_router()
         return store
 
+    async def placement_off(self, home):
+        """#1095: with home_placement off, an already placed item is skipped as before."""
+        store = home.state_link.store
+        rec = dict(store.read(K.project("app")) or {})
+        rec["home_placement"] = False
+        await store.write(K.project("app"), rec)
+        await store.refresh()
+        home._rebuild_router()
+
     async def approve_typed(self, home, text, *, message_id=1):
         await home.handle_event(self.admin(text, message_id=message_id))
         await self.drain(home)
@@ -254,6 +263,7 @@ class RouteSkipReportTests(TypedApprovalRouteCase):
 
         async def go():
             store = await self.ready(home)
+            await self.placement_off(home)
             await approvals_mod.record_approval(store, REPO, ISSUE, by="admin:1",
                                                 source="admin-message")
             await self.seed_work_link(store)
@@ -313,6 +323,7 @@ class RouteSkipReportTests(TypedApprovalRouteCase):
 
         async def go():
             store = await self.ready(home)
+            await self.placement_off(home)
             await approvals_mod.record_approval(store, REPO, PR, by="admin:1",
                                                 source="admin-message")
             await self.seed_work_link(store, PR, kind="pr", word="pull")

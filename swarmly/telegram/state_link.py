@@ -3597,7 +3597,7 @@ class StateLink:
     async def move_work_item(
         self, source_thread_id: int, target_thread_id: int, ref: str, *,
         by: str = "admin", expected_phase: str = "", _locked: bool = False,
-        reason: str = "",
+        reason: str = "", placement: str = "",
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Atomically move *ref* (and its PRs/owed rows) from *source* to *target* (#949).
 
@@ -3722,6 +3722,11 @@ class StateLink:
                          else tl.ref == item.ref)),
                     None,
                 )
+                moved_placement = (
+                    str(placement or "").strip()
+                    or ("admin" if (str(by or "").strip().lower() == "admin"
+                                    or str(by or "").strip().lower().startswith("admin:"))
+                        else str(getattr(item, "placement", "") or "")))
                 if existing_tgt is not None:
                     existing_tgt.role = "work"
                     existing_tgt.status = "open"
@@ -3734,6 +3739,10 @@ class StateLink:
                         existing_tgt.issue = item.issue
                     if moved_reason:
                         existing_tgt.reason = moved_reason
+                    if moved_placement:
+                        existing_tgt.placement = moved_placement
+                    existing_tgt.depends_on = list(item.depends_on or ())
+                    existing_tgt.deps_error = str(item.deps_error or "")
                     existing_tgt.updated_by = by
                     existing_tgt.updated_at = stamp
                 else:
@@ -3745,10 +3754,9 @@ class StateLink:
                         phase=item.phase or "development", phase_at=item.phase_at or stamp,
                         assignees=copied_assignees, added_by=by, added_at=stamp,
                         updated_by=by, updated_at=stamp,
-                        placement=("admin" if (str(by or "").strip().lower() == "admin"
-                                                 or str(by or "").strip().lower().startswith(
-                                                     "admin:"))
-                                   else str(getattr(item, "placement", "") or "")),
+                        depends_on=list(item.depends_on or ()),
+                        deps_error=str(item.deps_error or ""),
+                        placement=moved_placement,
                     )
                     new_link.validate()
                     tgt_topic.links.append(new_link)
@@ -3804,6 +3812,14 @@ class StateLink:
                 except Exception as exc:                  # noqa: BLE001
                     logger.warning("owed: could not move rows for %s", moved_refs, exc_info=True)
                     owed_warning = f"Owed rows were not moved ({exc})."
+            build_fn = getattr(self.channel, "build_move_item", None)
+            if callable(build_fn):
+                try:
+                    await build_fn(moved_refs, int(source_thread_id),
+                                   int(target_thread_id))
+                except Exception:                  # noqa: BLE001 - move stands
+                    logger.warning("build: could not move build records for %s",
+                                   moved_refs, exc_info=True)
             return True, "moved", {
                 "title": moved_title,
                 "phase": moved_phase,

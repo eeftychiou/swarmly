@@ -244,6 +244,9 @@ function projectGroup(project, pageState) {
   }
   if (project.clean_names === false) parts.push("clean names off");
   if (project.placement_guard === false) parts.push("placement guard off");
+  if (project.home_placement !== undefined) {
+    parts.push("placement " + (project.home_placement ? "on" : "off"));
+  }
   if (project.effort_max) parts.push("max effort " + project.effort_max);
   if (project.home_topic) parts.push("home " + project.home_topic);
   if (project.archive_closed_hours !== undefined && project.archive_closed_hours !== null) {

@@ -411,7 +411,15 @@ class RouteTests(HomeCase):
             opened = links[0]
             self.assertFalse(approvals_mod.is_waiting(
                 home.state_link.store, REPO, ISSUE))
-            # A late ROUTE line after the timeout changes nothing.
+            # #1095: the default-on timeout path above opens the fallback topic; with the
+            # switch off now, the old "late ROUTE changes nothing" rule is pinned below
+            # (with home_placement on, home may still move the placed item).
+            rec = dict(home.state_link.store.read(K.project("app")) or {})
+            rec["home_placement"] = False
+            await home.state_link.store.write(K.project("app"), rec)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            # A late ROUTE line after the timeout changes nothing with the switch off.
             adapter.replies = [f"ROUTE: #{ISSUE} to {TOPIC} | too late"]
             await home.handle_event(self.admin("late route", message_id=77))
             await self.drain(home)

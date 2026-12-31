@@ -95,8 +95,8 @@ project has no agents until assigned: give it exactly one coordinator with
 - Keywords: list projects, show projects, projects, project list, existing projects
 - Commands: `/project list`
 `/project list@bot` (or `/project list` in the admin's private chat with a bot) lists every
-project with its repository, state, topics, members, folder, monitoring, home-coordination,
-clean-names, placement-guard settings and home topic.
+project with its repository, state, topics, members, folder, monitoring,
+home-coordination, clean-names, placement-guard, home-placement settings and home topic.
 No project exists in `config.yaml`: the old `projects:` section is retired and refused by
 `swarmly-telegram check`.
 
@@ -289,7 +289,7 @@ that topic or open a new one. The hourly limit of five new topics still applies;
 over it waits. Turning it on asks for a second tap.
 
 ## Coordinate a project from its home topic
-- Keywords: home coordinator, topic table, route, filed, home topic, session restart, successor cards
+- Keywords: home coordinator, topic table, route, filed, home topic, session restart, successor cards, home placement, pr placement, route move
 - Commands: `/project home <key>`, `/project home-coordination <key> on|off`
 Home's coordinator oversees the project and does no work there: only it takes turns in the
 home topic, and work links and assignments there are refused. On each read code builds a topic
@@ -310,7 +310,8 @@ matching candidates. Home can reply `DETAILS: <topic id>` to read one topic's st
 PRs changed) in home without waking it. Code checks the ROUTE line at that moment that the
 issue is approved, the target is an open topic of the same project and not home, and the
 five-new-topics hourly limit applies. With no valid ROUTE in 10 minutes code opens one new
-topic itself (the approval card then says so), and a late answer changes nothing; if the
+topic itself (the approval card then says so), and a late answer to that request changes
+nothing (with home placement on, a later ROUTE may move the placed item); if the
 chosen topic closes first the issue goes back to waiting and home is asked again. Once the
 topic is chosen the card shows it as a link with the reason and a Move button; the reason is
 stored on the issue's link. Linking an approved issue to an existing topic opens one owed row
@@ -328,6 +329,18 @@ the bot's private lessons. The admin's rules load word for word; a new project's
 triggers one code survey whose draft facts appear in home. When the home coordinator freezes,
 its successor posts its own cards for undecided items and the old cards change nothing. `check` warns when
 `limits.max_parallel_turns` is 1.
+
+Placement for pull requests and `ROUTE` moves is controlled by the project switch
+`/project home-placement <key> on|off` (on by default; the dashboard's **Home placement**
+control writes the same `CONTROL project.home_placement` line). When on, a pull request
+opened by a swarm GitHub account that says `Closes`/`Part of` an issue uses that issue's
+placement and approval in every start check, while a pull request from an outside account
+inherits nothing from its text. Home can also move an item that is already in a topic with
+`ROUTE: #N to <topic id> | <why>` or `ROUTE: #N new — <title> | <why>`; the existing atomic
+move carries the links, phase, developer, pull requests and owed lines together and posts a
+notice in both topics. An unapproved item or a target topic of another project is still
+refused with the reason. Turning the switch off restores the old refusals; turning it on
+asks for a second tap.
 
 Topic planners can also agree work together with a plan: a topic's coordinator proposes
 `PLAN: #<tracking issue or item>` with item lines `#<n> @<bot> as developer effort high` and

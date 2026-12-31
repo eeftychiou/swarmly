@@ -782,6 +782,21 @@ reported in the home topic once per repeat window, with a transport brief waking
 coordinator, naming the reason: not approved, wrong project, already in a topic, or past the
 deadline.
 
+**PR placement follows its issue, and home moves a placed item with `ROUTE:` (#1095).**
+While a project's `home_placement` switch is on (on by default; `/project home-placement
+<key> on|off` and the dashboard **Home placement** control write the same `CONTROL
+project.home_placement` line), a pull request that a swarm GitHub account opened and that
+says `Closes`/`Part of` an issue uses that issue's placement and approval in every start
+check; the swarm account is decided by the configured GitHub logins, so an outside account's
+text never inherits placement or approval. A `ROUTE:` line for an approved item already in a
+topic moves it with the existing atomic move to the chosen topic (`to <id>`) or a newly
+opened topic (`new — <title>`): links, phase, developer, pull requests, build record and owed
+rows move together, the old topic keeps a reference, both topics get a move notice, and only
+one topic holds the item as open work. An unapproved item, or a target topic of another
+project (or home/closed), is still refused with the reason. An open work link that is not
+actually placed in its topic no longer deletes the item's request to home. With
+`home_placement` off, the old refusals return.
+
 **Steps of one tracking issue share a topic and follow their order (#1071).** An approved
 item belongs to an open tracking issue when that issue lists it as a task or the item says
 `Part of #N` (read from the full issue text, not a truncated copy). The first approved
