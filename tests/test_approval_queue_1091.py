@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -251,7 +252,8 @@ class QueueCase(unittest.TestCase):
         channel.state_link.store = store
         channel._gh_client = github or FakeGitHub()
         channel.current_coordinator = lambda *a, **k: alias
-        channel.is_coordinator = lambda c=channel: bool(c.state_link.store.holds_lease())
+        channel.is_coordinator = lambda c=channel, **kw: bool(
+            c.state_link.store.holds_lease())
         channel.state_link.topic_for_refs = (
             lambda refs, repo=None, **kw: (GROUP, TOPIC)
             if any(str(PR) in str(r) for r in refs) else None)
@@ -492,6 +494,26 @@ class DeliveryTests(QueueCase):
         entry = (recorded.get("requests") or {}).get(HEAD) or {}
         self.assertFalse((entry.get("card") or {}).get("fallback_sent"))
         self.assertIsNone((entry.get("card") or {}).get("fallback_message_id"))
+
+    def test_a_failed_ready_repost_with_a_live_card_posts_no_fallback(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        self.assertEqual(len(self.cards(self.chat)), 1)
+        github.gate = gate_view(comments=(REVIEW, QA, SECURITY), checks="green")
+        channel.bot.fail_send = RuntimeError("button send is down")
+        before = len(channel._test_sender.sent)
+        self.tick(channel, 1010.0)
+        fallbacks = [str(row.get("text") or "")
+                     for row in channel._test_sender.sent[before:]]
+        self.assertFalse([text for text in fallbacks
+                          if "Approve button could not be delivered" in text],
+                         fallbacks)
+        self.assertEqual(len(self.cards(self.chat)), 1)
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD) or {}
+        self.assertFalse((entry.get("card") or {}).get("fallback_sent"))
 
     def test_a_forged_peer_observation_never_adopts_or_deletes_another_message(self):
         github = FakeGitHub()
@@ -1004,6 +1026,11 @@ class QueueSwitchTests(QueueCase):
 
 
 class AskLinkTests(QueueCase):
+    @staticmethod
+    def _link_notices(channel):
+        return [str(row.get("text") or "") for row in channel._test_sender.sent
+                if str(row.get("text") or "").startswith("🔐 Approval card:")]
+
     def test_the_transports_own_reply_asking_for_approve_gets_the_card_link(self):
         github = FakeGitHub()
         channel = self.channel(github=github)
@@ -1011,11 +1038,25 @@ class AskLinkTests(QueueCase):
         card = self.cards(self.chat)[0]
         run(channel.send(f"please /approve {REPO}#{PR} {HEAD[:7]}", chat_id=GROUP,
                          thread_id=TOPIC, token=True))
-        notices = [str(row.get("text") or "")
-                   for row in channel._test_sender.sent]
-        self.assertTrue(any(f"/{TOPIC}/{card['message_id']}" in text
-                            for text in notices), notices)
+        notices = self._link_notices(channel)
+        self.assertEqual(len(notices), 1, notices)
+        self.assertIn(f"/{TOPIC}/{card['message_id']}", notices[0])
         self.assertEqual(len(self.inbox(self.chat)), 1)
+
+    def test_prose_notices_and_text_with_the_link_add_no_second_card_link(self):
+        from swarmly.telegram.admin_inbox import message_link
+        github = FakeGitHub()
+        channel = self.channel(github=github)
+        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        card = self.cards(self.chat)[0]
+        link = message_link(GROUP, TOPIC, card["message_id"])
+        run(channel.send(f"please approve {REPO}#{PR} {HEAD[:7]}", chat_id=GROUP,
+                         thread_id=TOPIC, token=True))
+        run(channel.send(f"please /approve {REPO}#{PR} {HEAD[:7]} — card: {link}",
+                         chat_id=GROUP, thread_id=TOPIC, token=True))
+        run(channel.send(f"/approve {REPO}#{PR} {HEAD[:7]}", chat_id=GROUP,
+                         thread_id=TOPIC, notice=True, token=False))
+        self.assertEqual(self._link_notices(channel), [])
 
 
 
@@ -1053,25 +1094,94 @@ class TypedApproveTests(QueueCase):
 
 
 class DismissReviveTests(QueueCase):
-    def test_a_newer_report_revives_a_dismissed_head(self):
+    @staticmethod
+    def _report(channel, at):
+        return channel.drift.make(
+            "protected_path_unapproved", "refused push #1091", at=at,
+            data={"repo": REPO, "number": PR, "head": HEAD,
+                  "branch": "deepseek/fix", "subject": "Fix the gate",
+                  "title": "Fix the gate", "author": "DeepSeek",
+                  "files": [PROTECTED]})
+
+    def test_a_replayed_report_keeps_dismissed_and_only_a_newer_one_revives_it(self):
         github = FakeGitHub()
         github.gate = gate_view(checks="pending")
         channel = self.channel(github=github)
-        run(channel._approval_check_pr(REPO, PR, now=1000.0))
+        # Production clock split: the channel's uptime clock is monotonic (small), while drift
+        # rows and the shared request timestamps are wall time.
+        channel._clock = lambda: 1234.0
+        wall = float(time.time())
+        run(channel._approval_check_pr(REPO, PR, now=wall))
         req = ac.Request(repo=REPO, head=HEAD, number=PR, files=(PROTECTED,))
         run(channel._dismiss_card(req.key, presser=str(ADMIN_ID)))
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD, {})
+        self.assertEqual(entry.get("state"), "dismissed")
+        dismissed_at = float(entry.get("dismissed_at") or 0.0)
+        self.assertGreater(dismissed_at, 1_000_000_000.0,
+                           "dismissed_at must be wall time, not the monotonic uptime clock")
+        self.assertFalse(self.approve_button(self.cards(self.chat)[0]))
+
+        # A restart moves the monotonic clock back near zero; a replayed older report must
+        # not revive the dismissed head.
+        channel._clock = lambda: 5.0
+        channel.drift.rows.append(self._report(channel, dismissed_at - 5.0))
+        self.tick(channel, wall)
         recorded = self.record(channel)
         self.assertEqual((recorded.get("requests") or {}).get(HEAD, {}).get("state"),
                          "dismissed")
         self.assertFalse(self.approve_button(self.cards(self.chat)[0]))
 
-        run(channel._approval_shared_check_pr(
-            REPO, PR, now=1010.0, revive_at=1010.0))
+        # A genuinely newer report (wall time after the dismissal) revives it.
+        channel.drift.rows.append(self._report(channel, dismissed_at + 5.0))
+        self.tick(channel, wall + 10.0)
         recorded = self.record(channel)
         self.assertEqual((recorded.get("requests") or {}).get(HEAD, {}).get("state"),
                          "waiting")
         self.assertTrue(self.approve_button(self.cards(self.chat)[0]))
         self.assertEqual(len(self.inbox(self.chat)), 1)
+
+    def test_a_newer_report_during_a_github_outage_revives_to_waiting(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        channel._clock = lambda: 1234.0
+        wall = float(time.time())
+        run(channel._approval_check_pr(REPO, PR, now=wall))
+        req = ac.Request(repo=REPO, head=HEAD, number=PR, files=(PROTECTED,))
+        run(channel._dismiss_card(req.key, presser=str(ADMIN_ID)))
+        dismissed_at = float(
+            ((self.record(channel).get("requests") or {}).get(HEAD) or {}).get(
+                "dismissed_at") or 0.0)
+        github.fail_reads = True
+        run(channel._approval_shared_check_pr(
+            REPO, PR, now=wall + 10.0, revive_at=dismissed_at + 5.0,
+            fallback_request=req))
+        recorded = self.record(channel)
+        entry = (recorded.get("requests") or {}).get(HEAD, {})
+        self.assertEqual(entry.get("state"), "waiting")
+        self.assertEqual(entry.get("dismissed_at"), 0.0)
+        self.assertTrue(self.approve_button(self.cards(self.chat)[0]))
+
+
+class OwedClockTests(QueueCase):
+    def test_owed_row_is_wall_time_and_survives_the_monotonic_channel_clock(self):
+        github = FakeGitHub()
+        github.gate = gate_view(checks="pending")
+        channel = self.channel(github=github)
+        channel._clock = lambda: 1234.0           # monotonic uptime clock in production
+        run(channel._approval_check_pr(REPO, PR, now=float(time.time())))
+        rows = [row for row in channel.owed_store().open_rows()
+                if row.kind == "admin" and row.item == f"#{PR}"]
+        self.assertEqual(len(rows), 1, [row.line() for row in rows])
+        self.assertGreater(float(rows[0].created_at), 1_000_000_000.0)
+        self.assertGreater(float(rows[0].updated_at), 1_000_000_000.0)
+        # The coordinator's stale sweep runs on wall time; the row must not expire.
+        channel.owed_settle_stale()
+        rows = [row for row in channel.owed_store().open_rows()
+                if row.kind == "admin" and row.item == f"#{PR}"]
+        self.assertEqual(len(rows), 1, [row.line() for row in rows])
+        self.assertEqual(rows[0].closed_by, "")
 
 
 if __name__ == "__main__":

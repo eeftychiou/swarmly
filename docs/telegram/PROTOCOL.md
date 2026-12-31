@@ -1215,8 +1215,9 @@ Security and CI are complete for the head (the merge gate's own evaluation) the 
 what is still missing; Approve stays possible early. When they are complete the transport
 posts the card again at the end of the topic, removes the earlier copy, sets the request
 `ready`, and updates the one Admin-inbox line to "ready for your approval" linking to that
-card. While mergeability is unknown or conflicting the request is kept and the card says why
-it waits (no Approve); the request survives a restart. A card counts as posted only with a
+card. While mergeability is unknown the request is kept and the card says why it waits, with
+Approve still available; a conflicting head says so and withholds Approve. The request
+survives a restart. A card counts as posted only with a
 Telegram message id: a failed send (including its fallback text) stays queued on the beat
 with growing pauses and is shown as queued in the bot's status; peers record the card
 messages they see, so a lost send reply is recovered or its duplicate removed (in a

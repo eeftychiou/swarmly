@@ -22912,9 +22912,15 @@ class AgentChannel:
 
     # -- #1091: the shared approval request queue ---------------------------------------
     def _approval_now(self, now: Optional[float] = None) -> float:
-        """The approval queue's clock: a supplied beat/test time close to this channel's clock,
-        else the channel clock -- so wall and monotonic clocks never mix in one record."""
-        return float(self._approval_clock_now(now))
+        """The shared request queue's wall clock (#1091; wall time, never monotonic).
+
+        Request/owed records outlive a process restart and are compared with drift rows and
+        the owed table, which run on wall time.  The channel's monotonic clock stays for
+        in-process timers only (the Undo window).
+        """
+        if now is None:
+            return float(self._wall())
+        return float(now)
 
     def _approval_queue_ready(self, repo: Any) -> bool:
         """Whether the shared approval request queue is active for *repo* (#1091)."""
@@ -23269,11 +23275,13 @@ class AgentChannel:
             await self._approval_close_owed_for(
                 repo, number_i, record, now=moment, reason=f"head moved to {head[:7]}")
         entry = approval_queue_mod.entry_for(record, head)
+        dismissed_at = float((entry or {}).get("dismissed_at") or 0.0)
         revive = bool(
             entry is not None
             and approval_queue_mod.entry_state(entry) == approval_queue_mod.DISMISSED
+            and dismissed_at > 1_000_000_000.0
             and revive_at is not None
-            and float(revive_at) > float((entry or {}).get("dismissed_at") or 0.0))
+            and float(revive_at) > dismissed_at)
         if entry is not None and approval_queue_mod.entry_state(entry) in (
                 approval_queue_mod.APPROVED, approval_queue_mod.DISMISSED,
                 approval_queue_mod.REPLACED, approval_queue_mod.CLOSED) and not revive:
@@ -23328,6 +23336,7 @@ class AgentChannel:
                     and (approval_queue_mod.is_live(entry) or revive) else None)
         if revive and isinstance(entry, dict):
             entry["dismissed_at"] = 0.0
+            entry["state"] = approval_queue_mod.WAITING
         prev = approval_queue_mod.request_from_entry(existing) if existing else None
         if existing is not None:
             created = float(existing.get("created_at") or moment)
@@ -23578,6 +23587,8 @@ class AgentChannel:
         if not isinstance(card, dict):
             card = approval_queue_mod.blank_card()
             entry["card"] = card
+        card_snapshot = json.dumps(card, sort_keys=True, default=str)
+        entry_snapshot = json.dumps(entry, sort_keys=True, default=str)
         key = request.key
         local = existing_card if isinstance(existing_card, approval_mod.Card) else None
         if local is None:
@@ -23783,12 +23794,16 @@ class AgentChannel:
         local.extra["queued"] = bool(card.get("message_id") is None)
         local.extra["last_error"] = str(card.get("last_error") or "")
         local.extra["attempts"] = int(card.get("attempts") or 0)
+        retired = False
         if card.get("message_id") is not None and (
                 card.get("fallback_sent") or card.get("fallback_message_id") is not None):
             await self._approval_shared_retire_fallback(
-                record, entry, local, now=now)
+                record, entry, local, now=now, save=False)
+            retired = True
         self._save_approval_cards()
-        await self._approval_shared_save(record, now=now)
+        if (retired or json.dumps(card, sort_keys=True, default=str) != card_snapshot
+                or json.dumps(entry, sort_keys=True, default=str) != entry_snapshot):
+            await self._approval_shared_save(record, now=now)
         return local
 
     def _approval_shared_observed(self, request: approval_mod.Request
@@ -24209,7 +24224,8 @@ class AgentChannel:
                         await self._sync_approval_inbox_link(local)
                     except Exception:              # noqa: BLE001
                         pass
-            await self._approval_shared_retire_fallback(record, entry, local, now=now)
+            await self._approval_shared_retire_fallback(
+                record, entry, local, now=now, save=False)
             card["closed"] = True
             card["closed_at"] = float(now)
             card["pending"] = ""
@@ -24287,16 +24303,19 @@ class AgentChannel:
                 owes += " — ready for your approval"
             elif str(entry.get("wait_reason") or "").strip():
                 owes += f" — waiting: {str(entry.get('wait_reason'))[:60]}"
+        wall = float(self._wall())
+        created = float(entry.get("created_at") or wall)
+        if created < 1_000_000_000.0:              # legacy/monotonic test value: use wall
+            created = wall
         row = Row(kind="admin", item=f"#{int(request.number)}", debtor=owed_mod.ADMIN,
                   owes=owes, head=str(request.head).lower(),
                   repo=str(request.repo).lower(), topic=topic, key_extra="approval",
                   opened_by=f"approval card request repo={str(request.repo).lower()}",
-                  created_at=float(entry.get("created_at") or now),
-                  updated_at=float(now))
+                  created_at=created, updated_at=wall)
         if state != "open":
             row.state = owed_mod.CLOSED
             row.closed_by = str(reason or state)
-            row.updated_at = float(now)
+            row.updated_at = wall
         return row
 
     @staticmethod
@@ -24332,7 +24351,7 @@ class AgentChannel:
         store = self.owed_store()
         owned = self._approval_owed_row(record, entry, request, now=now)
         if reopen:
-            owned.created_at = float(now)
+            owned.created_at = float(self._wall())
         changed = [owned]
         try:
             rows = store.load(include_gone=True)
@@ -24394,7 +24413,7 @@ class AgentChannel:
                 continue
             row.state = owed_mod.CLOSED
             row.closed_by = str(reason or "approval decided")
-            row.updated_at = float(now)
+            row.updated_at = float(self._wall())
             changed.append(row)
         if changed:
             try:
@@ -25584,9 +25603,15 @@ class AgentChannel:
 
     async def _approval_shared_fallback_once(self, local: approval_mod.Card,
                                              card_slot: Optional[Dict[str, Any]]) -> None:
-        """Post the text fallback at most once per request head (#1091 review B3)."""
+        """Post the text fallback at most once per request head (#1091 review B3/S5).
+
+        No fallback is posted while a confirmed card message still exists: a failed ready
+        re-post leaves the old working card in place.
+        """
         if card_slot is None:
             await self._send_approval_fallback(local)
+            return
+        if card_slot.get("message_id") is not None:
             return
         if card_slot.get("fallback_sent") or card_slot.get("fallback_message_id"):
             return
@@ -25600,7 +25625,7 @@ class AgentChannel:
     async def _approval_shared_retire_fallback(self, record: Dict[str, Any],
                                                entry: Dict[str, Any],
                                                local: Optional[approval_mod.Card], *,
-                                               now: float) -> None:
+                                               now: float, save: bool = True) -> None:
         """Remove the text fallback once a real card is confirmed or the request closes."""
         card = entry.get("card")
         if not isinstance(card, dict):
@@ -25636,7 +25661,8 @@ class AgentChannel:
                 local.extra.pop("shared_fallback_sent", None)
                 local.extra.pop("shared_fallback_message_id", None)
                 self._save_approval_cards()
-            await self._approval_shared_save(record, now=now)
+            if save:
+                await self._approval_shared_save(record, now=now)
 
     async def _edit_approval_card(self, card: approval_mod.Card, text: str,
                                   rows: List[List[Dict[str, Any]]]) -> bool:
