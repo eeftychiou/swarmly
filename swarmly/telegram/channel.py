@@ -15803,7 +15803,8 @@ class AgentChannel:
             row_obj = by_id.get(wake.row)
             place = (self._owed_row_place(row_obj, keep_own=True) if row_obj is not None
                      else (self._place_target(wake.topic) or (None, None)))
-            if place[0] is None and not str(wake.topic or "").strip():
+            if place[0] is None and not str(wake.topic or "").strip() \
+                    and (row_obj is None or not self._owed_row_explicit_repo(row_obj)):
                 fallback = self._place_target("")
                 if fallback is not None:
                     place = fallback
@@ -16221,7 +16222,8 @@ class AgentChannel:
                 done.append(f"{stall.row}: held: only the coordinator climbs this rung")
                 continue
             place = self._owed_row_place(row, keep_own=True)
-            if place[0] is None and not str(getattr(row, "topic", "") or "").strip():
+            if place[0] is None and not str(getattr(row, "topic", "") or "").strip() \
+                    and not self._owed_row_explicit_repo(row):
                 place = self._place_target("") or place
             if place[0] is None:
                 done.append(f"{stall.row}: held: nowhere to say it")
@@ -28236,11 +28238,15 @@ class AgentChannel:
         return "Swarm pulse" if self._is_pulse(int(home), thread_id) else None
 
     def token_barred(self, chat_id: Optional[int], thread_id: Optional[int]) -> Optional[str]:
-        """"General" or "Swarm pulse" when text from token space -- a model's reply, a peer's
-        bus answer, an agent's own post -- may not be posted there: they are transport-only
-        (admin, 25 Oct: "a code block of posting token space posts in General, pulse").
-        None: it may be posted."""
-        return self._home_place(chat_id, thread_id) if self._transport_only_on() else None
+        """"General", "Swarm pulse" or "Admin inbox" when text from token space -- a model's
+        reply, a peer's bus answer, an agent's own post -- may not be posted there: they are
+        transport-only (admin, 25 Oct: "a code block of posting token space posts in General,
+        pulse"). None: it may be posted."""
+        if not self._transport_only_on():
+            return None
+        if self._is_admin_inbox(chat_id, thread_id):
+            return "Admin inbox"
+        return self._home_place(chat_id, thread_id)
 
     # -- admin inbox topic (#950) ---------------------------------------------------------
     OWED_REFRESH_COOLDOWN = 5.0
@@ -28871,6 +28877,29 @@ class AgentChannel:
         recorded = row_repo(row)
         return recorded.lower() if recorded else ""
 
+    def _owed_row_place_legacy(self, row: Any) -> Tuple[Optional[int], Optional[int]]:
+        """The pre-#1097 placement, restored when a project's placement guard is off."""
+        home = self.config.identity.home_channel_id
+        if not home:
+            return None, None
+        raw_topic = str(getattr(row, "topic", "") or "").strip()
+        if raw_topic.startswith("tg-"):
+            try:
+                tid = int(raw_topic[3:])
+            except ValueError:
+                tid = 0
+            if tid > 0:
+                return int(home), tid
+        item = str(getattr(row, "item", "") or "").strip()
+        if item:
+            try:
+                found = self._linked_topic(item, repo=self._owed_row_repo(row) or None)
+            except Exception:                      # noqa: BLE001
+                found = None
+            if found is not None:
+                return int(found[0]), int(found[1])
+        return None, None
+
     def _owed_row_place(self, row: Any, *, keep_own: bool = False
                         ) -> Tuple[Optional[int], Optional[int]]:
         """The ``(chat_id, thread_id)`` where an owed row's item belongs (#1097).
@@ -28878,20 +28907,29 @@ class AgentChannel:
         The repository decides for a new row (it stores ``repo``): the item's linked topic,
         else its project's home topic, else a topic that project owns when the bot waits
         there (*keep_own*), else the Admin inbox. A number alone never selects a topic. An
-        old row with no recorded repo keeps its own topic place when it has one.
+        old row with no recorded repo keeps its own topic place when it has one. Turning the
+        project's placement guard off restores the old raw placement.
         """
         repo = self._owed_row_explicit_repo(row)
         target: Optional[Tuple[int, Optional[int]]] = None
         raw_topic = str(getattr(row, "topic", "") or "").strip()
         if raw_topic:
             target = self._place_target(raw_topic)
+        guard_repo = repo
+        if not guard_repo:
+            try:
+                guard_repo = self._owed_row_repo(row)
+            except Exception:                      # noqa: BLE001 - unknown repo
+                guard_repo = ""
+        guard_project = self._project_of_repo(guard_repo) if guard_repo else None
+        if guard_project is None and target is not None:
+            guard_project = self._topic_owner(target)
+        if guard_project is not None and not project_placement_guard(guard_project):
+            return self._owed_row_place_legacy(row)
         if not repo and target is not None:
             return int(target[0]), target[1]
         if not repo:
-            try:
-                repo = self._owed_row_repo(row)
-            except Exception:                      # noqa: BLE001 - unknown repo
-                repo = ""
+            repo = guard_repo
         if repo:
             item = str(getattr(row, "item", "") or "").strip()
             number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else None
@@ -28902,8 +28940,7 @@ class AgentChannel:
                 inbox = self._admin_inbox_place()
                 if inbox is not None:
                     return inbox
-                home = self.config.identity.home_channel_id
-                return (int(home), None) if home else (None, None)
+                return None, None
         if target is not None:
             return int(target[0]), target[1]
         return None, None
@@ -39648,39 +39685,36 @@ class AgentChannel:
             logger.warning("%s is transport-only: a post from token space is not posted "
                            "there: %r", barred, (text if isinstance(text, str) else "")[:120])
             return None
-        if not callable(text):
-            text = drop_stray_silence(text)          # the sentinel never reaches the group
-            if not text.strip():
-                return None
-            destination, thread_id = self._check_item_place(
-                text, destination, thread_id, item_repo=item_repo,
-                item_number=item_number)
-            if token:
-                barred = self.token_barred(destination, thread_id)
-                if barred is not None:
-                    logger.warning("%s is transport-only: a post from token space is not "
-                                   "posted there: %r", barred, text[:120])
+        if callable(text):
+            # Resolve the text once its pacing slot is free, then send it through the same
+            # placement and token checks as a plain message (a redirect may change the place).
+            async with self._send_lock_for((destination, thread_id)):
+                await self._wait_for_slot((destination, thread_id))
+                resolved = text()
+                if not resolved or not drop_stray_silence(resolved).strip():
                     return None
-            self._watch_ci(text, destination, thread_id)
-            if token:
-                text = mark_model_text(text, self.config.limits.model_mark)
+                text = drop_stray_silence(resolved)
+        else:
+            text = drop_stray_silence(text)          # the sentinel never reaches the group
+        if not text.strip():
+            return None
+        original = (int(destination) if destination is not None else 0, thread_id)
+        placed_chat, placed_thread = self._check_item_place(
+            text, destination, thread_id, item_repo=item_repo, item_number=item_number)
+        redirected = ((int(placed_chat) if placed_chat is not None else 0, placed_thread)
+                      != original)
+        destination, thread_id = placed_chat, placed_thread
+        if token:
+            barred = self.token_barred(destination, thread_id)
+            if barred is not None:
+                logger.warning("%s is transport-only: a post from token space is not "
+                               "posted there: %r", barred, text[:120])
+                return None
+        self._watch_ci(text, destination, thread_id)
+        if token:
+            text = mark_model_text(text, self.config.limits.model_mark)
         topic = (destination, thread_id)
         async with self._send_lock_for(topic):
-            if callable(text):
-                await self._wait_for_slot(topic)
-                text = text()
-                if not text or not drop_stray_silence(text).strip():
-                    return None
-                text = drop_stray_silence(text)
-                destination, thread_id = self._check_item_place(
-                    text, destination, thread_id, item_repo=item_repo,
-                    item_number=item_number)
-                # The resolved text is what goes out, so it is what may name a PR: a watch
-                # taken from the callable's source would miss the link it renders
-                # (issue #24 review).
-                self._watch_ci(text, destination, thread_id)
-                if token:
-                    text = mark_model_text(text, self.config.limits.model_mark)
             parts = self.split_outgoing(strip_autolinks(str(text)),
                                         mark=bool(token and self.config.limits.model_mark))
             first = None
@@ -39688,14 +39722,16 @@ class AgentChannel:
             for index, part in enumerate(parts):
                 if thread_id is not None and topic in self._gone_topics:
                     # One lock for the bot: the first part was rerouted in place.
-                    await self._send_rest_in_general(parts[index:], index, chat_id,
+                    await self._send_rest_in_general(parts[index:], index, destination,
                                                      return_message_id, allow_when_frozen,
                                                      silent, notice=notice,
                                                      address_peers=address_peers)
                     break
                 try:
                     result = await self._send_locked(
-                        part, reply_to_message_id if index == 0 else None, chat_id,
+                        part,
+                        None if (redirected or index) else reply_to_message_id,
+                        destination,
                         on_attempt if index == 0 else None, return_message_id,
                         allow_when_frozen, address_peers=address_peers and index == 0,
                         thread_id=thread_id,
@@ -39717,8 +39753,8 @@ class AgentChannel:
                     # The topic went away mid-reply: the rest goes to General, from this part
                     # to the last under General's own lock, so nothing interleaves there.
                     result = await self._send_rest_in_general(
-                        parts[index:], index, chat_id, return_message_id, allow_when_frozen,
-                        silent, gone_from=thread_id, notice=notice,
+                        parts[index:], index, destination, return_message_id,
+                        allow_when_frozen, silent, gone_from=thread_id, notice=notice,
                         address_peers=address_peers)
                     if index == 0:
                         first = result

@@ -3498,18 +3498,26 @@ class GitHubWatcher:
             poster = getattr(self.channel, "post_admin_inbox_notice", None)
             if callable(poster):
                 try:
-                    await poster(
+                    sent = await poster(
                         str(getattr(project, "key", "") or ""),
                         f"CI result for {watch['repo']}#{checks.number}: {checks.summary()}."
                         + (f"\n{checks.url}" if checks.url else ""))
-                    outcome.ci_wakes += 1
-                    return
                 except Exception as exc:               # noqa: BLE001 - report, never crash poll
                     outcome.errors.append(
                         f"CI result for {watch['repo']}#{checks.number}: {exc}")
                     logger.warning("CI result for %s#%s could not reach the Admin inbox: %s",
                                    watch["repo"], checks.number, exc)
                     return
+                if sent is None:
+                    outcome.errors.append(
+                        f"CI result for {watch['repo']}#{checks.number}: no Admin inbox is "
+                        f"bound to receive it (project {getattr(project, 'key', '')})")
+                    logger.error("CI result for %s#%s has no Admin inbox to land in: "
+                                 "project %s has no home topic", watch["repo"],
+                                 checks.number, getattr(project, "key", ""))
+                    return
+                outcome.ci_wakes += 1
+                return
             place = (int(self.config.identity.home_channel_id or 0), None)
         chat_id, thread_id = place
         # The same guard the notification turns use (issue #24 review): a topic with no

@@ -6,6 +6,7 @@ Driven through the transport and watcher paths, so the parent commit fails on as
 from __future__ import annotations
 
 import time
+import dataclasses
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -160,6 +161,103 @@ class LastCheckTests(Placement1097Case):
                              chat_id=GROUP, thread_id=B_WORK, notice=True))
             self.assertEqual(channel.bot.sent[0].get("message_thread_id"), B_WORK,
                              "switched-off project still redirected the message")
+
+
+class FixFirst1097Tests(Placement1097Case):
+    """Regression tests for the QA/Security blockers on #1097."""
+
+    def test_cross_chat_redirect_uses_the_new_chat_and_drops_reply_to(self):
+        other_chat = -1009876543210
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.config.projects["beta"].topics = [
+                (other_chat, B_WORK), (None, B_HOME)]
+            channel._rebuild_router()
+            channel.topics.remember(other_chat, B_WORK, "beta work other chat")
+            channel._sender = None
+            run(channel.send(f"CI finished on {ALPHA}#{PR}: success",
+                             chat_id=other_chat, thread_id=B_WORK,
+                             reply_to_message_id=777, notice=True))
+            sent = channel.bot.sent[-1]
+            self.assertEqual((sent.get("chat_id"), sent.get("message_thread_id")),
+                             (GROUP, A_HOME),
+                             "a cross-chat redirect kept the old chat or thread")
+            self.assertIsNone(sent.get("reply_to_message_id"),
+                              "a redirected message kept the stale reply_to id")
+
+    def test_a_callable_token_post_redirected_to_the_admin_inbox_is_barred(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            current = channel.effective_projects
+            channel.effective_projects = lambda: {
+                key: dataclasses.replace(project,
+                                         home_topic=(None if key == "alpha"
+                                                     else project.home_topic))
+                for key, project in current().items()}
+            channel._rebuild_router()
+            channel.state_link.backend = "telegram"
+            channel._sender = None
+            out = run(channel.send(lambda: f"CI finished on {ALPHA}#{PR}: success",
+                                   chat_id=GROUP, thread_id=B_WORK, token=True))
+            self.assertIsNone(out, "a token-space callable bypassed token_barred")
+            self.assertEqual(channel.bot.sent, [],
+                             "a token-space callable was posted in the Admin inbox")
+
+    def test_a_wake_with_no_home_or_inbox_is_not_sent_to_general(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.config.limits.admin_inbox_topic_id = 0
+            channel._admin_inbox_thread_id = None
+            current = channel.effective_projects
+            channel.effective_projects = lambda: {
+                key: dataclasses.replace(project,
+                                         home_topic=(None if key == "alpha"
+                                                     else project.home_topic))
+                for key, project in current().items()}
+            channel._rebuild_router()
+            store = self.table(channel)
+            token = channel.topics.context(GROUP, B_WORK)
+            store.save_all([self.row(
+                channel, repo=ALPHA, topic=token, kind="progress", item=f"#{PR}",
+                debtor="Reasonix", owes="progress on #42", observed="blocked",
+                woken="ok", created_at=1000.0, updated_at=1000.0)])
+            targets = []
+            channel._run_owed_task = lambda text, chat, thread, name: targets.append(
+                (chat, thread))
+            channel.owed_wake_tick(now=1000.0)
+            self.assertEqual(targets, [],
+                             "a wake with no home topic or Admin inbox woke General")
+
+    def test_ci_result_with_no_home_and_no_admin_inbox_is_an_error(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, beta_home=False)
+            channel.config.limits.admin_inbox_topic_id = 0
+            channel._admin_inbox_thread_id = None
+            watcher = GitHubWatcher(channel.config, client=SimpleNamespace(),
+                                    state_path=Path(tmp) / "gh.json", channel=channel)
+            watch = {"repo": BETA, "number": PR, "chat_id": GROUP, "thread_id": 333,
+                     "project": "beta", "created_at": time.time()}
+            checks = PRChecks(number=PR, head_sha=HEAD, state="success", total=3, passed=3)
+            outcome = GitHubPollOutcome()
+            run(watcher._wake_on_ci(watch, checks, outcome, channel.router))
+            self.assertEqual(outcome.ci_wakes, 0,
+                             "a CI result counted as delivered with no Admin inbox")
+            self.assertTrue(outcome.errors,
+                            "a CI result with nowhere to go reported no error")
+            general = [m for m in channel.bot.sent
+                       if m.get("message_thread_id") in (None, 0)]
+            self.assertEqual(general, [], "the CI result was posted in General")
+
+    def test_switching_placement_guard_off_restores_raw_owed_placement(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            token = channel.topics.context(GROUP, B_WORK)
+            row = self.row(channel, repo=ALPHA, topic=token)
+            self.assertEqual(channel._owed_row_place(row), (GROUP, A_HOME))
+            channel.config.projects["alpha"].placement_guard = False
+            channel._rebuild_router()
+            self.assertEqual(channel._owed_row_place(row), (GROUP, B_WORK),
+                             "placement_guard off still used the repo placement")
 
 
 class DeferredPlacementTests(Placement1097Case):
