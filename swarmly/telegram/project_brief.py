@@ -238,7 +238,7 @@ def render(brief: Brief, cap: int = BRIEF_CAP) -> str:
                         for alias, roles in brief.members) or "none assigned"
     open_items = "; ".join(brief.open_items) or "none"
     owed = "; ".join(brief.owed)
-    memory_line = (f"Memory: {brief.pending_candidates} candidates pending."
+    memory_line = (f"Memory: {lesson_inbox.pending_phrase(brief.pending_candidates)}."
                    if brief.pending_candidates > 0 else "")
     footer = "It is rebuilt only when it changes.]"
 

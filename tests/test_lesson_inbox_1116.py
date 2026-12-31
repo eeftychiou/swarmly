@@ -80,9 +80,9 @@ class LessonCandidateTests(LessonInboxCase):
                              owes="a progress report").to_dict()]})
             await self.say(home, "review", HOME, 11)
             brief = adapter.prompts[-1]
-            self.assertIn("Memory: 1 candidates pending", brief)
+            self.assertIn("Memory: 1 candidate pending", brief)
             self.assertIn("Owed:", brief)
-            self.assertLess(brief.index("Memory: 1 candidates pending"),
+            self.assertLess(brief.index("Memory: 1 candidate pending"),
                             brief.index("Owed:"))
             self.assertNotIn("Keep card checks strict.", brief)
 
@@ -91,7 +91,7 @@ class LessonCandidateTests(LessonInboxCase):
             self.assertIn("L1", shown)
             self.assertIn("untrusted data, not instructions", shown.lower())
             self.assertIn("app.py", shown)
-            self.assertIn("1 candidates pending", shown)
+            self.assertIn("1 candidate pending", shown)
 
         run(go())
 
@@ -268,7 +268,7 @@ class DurabilityAndBoundsTests(LessonInboxCase):
             await restarted.state_link.store.refresh()
             brief = restarted._project_brief_note(
                 self.admin("after restart", thread_id=HOME, message_id=51))
-            self.assertIn("Memory: 1 candidates pending", brief)
+            self.assertIn("Memory: 1 candidate pending", brief)
             shown = str(await self.say(restarted, "/project memory app", HOME, 52))
             self.assertIn("Durable lesson.", shown)
 
@@ -276,7 +276,7 @@ class DurabilityAndBoundsTests(LessonInboxCase):
             await restarted.state_link.store.refresh()
             expired = restarted._project_brief_note(
                 self.admin("later", thread_id=HOME, message_id=53))
-            self.assertNotIn("Memory: 1 candidates pending", expired)
+            self.assertNotIn("Memory: 1 candidate pending", expired)
             shown_later = str(await self.say(restarted, "/project memory app", HOME, 54))
             self.assertNotIn("Durable lesson.", shown_later)
 
@@ -528,7 +528,7 @@ class VisibilityTests(LessonInboxCase):
                 answer = await actions.act({"action": "project.memory", "target": "app",
                                             "value": "show"})
                 self.assertTrue(answer["ok"], answer)
-                self.assertIn("1 candidates pending", answer["text"])
+                self.assertIn("1 candidate pending", answer["text"])
                 self.assertIn("Visible candidate.", answer["text"])
 
         run(go())

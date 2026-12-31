@@ -461,6 +461,8 @@ class RenderTests(unittest.TestCase):
     def test_render_keeps_open_and_owed_at_cap_with_memory_count_before_owed(self):
         text = self.render(self.brief(pending_candidates=3))
         self.assertIn("Memory: 3 candidates pending.", text)
+        self.assertIn("Memory: 1 candidate pending.",
+                      self.render(self.brief(pending_candidates=1)))
         self.assertLess(text.index("Memory: 3 candidates pending."), text.index("Owed:"))
         self.assertNotIn("Lesson candidates", text)      # only the count is always-on
         members = tuple((f"Member{index}", ("reviewer", "developer")) for index in range(60))

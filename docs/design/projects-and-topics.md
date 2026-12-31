@@ -200,10 +200,14 @@ cards change nothing. `home_coordination` stays off by default; `check` warns wh
 2,000 characters on the project record, changed only by the admin with `/project rules` or the
 dashboard's Rules control and loaded word for word into a new home session. The shared project
 memory is a 6 KB (6,144 bytes) text of facts and dated lessons in the state store, written only
-by the project's active home coordinator in a home turn with a `PROJECT_MEMORY:` block; a change
-over the limit or malformed is refused and the old memory stays. The last five versions are kept
-and `/project memory <name>` shows or restores one; a fact whose named files changed after its
-commit is marked recheck. Home reads all of it; a new topic gets all facts and the lessons naming
+by the project's active home coordinator in a home turn with a `PROJECT_MEMORY:` block or small
+`PROJECT_MEMORY_EDIT:` lines applied in order all-or-nothing per reply (a refusal changes nothing
+and is shown on the next home turn, surviving a restart); a change over the limit or malformed is
+refused and the old memory stays. The last five versions are kept and `/project memory <name>`
+shows, restores or rejects; a fact whose named files changed after its commit is marked recheck.
+Near `limits.project_memory_consolidate_bytes` (default 4,915) the next home turn is prompted once
+per crossing to consolidate with a `PROJECT_MEMORY:` block and re-arms below the threshold. Home
+reads all of it; a new topic gets all facts and the lessons naming
 its files or issue. Topics cannot write it, they suggest lessons in a report or handover note, and
 text in an issue never creates memory, approval or a route. A new project's home topic triggers
 one code survey whose draft facts are posted in home. Project-record writes are bound to the

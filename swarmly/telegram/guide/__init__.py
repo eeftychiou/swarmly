@@ -151,7 +151,7 @@ def help_reply(words: Sequence[str] = ()) -> str:
     if not query:
         # Bare /help is the entry index, one line per title: it stays a single message as the
         # guide grows, and /help <words> carries the matching commands.
-        lines.append("Entries (use /help <words> for matching commands):")
+        lines.append("Entries (send words to see matching commands):")
         lines += [f"- {entry.title}" for entry in pool]
         return "\n".join(lines)
     tokens = [tok for tok in re.findall(r"[a-z0-9_-]+", query.lower())
