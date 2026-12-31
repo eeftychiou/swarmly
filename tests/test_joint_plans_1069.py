@@ -224,7 +224,8 @@ class PlanCase(unittest.TestCase):
     def plan_post_count(self, alias):
         ch = self.channels[alias]
         return sum(1 for row in ch.bot.sent
-                   if "📋 Plan" in str(row.get("text") or ""))
+                   if "📋 Plan" in str(row.get("text") or "")
+                   or "⚙️ 📌 Plan" in str(row.get("text") or ""))
 
 
 class PlanFlowTests(PlanCase):

@@ -221,7 +221,7 @@ class ChannelEnforcementTests(unittest.TestCase):
                                        message_id=40)))
         posted = channel._test_sender.sent[-1]["text"]
         self.assertNotIn("@AntigravityBot", posted)                 # not woken
-        self.assertIn("⛔ Not delivered to Antigravity: paused.", posted)
+        self.assertIn("❌ Not delivered to Antigravity: paused.", posted)
         self.assertIn("@ReasonixBot", posted)                       # the stand-in is
         self.assertEqual([r.kind for r in channel.drift.live()], ["addressed_frozen_peer"])
 
@@ -254,7 +254,7 @@ class ChannelEnforcementTests(unittest.TestCase):
                                        message_id=43)))
         posted = channel._test_sender.sent[-1]["text"]
         self.assertIn("@AntigravityBot", posted)                    # the argument is left alone
-        self.assertIn("⛔ Not delivered to Reasonix", posted)         # the address is not
+        self.assertIn("❌ Not delivered to Reasonix", posted)         # the address is not
         self.assertEqual([r.kind for r in channel.drift.live()], ["addressed_frozen_peer"])
 
     def test_the_sender_is_told_in_its_own_token_space_once(self):
@@ -337,7 +337,7 @@ class TheNightOf24OctTests(unittest.TestCase):
         run(channel.handle_event(event("@HermesBot CI on #245 is green", thread_id=9400,
                                        message_id=41)))
         posted = channel._test_sender.sent[-1]["text"]
-        self.assertIn("⛔ Not delivered to Antigravity", posted)
+        self.assertIn("❌ Not delivered to Antigravity", posted)
 
     def test_the_drift_inbox_is_moved_aside_before_it_is_read(self):
         ledger = dr.DriftLedger(Path(self.tmp.name if hasattr(self, "tmp") else
