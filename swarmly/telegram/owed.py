@@ -175,9 +175,74 @@ def is_approval_wait(row: Any) -> bool:
 
 
 def _row_repo(row: Any) -> str:
-    """The repo a WAIT row records, lower case (lazy import: wait_line imports owed)."""
+    """The repo a row records (its field, else a WAIT opened_by tag), lower case.
+
+    Lazy import: wait_line imports owed.
+    """
+    recorded = str(getattr(row, "repo", "") or "").strip().lower()
+    if recorded:
+        return recorded
     from swarmly.telegram.wait_line import row_repo
     return str(row_repo(row) or "").strip().lower()
+
+
+def auto_reason(ref: Any, action: str) -> str:
+    """The reason an automatic close records: ``auto: <ref> closed|merged|archived`` (#1112)."""
+    return f"auto: {str(ref or '').strip()} {str(action or '').strip()}".strip()
+
+
+def reopen_window_seconds(max_age_days: Any) -> float:
+    """The window reopen/revert read closed rows for (#622/#1112).
+
+    ``owed.max_age_days == 0`` means never expire open rows, and the reopen/revert readers
+    keep their existing 7-day fallback for it; one helper so prune and readers cannot drift.
+    """
+    return float(max_age_days or 7.0) * 86400.0
+
+
+def github_auto_close(value: Any) -> str:
+    """How GitHub's auto-close ended a row or its ``closed_by`` text: merged/closed/"" (#1112).
+
+    Also reads the older ``... on GitHub`` reasons so rows closed before the upgrade keep
+    their reopen/revert behaviour. A topic's auto-close names no ``#N`` and gives ``""``.
+    """
+    text = str(getattr(value, "closed_by", value) or "")
+    if text.endswith(" on GitHub"):
+        return "merged" if text.startswith("merged") else "closed"
+    found = re.match(r"^auto:\s+\S*#\d+\s+(merged|closed)$", text)
+    return found.group(1) if found else ""
+
+
+def github_ref(repo: Any, item: Any) -> str:
+    """``owner/repo#N`` when the repo is known, else ``#N`` (the ref auto closes name)."""
+    text = str(item or "").strip()
+    if not text:
+        return ""
+    if "/" in text:
+        return text
+    if "#" not in text:
+        text = f"#{text}"
+    owner = str(repo or "").strip().lower()
+    return f"{owner}{text}" if owner else text
+
+
+def _admin_repo_allows(row: Any, fact: "Fact") -> bool:
+    """Whether an admin row's repository agrees with a fact that names one (#1112).
+
+    An approval wait keeps its stricter #1048 rule (both sides must name the repo); another
+    admin row with a recorded repo must still match. A legacy row with no repo at all is not
+    disqualified when the fact names one -- the settle that produced the fact already matched
+    it by its resolved repo.
+    """
+    wanted = str(getattr(fact, "repo", "") or "").strip().lower()
+    if is_approval_wait(row):
+        return _approval_wait_repo_matches(row, fact)
+    recorded = _row_repo(row)
+    if not wanted:
+        # A fact with no repository is ambiguous across projects: close only a row that
+        # names none either. (An approval wait keeps its #1048 rule above.)
+        return not recorded
+    return not recorded or recorded == wanted
 
 
 def _approval_wait_repo_matches(row: Any, fact: "Fact") -> bool:
@@ -793,7 +858,6 @@ def parse_owed_close_lines(text: Any) -> Tuple[str, List[OwedCloseLine], List[st
             continue
         words = target.split()
         first = words[0]
-        ref = _close_line_ref(first)
         if first.lower() in ("question", "answer"):
             name = target[len(first):].strip()
             if not name:
@@ -803,15 +867,19 @@ def parse_owed_close_lines(text: Any) -> Tuple[str, List[OwedCloseLine], List[st
             lines.append(OwedCloseLine(kind="question", reason=reason, question=name,
                                        raw=stripped))
             continue
-        if ref is not None:
-            repo, item = ref
-            if len(words) != 2:
+        refs = [(index, _close_line_ref(word)) for index, word in enumerate(words)]
+        refs = [(index, ref) for index, ref in refs if ref is not None]
+        if refs:
+            # Both orders work: ``#N @debtor`` / ``#N debtor`` and ``@debtor #N`` (#1112).
+            if len(words) != 2 or len(refs) != 1:
                 refusals.append("OWED CLOSE for an item needs one debtor: OWED CLOSE: "
                                 f"{first} @<debtor> — <reason>")
                 continue
-            debtor = _OWED_CLOSE_DEBTOR.match(words[1])
+            ref_index, (repo, item) = refs[0]
+            debtor_word = words[1 - ref_index]
+            debtor = _OWED_CLOSE_DEBTOR.match(debtor_word)
             if debtor is None:
-                refusals.append(f"OWED CLOSE has an unusable debtor {words[1]!r}")
+                refusals.append(f"OWED CLOSE has an unusable debtor {debtor_word!r}")
                 continue
             lines.append(OwedCloseLine(kind="item", reason=reason, item=item, repo=repo,
                                        debtor=debtor.group(1), raw=stripped))
@@ -926,13 +994,13 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         return f"CI {fact.verdict or 'concluded'}" if same_item and head and same_head             and row.kind == "ci" else None
     if fact.kind == "merge":
         # The merge answers every debt bound to that item: the result, the verdicts, the fix
-        # and the merge itself.
-        # A hand-off is bound to the item it names (#428): the peer it asked for an answer owes
-        # nothing once that work has landed. An approval wait is moot too (#1048).
+        # and the merge itself. A hand-off is bound to the item it names (#428): the peer it
+        # asked for an answer owes nothing once that work has landed. An admin row keyed to
+        # the item is moot too (#1112, admin rows included).
         if same_item and row.kind in ITEM_CLOSE_KINDS:
-            return f"merged ({head or item})" if head else "merged"
-        if same_item and is_approval_wait(row) and _approval_wait_repo_matches(row, fact):
-            return f"merged ({head or item})" if head else "merged"
+            return auto_reason(github_ref(fact.repo, item), "merged")
+        if same_item and row.kind == "admin" and _admin_repo_allows(row, fact):
+            return auto_reason(github_ref(fact.repo, item), "merged")
         return None
     if fact.kind == "head":
         # A new head answers the debts bound to the head it *replaced* -- and only those. The
@@ -977,9 +1045,9 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         return None
     if fact.kind == "close":
         if same_item and row.kind in ITEM_CLOSE_KINDS:
-            return f"{item} closed"
-        if same_item and is_approval_wait(row) and _approval_wait_repo_matches(row, fact):
-            return f"{item} closed"
+            return auto_reason(github_ref(fact.repo, item), "closed")
+        if same_item and row.kind == "admin" and _admin_repo_allows(row, fact):
+            return auto_reason(github_ref(fact.repo, item), "closed")
         return None
     if fact.kind == "approval":
         # #1048: a stored approval answers the admin's approval wait for that item, in any
@@ -1294,6 +1362,80 @@ class OwedStore:
             logger.debug("owed: could not tell whether %s's ref is closed", row.id,
                          exc_info=True)
             return False
+
+    def reconcile_closures(self, closed_by_id: Mapping[str, Row],
+                           own_states: Optional[Mapping[str, str]] = None) -> int:
+        """Adopt closes another writer recorded into this bot's local copies (#1112).
+
+        A bot that holds an open copy of a row another writer closed kept republishing it,
+        which kept the closed row alive in the snapshot (``open_elsewhere``) and could bring
+        it back once the close was pruned. A close younger than this bot's open row wins by
+        the fold's rule; only the local state copy is rewritten here (the next sync
+        publishes it). Returns how many local rows were updated.
+        """
+        directory = self.directory
+        if directory is None or not closed_by_id:
+            return 0
+        changed = 0
+        for row in self.held():
+            if not row.is_open:
+                continue
+            closed = closed_by_id.get(row.id)
+            if closed is None or closed.is_open:
+                continue
+            stamp = float(closed.updated_at or 0.0)
+            created = float(row.created_at or 0.0)
+            touched = float(row.updated_at or 0.0)
+            if created > stamp:
+                continue                     # opened after the close: a new debt
+            if touched > stamp and own_states is not None \
+                    and str(own_states.get(row.id, "") or "").lower() == CLOSED:
+                continue                     # this bot re-opened it after its own close
+            path = self._file(row)
+            if path is None:
+                continue
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(closed.to_dict(), sort_keys=True),
+                                encoding="utf-8")
+                changed += 1
+            except OSError:
+                logger.warning("owed: could not record the close of %s locally", row.id)
+        return changed
+
+    def prune_closed(self, *, now: float, keep_seconds: float,
+                     keep_github_seconds: Optional[float] = None) -> int:
+        """Delete closed row files past their retention from this bot's state (#1112).
+
+        Ordinary closed rows leave after *keep_seconds*. Rows GitHub's own facts closed
+        (``merged``/``closed`` on an item) are kept locally for *keep_github_seconds* (the
+        channel's ``owed.max_age_days`` window): ``_owed_reopenable_keys`` / ``_owed_revert_scan``
+        read them to owe the rows again when an issue reopens or a merge is reverted. They
+        still leave the published snapshot after *keep_seconds*; only the local copy stays.
+        """
+        directory = self.directory
+        if directory is None or not directory.is_dir():
+            return 0
+        keep = max(0.0, float(keep_seconds))
+        keep_github = max(keep, float(keep_github_seconds if keep_github_seconds is not None
+                                      else 7.0 * 86400.0))
+        removed = 0
+        for path in sorted(directory.glob("*.json")):
+            try:
+                row = Row.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            except Exception:                    # noqa: BLE001 - leave what cannot be read
+                continue
+            if row.is_open:
+                continue
+            limit = keep_github if github_auto_close(row) else keep
+            if float(row.updated_at or 0.0) >= float(now) - limit:
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                logger.warning("owed: could not prune closed row %s", path.name)
+        return removed
 
     def held(self, unreadable: Optional[List[str]] = None) -> List[Row]:
         """The rows in this bot's own state directory, unfolded: the ones it holds, whoever

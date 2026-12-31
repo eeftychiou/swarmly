@@ -64,14 +64,21 @@ class ApprovalFactTests(unittest.TestCase):
         merged = ow.Fact(kind="merge", item=f"#{ISSUE}", repo="ORG/APP")
         self.assertIsNotNone(ow.closes(row, merged))
 
-    def test_closing_or_merging_the_item_ends_an_approval_wait_not_a_question(self):
+    def test_closing_or_merging_the_item_ends_an_approval_wait_and_a_question(self):
         approval = approval_wait()
         question = approval_wait(text="on the ruling", extra="tg-81#q2")
-        for kind in ("item_done", "merge", "close"):
+        for kind in ("merge", "close"):
             with self.subTest(kind=kind):
-                fact = ow.Fact(kind=kind, item=f"#{ISSUE}")
+                fact = ow.Fact(kind=kind, item=f"#{ISSUE}", repo=REPO)
                 self.assertIsNotNone(ow.closes(approval, fact))
-                self.assertIsNone(ow.closes(question, fact))
+                # #1112: the end of the work closes every row keyed to the item, admin too.
+                self.assertIsNotNone(ow.closes(question, fact))
+                # A fact with no repository cannot tell two repos' questions apart.
+                self.assertIsNone(ow.closes(question, ow.Fact(kind=kind,
+                                                              item=f"#{ISSUE}")))
+        fact = ow.Fact(kind="item_done", item=f"#{ISSUE}")
+        self.assertIsNotNone(ow.closes(approval, fact))
+        self.assertIsNone(ow.closes(question, fact))
 
     def test_a_merge_with_a_repo_does_not_close_another_repos_approval_wait(self):
         mine = approval_wait(repo=REPO)
@@ -96,7 +103,7 @@ class GitHubMergeClosesApprovalWaitTests(unittest.TestCase):
                 run(channel.owed_settle_from_github(now=GH_NOW))
                 rows = {row.id: row for row in store.load(include_gone=True)}
                 self.assertFalse(rows[approval.id].is_open)
-                self.assertTrue(rows[question.id].is_open)
+                self.assertFalse(rows[question.id].is_open)     # #1112: admin rows too
 
 
 class TransportApprovalWaitTests(HomeCase):

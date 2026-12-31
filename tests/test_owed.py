@@ -373,7 +373,7 @@ class TestClosingOnFacts(unittest.TestCase):
         closed = ow.settle(rows, ow.Fact(kind="merge", item="#170", head="22e68c5"))
         self.assertEqual(sorted(row.kind for row in closed), ["ci", "verdict", "verdict"])
         self.assertTrue(all(not row.is_open for row in closed))
-        self.assertEqual(closed[0].closed_by.startswith("merged"), True)
+        self.assertEqual(closed[0].closed_by, "auto: #170 merged")
         # The hand-off and the admin question are not answered by a merge.
         self.assertEqual([row.kind for row in rows if row.is_open], ["admin", "handoff"])
 

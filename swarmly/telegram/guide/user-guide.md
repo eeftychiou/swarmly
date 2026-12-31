@@ -39,7 +39,9 @@ online. The coordinator answers it; while no coordinator is recorded, every bot 
 topic's coordinator manages the owed list itself: in its reply it closes a finished or
 answered row with a reason — `OWED CLOSE: #N @<debtor> — <reason>` for an item row, or
 `OWED CLOSE: question <name> — <reason>` for a question to the admin — without changing the
-item's phase or counting as an approval. An admin question closes only after the admin has
+item's phase or counting as an approval. A row also closes by itself when its issue ends, its
+PR merges or closes, or its topic is archived or closed. If a close line matches no open row,
+the reply says "no open row matched" and lists the candidates. An admin question closes only after the admin has
 written in that topic since it was asked; the admin does not need to send a command. The
 admin can still close rows by hand inside a topic as a fallback: bare `/owed close` clears
 that discussion's rows and `/owed close #N` clears item rows (`/owed close --all` clears the

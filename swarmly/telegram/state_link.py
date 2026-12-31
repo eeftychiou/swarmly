@@ -4467,10 +4467,12 @@ class StateLink:
         return bool((await store.write(key, value)).applied)
 
     # -- the owed table (phase 3: shadow, then the store) -------------------------------------
-    #: Closed rows stay in the store this long, so a reader sees how a debt ended -- and longer
-    #: while any bot's key still holds the same row open (closed beats open only while the
-    #: closed copy is there to be read; review).
-    OWED_KEEP_CLOSED_SECONDS = 24 * 3600.0
+    #: Closed rows stay in the store this short a time (#1112): long enough for a reader to
+    #: see how a debt ended and for every bot's stale open copy to fold against it, then they
+    #: leave the snapshot (the close stays in the op log). Kept slightly longer while any
+    #: bot's key still holds the same row open (closed beats open only while the closed copy
+    #: is there to be read; review).
+    OWED_KEEP_CLOSED_SECONDS = 3600.0
 
     def _own_owed_rows(self, now: float, published: Optional[list] = None,
                        open_elsewhere: Optional[set] = None) -> list:
@@ -4479,8 +4481,8 @@ class StateLink:
         Every row it *holds* -- its state directory, whoever wrote the row, so a close
         or a stall it records on a peer's row reaches everyone -- folded with what it published
         before, so a lost state directory never empties the table (review). Closed rows go
-        after a day, unless another key still holds them open. #472: the store is the only
-        table, so there is no mirror branch left."""
+        after ``OWED_KEEP_CLOSED_SECONDS``, unless another key still holds them open. #472:
+        the store is the only table, so there is no mirror branch left."""
         from swarmly.telegram.owed import Row, fold
         store = self.channel.owed_store()
         before = []
@@ -4572,6 +4574,7 @@ class StateLink:
 
     async def sync_owed(self, store: Any, now: float) -> bool:
         """Write ``agent/<alias>/owed`` when this bot's rows changed. True if written."""
+        from swarmly.telegram.owed import Row, fold, reopen_window_seconds
         key = K.agent(store.alias, "owed")
         own = store.read(key)
         # A malformed own key is replaced, never a reason to stop publishing (#298 review).
@@ -4581,12 +4584,53 @@ class StateLink:
         open_elsewhere = {row.id for row in self._rows_of(self._owed_snapshot,
                                                           lambda other: other != key)
                           if row.is_open}
+        owed_store = self.channel.owed_store()
+        # #1112: a close another writer recorded becomes this bot's local closed copy, so
+        # its stale open copy stops being republished and the closed row can be pruned.
+        reconcile = getattr(owed_store, "reconcile_closures", None)
+        if callable(reconcile):
+            try:
+                closed_by_id = {row.id: row for row in
+                                fold(self._rows_of(self._owed_snapshot, lambda _k: True))
+                                if not row.is_open}
+                if closed_by_id:
+                    own_states = {}
+                    for data in published:
+                        try:
+                            own_row = Row.from_dict(data)
+                        except Exception:              # noqa: BLE001 - one bad row
+                            continue
+                        own_states[own_row.id] = own_row.state
+                    await asyncio.to_thread(reconcile, closed_by_id, own_states)
+            except Exception:                          # noqa: BLE001 - a sync still runs
+                logger.debug("state: could not reconcile owed closures", exc_info=True)
         rows = await asyncio.to_thread(self._own_owed_rows, now, published, open_elsewhere)
         value = {"rows": rows}
-        if store.read(key) == value or (not rows and store.read(key) is None):
-            return False
-        result = await store.write(key, value)
-        return bool(result.applied)
+        unchanged = store.read(key) == value or (not rows and store.read(key) is None)
+        if not unchanged:
+            result = await store.write(key, value)
+            if not result.applied:
+                return False
+        # Closed rows leave the local state directory once retention has passed; the closed
+        # own-key copy (if another key still holds the row open) survives through `published`.
+        prune = getattr(owed_store, "prune_closed", None)
+        if callable(prune):
+            keep_github = self.OWED_KEEP_CLOSED_SECONDS
+            days_fn = getattr(self.channel, "max_age_days", None)
+            days = 7.0
+            if callable(days_fn):
+                try:
+                    days = days_fn()
+                except Exception:                      # noqa: BLE001 - keep a 7d default
+                    days = 7.0
+            keep_github = max(keep_github, reopen_window_seconds(days))
+            try:
+                await asyncio.to_thread(prune, now=now,
+                                        keep_seconds=self.OWED_KEEP_CLOSED_SECONDS,
+                                        keep_github_seconds=keep_github)
+            except Exception:                          # noqa: BLE001 - pruning waits a beat
+                logger.debug("state: could not prune closed owed rows", exc_info=True)
+        return not unchanged
 
     def owed_from_store(self) -> list:
         """Every bot's rows from the store, folded as the gitbus table is (owed.fold).

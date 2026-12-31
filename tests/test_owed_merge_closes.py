@@ -85,7 +85,7 @@ class TestAMergedPrSettlesTheItemItCloses(unittest.TestCase):
         self.assertEqual(open_ids(store), [])
         closed = {row.id: row for row in store.load() if not row.is_open}
         for row in (progress("#610"), handoff("#610"), ci("#610"), verdict("#610")):
-            self.assertIn("merged in #618", closed[row.id].closed_by)
+            self.assertEqual(closed[row.id].closed_by, f"auto: {REPO}#610 closed")
 
     def test_a_pr_closed_without_merging_settles_nothing_on_the_issue(self):
         rows = [merge("#618"), progress("#610"), handoff("#610")]
@@ -179,7 +179,7 @@ class TestARevertOwesTheRowsAgain(unittest.TestCase):
         run(self.channel.owed_settle_from_github(now=later))
         self.assertEqual(self.owed_on_610(later), [])
         closed = {row.id: row for row in self.store.load() if not row.is_open}
-        self.assertIn("merged in #640", closed[progress("#610").id].closed_by)
+        self.assertEqual(closed[progress("#610").id].closed_by, f"auto: {REPO}#610 closed")
 
     def test_a_failed_save_does_not_lose_the_revert(self):
         # Codex at a679143: the revert was remembered as acted on before its rows were saved.
