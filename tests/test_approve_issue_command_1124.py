@@ -121,6 +121,43 @@ class ApproveIssueCommandTests(HomeHandbackCase):
 
         run(go())
 
+    def test_typed_unapproval_still_syncs_open_approval_card(self):
+        home, succ, other, members, topic_members = self._env()
+        for ch in (home, succ, other):
+            ch.config.limits.admin_inbox_topic_id = 50
+
+        async def go():
+            _approve, card_id = await self._seed(
+                home, succ, other, members, topic_members, numbers=(1055, 1056))
+            card = home._topic_cards[card_id]
+            await home.handle_event(self._event("unapprove #1055"))
+            await self.drain(home)
+            self.assertEqual(card.item_states.get("0"), "dismissed")
+
+        run(go())
+
+    def test_slash_approve_github_item_meta_is_pr_and_issue(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            await self._seed(home, succ, other, members, topic_members, numbers=(1055,))
+
+            async def fake_meta(_repo, number):
+                return {"is_pr": int(number) == 42}
+
+            home.state_link._github_item_meta = fake_meta
+            pr_reply = await home._handle_approve(self._event("/approve #42"))
+            self.assertIn("head SHA", pr_reply)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 42))
+
+            issue_reply = await home._handle_approve(self._event("/approve #43"))
+            self.assertIn("Approved", issue_reply)
+            self.assertTrue(approvals_mod.is_approved(
+                home.state_link.store, REPO, 43))
+
+        run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
