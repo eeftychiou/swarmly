@@ -194,6 +194,9 @@ class Link(Record):
     phase: Optional[str] = None
     phase_at: Optional[str] = None
     blocked_on: Optional[str] = None
+    #: #1083: the bot that designed the item, recorded explicitly by the coordinator
+    #: (``PHASE: #N design — designer @<alias>``), never inferred from the issue author.
+    designer: str = ""
     assignees: List[Assignment] = field(default_factory=list)
     #: #1120: reviewers on a tracking or reference link. Work links keep role assignments
     #: in ``assignees``; this extra field is ignored by older bots on load (safe rollback).

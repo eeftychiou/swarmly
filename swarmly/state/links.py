@@ -119,7 +119,8 @@ class PhaseLine:
     ref: str
     phase: str
     #: The one-line reason a ``blocked`` phase gives (stored on the work link as
-    #: ``blocked_on``); ignored for other phases.
+    #: ``blocked_on``), or the explicit designer on a ``design`` phase
+    #: (``designer @<alias>``, stored on the work link as ``designer``).
     reason: str = ""
     #: #1138: the work topic to act on from home (0 = the current topic).
     target: int = 0
@@ -286,7 +287,7 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
                 continue
             reason = ""
             if rest:
-                if phase != "blocked":
+                if phase not in ("blocked", "design"):
                     refused.append((line, f"malformed {_PHASE_SYNTAX}"))
                     continue
                 reason = clean_reason(re.sub(r"^[\u2014\u2013:-]+\s*", "", rest))

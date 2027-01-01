@@ -35,6 +35,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger("swarmly.telegram.state_link")
 
+#: Distinguishes a reply applied by its own coordinator from a decoded request (#1083).
+_OWN_DESIGN_GATE = object()
+
 
 @contextlib.contextmanager
 def _api_kind(kind: str):
@@ -1165,6 +1168,229 @@ class StateLink:
             return None
         return self._normalise_item_meta(data)
 
+    # -- design-review gate (#1083) ------------------------------------------------------
+    @staticmethod
+    def _design_gate_context_for(config: Any) -> Optional[Dict[str, Any]]:
+        """The gate context when *config* is a Claude coordinator with reviews on."""
+        try:
+            from swarmly.telegram import claude_reviews
+            if not (claude_reviews.supported(config)
+                    and claude_reviews.effective(config).enabled):
+                return None
+        except Exception:                              # noqa: BLE001 - fail closed
+            logger.warning("design gate: could not read the claude_reviews setting",
+                           exc_info=True)
+            return None
+        identity = getattr(config, "identity", None)
+        claude_alias = K.norm(str(getattr(identity, "alias", "") or ""))
+        if not claude_alias:
+            return None
+        logins: List[str] = []
+        gh = getattr(config, "github", None)
+        raw_logins = [getattr(gh, "login", "")] if gh is not None else []
+        raw_logins.extend(getattr(gh, "logins", None) or [] if gh is not None else [])
+        for raw in raw_logins:
+            clean = str(raw or "").strip().lstrip("@").strip().lower()
+            if clean and clean not in logins:
+                logins.append(clean)
+        return {"claude_alias": claude_alias, "swarm_logins": logins}
+
+    def _design_gate_context(self) -> Optional[Dict[str, Any]]:
+        """This bot's own gate context, read once per reply/request."""
+        return self._design_gate_context_for(getattr(self.channel, "config", None))
+
+    def _design_aliases(self) -> Dict[str, str]:
+        """The merge-gate alias map (#1088), lower-cased, plus this bot's own alias."""
+        channel = self.channel
+        fn = getattr(channel, "_merge_alias_map", None)
+        try:
+            if callable(fn):
+                raw = fn()
+            else:
+                from swarmly.telegram.bot_names import alias_map
+                raw = alias_map(self.store, getattr(channel, "config", None))
+        except Exception:                              # noqa: BLE001 - no map, no gate
+            logger.warning("design gate: could not build the alias map", exc_info=True)
+            raw = {}
+        aliases: Dict[str, str] = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                k, v = K.norm(str(key or "")), K.norm(str(value or ""))
+                if k and v:
+                    aliases[k] = v
+        config = getattr(channel, "config", None)
+        identity = getattr(config, "identity", None)
+        own = K.norm(str(getattr(identity, "alias", "") or ""))
+        if own:
+            aliases.setdefault(own, own)
+        return aliases
+
+    @staticmethod
+    def _design_field(obj: Any, name: str, default: Any = "") -> Any:
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+
+    @classmethod
+    def _design_person(cls, raw: Any) -> str:
+        """The GitHub login from a comment/issue author field, never from its text."""
+        if isinstance(raw, dict):
+            raw = raw.get("login") or raw.get("username") or raw.get("author") or ""
+        if not isinstance(raw, str):
+            raw = str(raw or "")
+        return raw.strip().lstrip("@").lower()
+
+    async def _design_issue(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """Issue comments read from GitHub's issue view; ``None`` when unreadable."""
+        channel = self.channel
+        client = getattr(channel, "_gh_client", None)
+        if client is None:
+            maker = getattr(channel, "_github_client", None)
+            if not callable(maker):
+                return None
+            try:
+                client = maker()
+            except Exception:                      # noqa: BLE001 - fail closed
+                return None
+        if client is None:
+            return None
+        view = getattr(client, "issue_view", None)
+        if not callable(view):
+            return None
+        try:
+            if inspect.iscoroutinefunction(view):
+                data = await view(repo, int(number))
+            else:
+                data = await asyncio.to_thread(view, repo, int(number))
+        except Exception:                          # noqa: BLE001 - unreadable fails closed
+            logger.debug("design gate: could not read %s#%s from GitHub", repo, number,
+                         exc_info=True)
+            return None
+        if data is None:
+            return None
+        raw_comments = self._design_field(data, "comments", None)
+        if not isinstance(raw_comments, (list, tuple)):
+            return None
+        comments: List[Dict[str, str]] = []
+        for raw in raw_comments:
+            created = self._design_field(raw, "created_at", "")
+            if not created:
+                created = self._design_field(raw, "createdAt", "")
+            comments.append({
+                "author": self._design_person(self._design_field(raw, "author", "")),
+                "body": str(self._design_field(raw, "body", "") or ""),
+                "created_at": str(created or ""),
+            })
+        return {"comments": comments}
+
+    async def _prefetch_design_issues(self, thread_id: Optional[int], lines: list,
+                                      design_gate: Any) -> Dict[str, Any]:
+        """Read the needed GitHub issues before the topic lock is taken (#1083)."""
+        if not isinstance(design_gate, dict) or thread_id is None:
+            return {}
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.links import AssignLine, LinkLine, PhaseLine, parse_ref
+        store = self.store
+        raw = store.read(K.topic(int(thread_id))) if store is not None else None
+        raw = raw if isinstance(raw, dict) else {}
+        links = [link for link in (raw.get("links") or []) if isinstance(link, dict)]
+        repo = self.registry._repo(int(thread_id))
+        refs: List[str] = []
+        by_id = {str(link.get("id") or "").upper(): str(link.get("ref") or "")
+                 for link in links if link.get("id")}
+        for link in links:
+            if str(link.get("role") or "") != "work" \
+                    or str(link.get("phase") or "").lower() != "design":
+                continue
+            if str(link.get("ref") or ""):
+                refs.append(str(link.get("ref")))
+        for line in lines or ():
+            if not isinstance(line, (AssignLine, PhaseLine, LinkLine)):
+                continue
+            token = str(getattr(line, "ref", "") or "").strip()
+            if token.upper().startswith("L") and token.upper() in by_id:
+                token = by_id[token.upper()]
+            if token:
+                refs.append(token)
+        seen: List[Tuple[str, int]] = []
+        for token in refs:
+            parsed = parse_ref(token, repo=repo or None)
+            if parsed is None or parsed.provider != "github":
+                continue
+            item = parse_github_item(parsed.ref)
+            if item is None:
+                continue
+            key = (str(item[0]).lower(), int(item[1]))
+            if key not in seen:
+                seen.append(key)
+        cache: Dict[str, Any] = {}
+        for owner_repo, number in seen:
+            cache[f"{owner_repo}#{number}"] = await self._design_issue(owner_repo, number)
+        return cache
+
+    async def _design_assign_refusal(self, link_ref: str, provider: str,
+                                     designer: str, phase_at: str,
+                                     design_gate: Any,
+                                     cache: Dict[str, Any]) -> str:
+        """Why a developer ASSIGN is held on a design-phase item, or ``""``."""
+        if not isinstance(design_gate, dict):
+            return ""
+        from swarmly.telegram.design_reviews import (checker_alias, match_author,
+                                                     missing_checkers, norm,
+                                                     required_checkers)
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.links import parse_ref
+        thread_id = getattr(self, "thread_id", None)
+        repo_for = self.registry._repo(thread_id) if thread_id is not None else None
+        parsed = parse_ref(str(link_ref or ""), repo=repo_for)
+        shown = parsed.ref if parsed is not None else str(link_ref or "")
+        if provider != "github" or parsed is None \
+                or parsed.provider != "github":
+            return (f"design gate: {shown} is not a GitHub issue; developer ASSIGN held "
+                    "until the design findings are on the issue")
+        item = parse_github_item(parsed.ref)
+        if item is None:
+            return (f"design gate: {shown} is not a GitHub issue; developer ASSIGN held "
+                    "until the design findings are on the issue")
+        repo, number = item
+        key = f"{str(repo).lower()}#{int(number)}"
+        if key not in cache:
+            return (f"design gate: could not read findings for {shown}; developer ASSIGN "
+                    "held until the design findings are on the issue")
+        issue = cache[key]
+        if issue is None:
+            return (f"design gate: could not read findings for {shown}; developer ASSIGN "
+                    "held until the design findings are on the issue")
+        aliases = self._design_aliases()
+        if not aliases:
+            return (f"design gate: {shown} has no bot alias map; developer ASSIGN held "
+                    "until the design findings are on the issue")
+        designer_alias = match_author(designer, aliases) or norm(designer)
+        if not designer_alias:
+            return (f"design gate: {shown} has no recorded designer; set "
+                    "`PHASE: #N design — designer @<alias>` before assigning a developer")
+        config = getattr(getattr(self, "channel", None), "config", None)
+        identity = getattr(config, "identity", None)
+        own = str(getattr(identity, "alias", "") or "")
+        claude_alias = norm(design_gate.get("claude_alias", "")) \
+            or checker_alias("claude", aliases, own)
+        antigravity_alias = checker_alias("antigravity", aliases, own)
+        required = required_checkers(designer_alias, claude_alias=claude_alias,
+                                     antigravity_alias=antigravity_alias)
+        if not required:
+            return (f"design gate: {shown} could not resolve its design checker; "
+                    "developer ASSIGN held until the design findings are on the issue")
+        missing = missing_checkers(
+            required, designer=designer_alias,
+            comments=issue.get("comments") or [],
+            aliases=aliases, since=phase_at,
+            swarm_logins=design_gate.get("swarm_logins") or ())
+        if not missing:
+            return ""
+        names = " and ".join(alias.title() for alias in missing)
+        return (f"design gate: {shown} needs findings from {names} on the issue before a "
+                "developer is assigned")
+
     @staticmethod
     def _parse_iso_epoch(value: Any) -> Optional[float]:
         text = str(value or "").strip()
@@ -1988,7 +2214,7 @@ class StateLink:
                                       "malformed PHASE target" if target < 0 else
                                       f"unknown phase {phase!r}" if ref else "malformed PHASE"))
                     continue
-                if reason and phase != "blocked":
+                if reason and phase not in ("blocked", "design"):
                     malformed.append((f"PHASE: {ref} {phase}",
                                       f"malformed PHASE: {phase!r} takes no reason"))
                     continue
@@ -2033,6 +2259,9 @@ class StateLink:
             "lines": self._encode_request_lines(lines),
             "handles": [str(handle) for handle in handles or ()],
             "refused": [[str(line), str(reason)] for line, reason in malformed or ()],
+            # #1083: the requesting coordinator's gate state travels with its request;
+            # the lease holder must not gate a non-Claude coordinator or skip a Claude one.
+            "design_gate": self._design_gate_context(),
         }
         try:
             await store.refresh()
@@ -2059,7 +2288,8 @@ class StateLink:
                                  malformed: Optional[List[Tuple[str, str]]] = None, *,
                                  wake: bool = True,
                                  out: Optional[Dict[str, Any]] = None,
-                                 defer_report: bool = False) -> bool:
+                                 defer_report: bool = False,
+                                 design_gate: Any = _OWN_DESIGN_GATE) -> bool:
         """Apply registry lines to the topic a reply was written in (or its home targets).
 
         #1138: in a project's home topic, lines may name a work topic with ``in <topic id>``
@@ -2069,6 +2299,8 @@ class StateLink:
         if store is None or not store.ready or thread_id is None:
             return False
         malformed = list(malformed or [])
+        if design_gate is _OWN_DESIGN_GATE:
+            design_gate = self._design_gate_context()
         if lines:
             home_entry = self._is_home_entry(chat_id, thread_id)
             foreign = any(
@@ -2078,11 +2310,12 @@ class StateLink:
             if home_entry or foreign:
                 return await self._dispatch_control_lines(
                     chat_id, int(thread_id), lines, handles, by, malformed,
-                    wake=wake, out=out, defer_report=defer_report)
+                    wake=wake, out=out, defer_report=defer_report,
+                    design_gate=design_gate)
         return await self._apply_lines_here(
             chat_id, int(thread_id), lines, handles, by, malformed,
             wake=wake, out=out, defer_report=defer_report, from_home=False,
-            origin=(int(chat_id), thread_id))
+            origin=(int(chat_id), thread_id), design_gate=design_gate)
 
     def _link_matches(self, link: Any, parsed: Any, token: str) -> bool:
         """Whether a stored link record points at the parsed ref (or title token)."""
@@ -2481,7 +2714,8 @@ class StateLink:
                                       malformed: List[Tuple[str, str]], *,
                                       wake: bool = True,
                                       out: Optional[Dict[str, Any]] = None,
-                                      defer_report: bool = False) -> bool:
+                                      defer_report: bool = False,
+                                      design_gate: Any = None) -> bool:
         """Apply lines that name (or follow) another topic, keeping their order (#1138)."""
         from swarmly.state.links import describe_line
         store = self.store
@@ -2528,7 +2762,7 @@ class StateLink:
                     int(chat_id), target_tid, batch, use_handles, by, [],
                     wake=False, out=sub_out, defer_report=True,
                     from_home=(mode == "remote"),
-                    origin=(int(chat_id), int(thread_id)))
+                    origin=(int(chat_id), int(thread_id)), design_gate=design_gate)
             except Exception:                      # noqa: BLE001 - never drop the reply
                 logger.warning("registry: home-targeted lines failed", exc_info=True)
                 ok = False
@@ -2552,7 +2786,7 @@ class StateLink:
                 await self._apply_lines_here(
                     int(chat_id), int(thread_id), [], pending_handles, by, [],
                     wake=False, out=extra, defer_report=True, from_home=False,
-                    origin=(int(chat_id), int(thread_id)))
+                    origin=(int(chat_id), int(thread_id)), design_gate=design_gate)
             except Exception:                      # noqa: BLE001
                 logger.warning("registry: could not link named peers", exc_info=True)
             for pair in extra.get("refusals") or ():
@@ -2576,7 +2810,8 @@ class StateLink:
                                 out: Optional[Dict[str, Any]] = None,
                                 defer_report: bool = False,
                                 from_home: bool = False,
-                                origin: Optional[Tuple[int, Optional[int]]] = None) -> bool:
+                                origin: Optional[Tuple[int, Optional[int]]] = None,
+                                design_gate: Any = None) -> bool:
         """Apply LINK/ASSIGN/UNASSIGN/PHASE/UNLINK lines to one topic record."""
         store = self.store
         if store is None or not store.ready or thread_id is None:
@@ -2589,6 +2824,14 @@ class StateLink:
         effort_notes: List[str] = []
         move_cards: List[Tuple[int, str, str]] = []
         ok = True
+        design_cache: Dict[str, Any] = {}
+        if isinstance(design_gate, dict):
+            try:
+                design_cache = await self._prefetch_design_issues(
+                    thread_id, lines, design_gate)
+            except Exception:                      # noqa: BLE001 - unreadable fails closed
+                logger.warning("design gate: prefetch failed", exc_info=True)
+                design_cache = {}
         try:
             async with self.topic_lock:
                 approval_reasons: Dict[Tuple[str, int], str] = {}
@@ -2656,6 +2899,74 @@ class StateLink:
                                     continue
                             kept.append(line)
                         lines = kept
+                # #1083 slice 3: while an item's phase is design, a Claude coordinator
+                # with /claude_reviews on holds developer ASSIGN until the required
+                # cross-check findings comment is on the issue. The gate context came from
+                # the requesting coordinator (own reply or request payload), and GitHub
+                # was read before this lock.
+                if isinstance(design_gate, dict):
+                    from swarmly.state.links import PhaseLine, parse_ref
+                    from swarmly.state.records import now_iso
+                    phase_over: Dict[str, str] = {}
+                    phase_at_over: Dict[str, str] = {}
+                    designer_over: Dict[str, str] = {}
+                    repo_for = ops.repo_for(topic) \
+                        or self.registry._repo(thread_id) or ""
+
+                    def ref_key(token: Any) -> str:
+                        token = str(token or "").strip().strip("<>")
+                        parsed = parse_ref(token, repo=repo_for or None)
+                        return parsed.ref if parsed is not None else token
+
+                    for link in getattr(topic, "links", []) or []:
+                        key = ref_key(link.ref)
+                        phase_over[key] = str(link.phase or "").lower()
+                        phase_at_over[key] = str(link.phase_at or "")
+                        designer_over[key] = str(getattr(link, "designer", "") or "")
+                    kept = []
+                    for line in lines:
+                        if isinstance(line, PhaseLine):
+                            link = ops.find(topic, line.ref)
+                            key = ref_key(link.ref if link is not None else line.ref)
+                            phase = str(line.phase or "").lower()
+                            if phase == "design":
+                                if link is None \
+                                        or str(link.phase or "").lower() != "design":
+                                    phase_at_over[key] = now_iso(self.clock)
+                                if str(getattr(line, "reason", "") or "").strip():
+                                    try:
+                                        designer_over[key] = ops._designer(line.reason)
+                                    except Exception:  # noqa: BLE001 - apply refuses it
+                                        designer_over[key] = ""
+                            else:
+                                designer_over[key] = ""
+                            phase_over[key] = phase
+                            kept.append(line)
+                            continue
+                        if isinstance(line, AssignLine) \
+                                and str(line.role or "").lower() == "developer":
+                            link = ops.find(topic, line.ref)
+                            key = ref_key(link.ref if link is not None else line.ref)
+                            phase = phase_over.get(key, "")
+                            if phase == "design":
+                                provider = link.provider if link is not None else ""
+                                ref_text = link.ref if link is not None else key
+                                if link is None:
+                                    parsed = parse_ref(str(line.ref or ""),
+                                                       repo=repo_for or None)
+                                    if parsed is not None:
+                                        provider = parsed.provider
+                                        ref_text = parsed.ref
+                                why = await self._design_assign_refusal(
+                                    ref_text, provider,
+                                    designer_over.get(key, ""),
+                                    phase_at_over.get(key, ""),
+                                    design_gate, design_cache)
+                                if why:
+                                    refusals.append((describe_line(line), why))
+                                    continue
+                        kept.append(line)
+                    lines = kept
                 relink_refusals: Dict[int, str] = {}
                 moved_notices: List[Tuple[int, int, str]] = []
                 if from_home:
@@ -3053,8 +3364,9 @@ class StateLink:
                         or (actor_admin and not only_subject):
                     actor = alias
                 handles = [str(h) for h in value.get("handles") or () if str(h)]
-                ok = await self._apply_topic_lines(chat, topic, lines, handles, actor,
-                                                   malformed, wake=False)
+                ok = await self._apply_topic_lines(
+                    chat, topic, lines, handles, actor, malformed, wake=False,
+                    design_gate=value.get("design_gate"))
                 if not ok:
                     continue
                 done[key] = at

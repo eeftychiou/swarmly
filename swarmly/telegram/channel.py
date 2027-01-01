@@ -23223,6 +23223,36 @@ class AgentChannel:
         except Exception:                                  # noqa: BLE001 - optional
             return None
 
+    def _merge_alias_map(self) -> Dict[str, str]:
+        """The bot alias map used by the merge gate (#1088) and the design gate (#1083).
+
+        It maps every known bot name, Telegram handle and the git identity a bot publishes
+        in its snapshot to that bot's canonical alias. Both gates resolve GitHub/commit
+        authors through this same map.
+        """
+        from swarmly.telegram.bot_names import alias_map
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        aliases = alias_map(store, self.config)
+        # #1083 review: peers publish the identity they commit under in their snapshots;
+        # a non-Claude coordinator merging (or reviewing) can then map a commit author
+        # (Claude, claude@a2a.local) to the bot alias Claudebot.
+        try:
+            rows = self.control_snapshots()
+        except Exception:                  # noqa: BLE001 - own map is enough
+            rows = []
+        for row in rows:
+            alias = str(getattr(row, "alias", "") or "").strip().lstrip("@").lower()
+            if not alias:
+                continue
+            aliases[alias] = alias
+            names = [getattr(row, "git_name", ""),
+                     str(getattr(row, "git_email", "") or "").split("@", 1)[0]]
+            for name in names:
+                key = str(name or "").strip().lstrip("@").lower()
+                if key:
+                    aliases[key] = alias
+        return aliases
+
     def _publish_merge_eligibility(self) -> Optional[Path]:
         """Write the project's role-holders and stand-ins for the merge gate (#647, #541).
 
@@ -23248,27 +23278,7 @@ class AgentChannel:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".tmp-{os.getpid()}")
             try:
-                from swarmly.telegram.bot_names import alias_map
-                store = getattr(getattr(self, "state_link", None), "store", None)
-                aliases = alias_map(store, self.config)
-                # #1083 review: peers publish the identity they commit under in their
-                # snapshots; a non-Claude coordinator merging (or reviewing) can then map
-                # a commit author (Claude, claude@a2a.local) to the bot alias Claudebot.
-                try:
-                    rows = self.control_snapshots()
-                except Exception:                  # noqa: BLE001 - own map is enough
-                    rows = []
-                for row in rows:
-                    alias = str(getattr(row, "alias", "") or "").strip().lstrip("@").lower()
-                    if not alias:
-                        continue
-                    aliases[alias] = alias
-                    names = [getattr(row, "git_name", ""),
-                             str(getattr(row, "git_email", "") or "").split("@", 1)[0]]
-                    for name in names:
-                        key = str(name or "").strip().lstrip("@").lower()
-                        if key:
-                            aliases[key] = alias
+                aliases = self._merge_alias_map()
             except Exception:                          # noqa: BLE001 - no map, plain names
                 logger.warning("merge-eligible: could not build the bot alias map",
                                exc_info=True)
