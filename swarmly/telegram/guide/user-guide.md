@@ -199,7 +199,7 @@ regular coordinator is offline, paused or out of quota, and hands back when it r
 project with no eligible member is auto-paused. `/project order` sets that order.
 
 ## Merge gate, review verdicts and approvals
-- Keywords: merge gate, merge, verdict, review, qa, security, approve, unapprove, admin request, tracking issue, inheritance, protected paths, approval, admin inbox
+- Keywords: merge gate, merge, verdict, review, qa, security, approve, unapprove, admin request, tracking issue, inheritance, protected paths, approval, approval scope, topic scope, one approval, approved #N, admin inbox
 - Commands: `/approve #N`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`, `/unapprove <ref>`
 - Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox). The
   full cards stay in their own topics (project home topic for new GitHub items, the PR's
@@ -237,24 +237,26 @@ work topic, or nobody coordinates it) the approval is still recorded and the car
 and what is needed. A moved head invalidates the approval and the gate verdicts anchored to
 it.
 
-Only the admin approves a GitHub item's work, by an approval card or a clear admin request in
-Telegram. A new tracking issue with no approved parent appears on the approval card too, and
-approving it lets its swarm-authored children inherit. When the admin asks for work in a
-project topic and the coordinator files issues for it in the turn answering that message,
-the GitHub issues a swarm account opens in that topic's project repo during the turn are
-approved; the record names the admin message it came from. Only the issue is approved —
-designs, protected-path approvals and merges keep their own gates. A peer's message, a
-transport wake, an own brief, a GitHub comment, quoted or forwarded text, a question or a
-discussion or a declarative statement/status line about work ("Plan looks good", "Design
-done", "Fix pending", "Build green") approves nothing — only an imperative request with an
-object counts, and anything unclear goes to the card — nor does an existing issue or one
-opened by another account or in another repo. On `LINK:` (work/tracking), `ASSIGN:` or `PHASE:` for an item with no
-approval record, the transport checks GitHub (author login, `Part of`/`Closes`) and records
-an approved parent's inheritance right then, before any poll; a child of an unapproved or
-dismissed parent, or an unreadable GitHub read, stays refused. Approved items post no
-approval card or Admin inbox link. `unapprove #N` or `/unapprove #N` stores a denial that
-always wins over inheritance and turn approvals, and later `LINK:`/`ASSIGN:`/`PHASE:` are
-refused even on already-linked open work.
+**One admin approval starts a topic; after that the topic runs to merge on its own.** When
+the admin approves the root item in home — by the card's Approve button, `/approve #N`,
+"approve #N", "Approved #N" / "#N approved" / "I approve #N", or a clear
+"go / start / finish / continue" work request — the topic records it as the approved root.
+Everything swarm-authored inside that topic is in scope automatically: issues and PRs a
+swarm GitHub account files, links or opens in the topic, or that reference any item already
+in the topic, whatever the wording (`Part of`, `slice of`, `tracked in`, `Fixes`, `Closes`,
+a plain mention, a PR closing an in-scope issue). LINK, ASSIGN (any role, including a
+reviewer on a tracking or reference link) and PHASE are accepted, PRs place themselves, and
+hand-offs are never held for approval; no approval card, admin owed or WAIT row, or merge
+approval is created. The topic coordinator merges once the signed review, QA (where needed)
+and green CI pass. The admin is asked only to start new work in home, for items written by
+outside (non-swarm) accounts, and owner-scope questions; an outside item still needs the
+admin's approval. A peer's message, a transport wake, an own brief, a GitHub comment,
+quoted or forwarded text, a question, a discussion or a declarative statement/status line
+about work ("Plan looks good", "Design done", "Fix pending", "Build green") approves
+nothing. `unapprove #N` or `/unapprove #N` stores a denial that always wins over automatic
+scope and turn approvals, and later `LINK:`/`ASSIGN:`/`PHASE:` are refused even on
+already-linked open work until the admin approves again. Protected-path changes still need
+the admin's `/approve` of the exact head.
 
 ## Monitor GitHub and limit monitoring turns
 - Keywords: monitor, monitoring, github, notifications, backlog, home topic, monitor_turns, monitor_turns_per_hour, wake cap
@@ -263,9 +265,11 @@ Every project has monitoring on by default. `/monitor@bot webapp off` turns it o
 project (turning it on asks for confirmation); the Projects panel switch writes the same
 CONTROL line. Monitoring off stops repo CI wakes, rulebook PR checks, the notifications
 backstop and tracking-close wakes; per-PR CI watches still work. The first poll records a
-baseline and wakes nobody; new items wake the coordinator once in the project's home topic,
-or post one General approval card whose per-item buttons name the issue (`Approve #N`,
-`Dismiss #N`, and `Choose topic #N` with home coordination on; see that section). The live cap
+baseline and wakes nobody; new items from outside accounts wake the coordinator once in the
+project's home topic, or post one General approval card whose per-item buttons name the
+issue (`Approve #N`, `Dismiss #N`, and `Choose topic #N` with home coordination on; see that
+section). A swarm-authored item inside an approved topic's scope posts no approval card: it
+is approved and routed or linked automatically. The live cap
 `limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
 `/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
 allowed turn. The same cap value also holds comment-driven turns, counted separately from
@@ -288,8 +292,10 @@ existing move picker; each item on a card with several issues shows its own resu
 updates after a restart, and if code opens the topic itself after the timeout the card says
 so. A new topic's title carries the issue number once. Choose topic lets the admin pick an
 existing project topic or open a new one, and an issue already open work asks whether to use
-that topic or open a new one. The hourly limit of five new topics still applies; an issue
-over it waits. Turning it on asks for a second tap.
+that topic or open a new one. Once the topic opens, everything swarm-authored inside it is
+in scope automatically and needs no further approval from the admin (see the merge gate
+section). The hourly limit of five new topics still applies; an issue over it waits.
+Turning it on asks for a second tap.
 
 ## Coordinate a project from its home topic
 - Keywords: home coordinator, topic table, route, filed, home topic, session restart, successor cards, home placement, pr placement, route move
@@ -346,10 +352,13 @@ line, and a bot asking you for `/approve` gets the card link added.
 
 Placement for pull requests and `ROUTE` moves is controlled by the project switch
 `/project home-placement <key> on|off` (on by default; the dashboard's **Home placement**
-control writes the same `CONTROL project.home_placement` line). When on, a pull request
-opened by a swarm GitHub account that says `Closes`/`Part of` an issue uses that issue's
-placement and approval in every start check, while a pull request from an outside account
-inherits nothing from its text. Home can also move an item that is already in a topic with
+control writes the same `CONTROL project.home_placement` line). When on, a swarm-authored
+item in a topic's approval scope — filed, linked or opened there, or referencing any item
+already in the topic in any wording — is accepted and placed in that topic itself without
+asking home; its LINK/ASSIGN/PHASE are accepted with no approval card, admin owed/WAIT row
+or merge approval, and a PR closing an in-scope issue links itself with no extra turn. An
+outside-account PR or issue inherits nothing from its text and still needs the admin's
+approval. Home can also move an item that is already in a topic with
 `ROUTE: #N to <topic id> | <why>` or `ROUTE: #N new — <title> | <why>`; the existing atomic
 move carries the links, phase, developer, pull requests and owed lines together and posts a
 notice in both topics. An unapproved item or a target topic of another project is still
@@ -367,11 +376,12 @@ plan is accepted. Review, QA, security and questions need no plan. The plan is o
 topic, edited in place, with no separate post in home. If home's coordinator is down its
 stand-in answers; with no answer in 10 minutes the plan post says so and only items home already
 placed there may start. A late answer changes only items not started. While `home_coordination`
-is on, a developer starts only in a topic where home placed the item by `ROUTE` or an accepted
-plan (or #1071 tracking placement), or where the admin asked for it; a coordinator's `LINK: ...
-as work` for an unplaced item becomes a request to home suggesting that topic. The 10-minute
-window and four-message cap are code constants, not settings (no new command or dashboard
-control); with `home_coordination` off nothing changes.
+is on, a developer starts in a topic where home placed the item by `ROUTE`, an accepted plan
+or #1071 tracking placement, or where the admin asked for it; an in-scope swarm item needs no
+home placement (its `LINK` and start are accepted in its topic), while a coordinator's `LINK:
+... as work` for an unplaced item outside topic scope becomes a request to home suggesting
+that topic. The 10-minute window and four-message cap are code constants, not settings (no
+new command or dashboard control); with `home_coordination` off nothing changes.
 
 ## Set admin rules and the shared project memory
 - Keywords: rules, project rules, project memory, memory versions, recheck, survey, facts, lessons, lesson inbox, candidates, fold, reject, rules word for word
