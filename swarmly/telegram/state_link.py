@@ -2496,44 +2496,32 @@ class StateLink:
                     project = owner(int(chat_id), int(thread_id))
                 except Exception:                  # noqa: BLE001
                     project = None
-        resolved: List[Tuple[Any, str, Optional[int], str]] = []
+        final_lines: List[Any] = []
+        final_done: List[Any] = []
+        all_refusals: List[Tuple[str, str]] = []
+        ok_all = True
+        pending_handles = list(handles or ())
         for line in lines:
             target = int(getattr(line, "target", 0) or 0)
             if home_entry:
-                mode, tid, why = self._resolve_home_line(chat_id, thread_id, line, project)
+                mode, tid, why = self._resolve_home_line(
+                    chat_id, thread_id, line, project)
             elif target and target != int(thread_id):
                 mode, tid, why = ("refused", None,
                                   "only the home coordinator can change another topic; "
                                   "write the line in the topic where the item lives")
             else:
                 mode, tid, why = "local", None, ""
-            resolved.append((line, mode, tid, why))
-        final_lines: List[Any] = []
-        final_done: List[Any] = []
-        all_refusals: List[Tuple[str, str]] = []
-        ok_all = True
-        pending_handles = list(handles or ())
-        i = 0
-        while i < len(resolved):
-            line, mode, tid, why = resolved[i]
             if mode == "refused":
                 final_lines.append(line)
                 final_done.append("refused: " + why)
                 all_refusals.append((describe_line(line), why))
-                i += 1
                 continue
-            j = i
-            batch: List[Any] = []
-            while j < len(resolved):
-                _l2, mode2, tid2, _w2 = resolved[j]
-                if mode2 != mode or (mode == "remote" and tid2 != tid):
-                    break
-                batch.append(_l2)
-                j += 1
             target_tid = int(tid) if mode == "remote" else int(thread_id)
             use_handles = pending_handles if mode == "local" else []
             if use_handles:
                 pending_handles = []
+            batch = [line]
             sub_out: Dict[str, Any] = {}
             try:
                 ok = await self._apply_lines_here(
@@ -2558,7 +2546,6 @@ class StateLink:
             for pair in sub_out.get("refusals") or ():
                 if tuple(pair) not in all_refusals:
                     all_refusals.append(tuple(pair))
-            i = j
         if pending_handles:
             extra: Dict[str, Any] = {}
             try:
@@ -2677,6 +2664,7 @@ class StateLink:
                         name=name)
                 apply_lines = [line for idx, line in enumerate(lines)
                                if idx not in relink_refusals]
+                before_rows = [link.to_dict() for link in topic.links]
                 start = len(topic.history)
                 done_apply = ops.apply(topic, apply_lines, by)
                 done = []
@@ -2785,7 +2773,8 @@ class StateLink:
                         from swarmly.telegram import builds as builds_mod
                         await builds_mod.after_lines(self.channel, store, chat_id,
                                                      thread_id, lines, done, topic, by=by,
-                                                     repo_default=root_repo)
+                                                     repo_default=root_repo,
+                                                     before_rows=before_rows)
                         for source_tid, target_tid, label in moved_notices:
                             await self._post_move_notices(
                                 chat_id, int(source_tid), int(target_tid), label)

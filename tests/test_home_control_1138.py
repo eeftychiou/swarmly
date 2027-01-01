@@ -418,6 +418,83 @@ class HomeLinkTests(HomeControlCase):
 
         run(go())
 
+    def test_home_unlinks_by_link_id_or_title_and_stops_builds(self):
+        home = self.make_channel("Hermes", replies=[""])
+        self.start(home)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [],
+                T1: [work(12, "L1", assignees=[assignment("Codex")],
+                          title="BugTitle")],
+                T2: [work(13, "L1", assignees=[assignment("Codex")],
+                          title="OtherTitle")],
+            }, approvals=(12, 13))
+            for number, tid in ((12, T1), (13, T2)):
+                await store.write(K.build(REPO, number), {
+                    "repo": REPO, "number": number, "agent": "Codex",
+                    "chat": GROUP, "topic": tid, "since": 1.0,
+                    "claim": f"c{number}"})
+            await store.refresh()
+            await self.home_reply(
+                home, "UNLINK: L1 in 81\nUNLINK: OtherTitle in 82")
+            self.assertIsNone(self.link_of(home, T1, 12))
+            self.assertIsNone(self.link_of(home, T2, 13))
+            self.assertIsNone(store.read(K.build(REPO, 12)),
+                              "UNLINK by link id must end the build record")
+            self.assertIsNone(store.read(K.build(REPO, 13)),
+                              "UNLINK by title must end the build record")
+            stops = [t for t in self.sent_texts(home) if "stop building" in t]
+            self.assertEqual(len(stops), 2, self.sent_texts(home))
+            self.assertFalse(any("refused" in t.lower()
+                                 for t in self.sent_texts(home)),
+                             self.sent_texts(home))
+
+        run(go())
+
+    def test_home_targeted_link_then_untargeted_follow_up_in_one_reply(self):
+        home = self.make_channel("Hermes", replies=[""])
+        self.start(home)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [], T1: [], T2: []}, approvals=(40,))
+            await store.refresh()
+            await self.home_reply(
+                home,
+                "LINK: #40 as work in 82\n"
+                "ASSIGN: @Codex #40 as developer\n"
+                "PHASE: #40 blocked — waiting on CI")
+            link = self.link_of(home, T2, 40)
+            self.assertIsNotNone(link, "targeted LINK did not create the work link")
+            self.assertEqual([(a.agent, a.role) for a in link.assignees],
+                             [("Codex", "developer")])
+            self.assertEqual(link.phase, "blocked")
+            self.assertEqual(link.blocked_on, "waiting on CI")
+            self.assertFalse(any("refused" in t.lower()
+                                 for t in self.sent_texts(home)),
+                             self.sent_texts(home))
+
+            await self.home_reply(
+                home, "LINK: #40 as work in 81\nPHASE: #40 review",
+                message_id=11)
+            moved = self.link_of(home, T1, 40)
+            self.assertIsNotNone(moved, "relink + follow-up did not move the item")
+            self.assertEqual(moved.phase, "review")
+            self.assertEqual([(a.agent, a.role) for a in moved.assignees],
+                             [("Codex", "developer")])
+            self.assertEqual(self.link_of(home, T2, 40, role="reference").role,
+                             "reference")
+            self.assertFalse(any("refused" in t.lower()
+                                 for t in self.sent_texts(home)),
+                             self.sent_texts(home))
+
+        run(go())
+
 
 class HomeControlRefusalTests(HomeControlCase):
     def test_home_work_link_without_a_target_stays_refused_and_home_has_no_work(self):

@@ -1202,7 +1202,8 @@ def sync_turns(channel: Any) -> int:
 
 async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optional[int],
                       lines: List[Any], done: List[Any], topic: Any, *,
-                      by: str = "", repo_default: str = "") -> None:
+                      by: str = "", repo_default: str = "",
+                      before_rows: Optional[List[Dict[str, Any]]] = None) -> None:
     """Apply build-record changes for accepted registry lines (#1067/#1138)."""
     from swarmly.state.links import (AssignLine, PhaseLine, UnassignLine, UnlinkLine)
     links = list(getattr(topic, "links", None) or ())
@@ -1277,7 +1278,7 @@ async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
                           f"Order for {_label(*item)}: stop building — "
                           f"{line.agent} was unassigned.")
         elif isinstance(line, UnlinkLine):
-            item = _resolve_ref(line.ref, rows, repo_default)
+            item = _resolve_ref(line.ref, list(before_rows or rows), repo_default)
             if item is None:
                 continue
             rec = store.read(K.build(*item))
