@@ -7219,7 +7219,27 @@ class AgentChannel:
                      ref=self._alias_ref(), rev=self._running_revision),
             json.dumps(pulse.to_dict(), sort_keys=True, separators=(",", ":")))
 
-    def _fit_pulse_to_message(self, pulse: Pulse) -> Pulse:
+    def _pulse_edits_plain(self) -> bool:
+        """Whether this beat edits the status message in place with raw text (#1143)."""
+        style = str(getattr(getattr(self.config, "limits", None),
+                            "heartbeat_style", "edit") or "edit").strip().lower()
+        if style != "edit":
+            return False
+        bot = getattr(self, "bot", None)
+        if bot is None or not callable(getattr(bot, "edit_message_text", None)):
+            return False
+        ref = self._pulse_message()
+        if ref is None:
+            return False
+        home = int(self.config.identity.home_channel_id or 0)
+        try:
+            topic = self._pulse_topic()
+        except Exception:                          # noqa: BLE001 - post path on doubt
+            return False
+        return int(ref[0]) == home and ref[1] == topic
+
+    def _fit_pulse_to_message(self, pulse: Pulse, *,
+                              edit_plain: Optional[bool] = None) -> Pulse:
         """Hold *pulse*'s wire to one Telegram message, dropping oldest pending cards (#1060)."""
         limit = PULSE_LINE_MAX_CHARS
         safe = max(256, limit - PULSE_WIRE_HEADROOM)
@@ -7231,22 +7251,39 @@ class AgentChannel:
                 term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
                 status=st, held=pulse.held, released_at=pulse.released_at))
 
-        if status is not None and utf16_length(wire(status)) > safe:
+        if edit_plain is None:
+            edit_plain = self._pulse_edits_plain()
+        def widest(st: Optional[Dict[str, Any]]) -> int:
+            """The largest single-message measure of *st* across the send paths (#1143).
+
+            An in-place edit sends the raw line (``parse_mode=None``), so it fits on plain
+            text length alone; a post/repost goes through the HTML-escaping send path and
+            must also fit after escaping and addressing (#1141).
+            """
+            raw = wire(st)
+            if edit_plain:
+                return utf16_length(raw)
+            escaped = html.escape(raw, quote=False)
+            return max(utf16_length(raw), utf16_length(escaped),
+                       utf16_length(markdown_html(escaped)),
+                       utf16_length(self._render_addressed(raw)[0]))
+
+        if status is not None and widest(status) > safe:
             spool = status.get("spool")
             if isinstance(spool, dict) and isinstance(spool.get("rows"), list):
                 spool = dict(spool)
                 rows_s = list(spool.get("rows") or ())
                 spool["rows"] = rows_s
                 status["spool"] = spool
-                while rows_s and utf16_length(wire(status)) > safe:
+                while rows_s and widest(status) > safe:
                     rows_s.pop()
             rows = status.get("pending_approvals")
             if isinstance(rows, list):
                 rows = list(rows)
                 status["pending_approvals"] = rows
-                while rows and utf16_length(wire(status)) > safe:
+                while rows and widest(status) > safe:
                     rows.pop()
-            over = utf16_length(wire(status)) - limit
+            over = widest(status) - limit
             if over > 0:
                 logger.warning("heartbeat: pulse is %d chars over the %d-char status limit",
                                over, limit)
@@ -10971,7 +11008,7 @@ class AgentChannel:
             said = f"pulse ref rev={pulse.rev or '?'} busy_since={pulse.busy_since} peers={counted}"
         else:
             line = self._pulse_wire(pulse)
-            how = await self._publish_pulse_line(line)
+            how = await self._publish_pulse_line(line, pulse=pulse)
             said = f"pulse {how} rev={pulse.rev or '?'} busy_since={pulse.busy_since}"
         await self.check_peer_liveness(now=moment)
         if self.state_link.enabled:
@@ -11197,7 +11234,8 @@ class AgentChannel:
         logger.info("heartbeat: opened the %s topic (%s)", PULSE_TOPIC_NAME, thread_id)
         return thread_id
 
-    async def _publish_pulse_line(self, line: str) -> str:
+    async def _publish_pulse_line(self, line: str,
+                                  *, pulse: Optional[Pulse] = None) -> str:
         """Put the pulse on Telegram, as one current line per bot.
 
         ``limits.heartbeat_style`` "edit" (the default) edits the one status message in place
@@ -11239,8 +11277,14 @@ class AgentChannel:
                 else:
                     logger.info("heartbeat: status message %s cannot be edited (%s); "
                                 "posting anew", ref[2], exc)
+        # #1143: a post/repost goes through the HTML-escaping send path, which may differ
+        # from the plain-text edit fit; re-fit before posting (edit fallback, topic move).
+        send_line = line
+        if pulse is not None:
+            send_line = self._pulse_wire(
+                self._fit_pulse_to_message(pulse, edit_plain=False))
         with _api_kind("pulse"):
-            sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
+            sent = await self.send(send_line, chat_id=chat, thread_id=topic, silent=True,
                                    return_message_id=True, allow_when_frozen=True,
                                    max_chars=PULSE_LINE_MAX_CHARS, allow_split=False)
         if topic is not None and (chat, topic) in self._gone_topics:
@@ -44416,6 +44460,13 @@ class AgentChannel:
                                silent: bool) -> Any:
         """``payload`` in General with the note naming its topic: appended when it fits,
         otherwise posted on its own right after, so no part of the reply is cut."""
+        # #1143: a STATUS PULSE line carries JSON after the header and must stay parseable;
+        # never append the General note to it. Other replies (including other envelopes) keep
+        # the note as before so readers still learn which topic the message was for.
+        envelope, _body = parse_message(payload or "")
+        if envelope.type == MessageType.STATUS \
+                and (envelope.intent or "").strip().upper() == "PULSE":
+            return await self._post(payload, None, entities, plain, destination, None, silent)
         # The topic's id, not its name: a name such as "@CodexBot deploy" would address a peer.
         note = f"(meant for topic #{thread_id}, which is closed or deleted)"
         if utf16_length(payload) + 2 + utf16_length(note) <= self.config.limits.max_message_chars:
