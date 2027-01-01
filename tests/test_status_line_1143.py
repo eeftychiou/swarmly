@@ -44,7 +44,7 @@ class RecordingBot:
         return None
 
 
-def _channel(*, bot=None, topic_id=0, style=None):
+def _channel(*, bot=None, topic_id=0, style=None, existing=False):
     kwargs = {"heartbeat_topic_id": topic_id}
     if style is not None:
         kwargs["heartbeat_style"] = style
@@ -54,7 +54,8 @@ def _channel(*, bot=None, topic_id=0, style=None):
     channel._clock = lambda: NOW
     channel.bot = bot or RecordingBot()
     channel._sender = None
-    channel._pulse_message = lambda: None
+    channel._pulse_message = (lambda: (GROUP, topic_id or None, 55)) if existing \
+        else (lambda: None)
     channel._save_topic_cards = lambda: None
     channel.owed_item_reader = lambda _repo, _label: "open"
     return channel
@@ -62,7 +63,7 @@ def _channel(*, bot=None, topic_id=0, style=None):
 
 def _add_escaped_cards(channel, count=40):
     for index in range(count):
-        title = ("&" * 120) + f" card {index}"
+        title = ("&" * 80 + "<" * 40) + f" card {index}"
         card = cards_mod.Card(
             id=f"c{index:02d}", kind=cards_mod.MONITOR, chat_id=GROUP,
             message_id=100 + index, title=title, repo=REPO,
@@ -100,6 +101,29 @@ class EscapedFitTests(unittest.TestCase):
         self.assertEqual(status.get("pending_approvals_total"), 40)
 
 
+class EscapedEditFitTests(unittest.TestCase):
+    def test_edit_style_fits_on_plain_text_length_not_escaped_length(self):
+        edit_ch = _channel(topic_id=42, style="edit", existing=True)
+        _add_escaped_cards(edit_ch, 40)
+        run(edit_ch._heartbeat_tick(now=NOW))
+        self.assertEqual(len(edit_ch.bot.edits), 1, edit_ch.bot.edits)
+        edit_text = edit_ch.bot.edits[0]["text"]
+        self.assertLessEqual(utf16_length(edit_text), 4096)
+        edit_payload = _parse_pulse(edit_text)
+        edit_rows = (edit_payload.status or {}).get("pending_approvals") or []
+        self.assertGreater(len(edit_rows), 0)
+
+        post_ch = _channel(topic_id=42, style="repost")
+        _add_escaped_cards(post_ch, 40)
+        run(post_ch._heartbeat_tick(now=NOW))
+        self.assertEqual(len(post_ch.bot.sent), 1)
+        post_payload = _parse_pulse(post_ch.bot.sent[0]["text"])
+        post_rows = (post_payload.status or {}).get("pending_approvals") or []
+        self.assertGreater(len(edit_rows), len(post_rows),
+                           "the plain-text edit path did not keep more rows than the "
+                           "HTML-escaped post path")
+
+
 class GeneralFallbackTests(unittest.TestCase):
     def test_pulse_topic_missing_General_fallback_still_parses(self):
         bot = RecordingBot(fail_topic=True)
@@ -121,6 +145,16 @@ class GeneralFallbackTests(unittest.TestCase):
         self.assertEqual(payload.alias, "Hermes")
         self.assertEqual(len(bot.sent), 1,
                          "the General fallback posted extra messages for a machine line")
+
+    def test_non_pulse_envelope_moved_to_general_keeps_the_topic_note(self):
+        bot = RecordingBot(fail_topic=True)
+        channel = _channel(bot=bot, topic_id=42, style="repost")
+        line = "[A2A v1.1] NOTE to=* intent=FYI\n\nhello"
+        run(channel._send_with_retry(line, None, chat_id=GROUP, thread_id=42))
+        self.assertTrue(bot.sent, "the NON-pulse envelope did not fall back to General")
+        text = bot.sent[0]["text"]
+        self.assertIn("meant for topic #42", text,
+                      "a non-pulse envelope lost its General topic note")
 
 
 if __name__ == "__main__":

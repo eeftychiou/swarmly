@@ -7219,6 +7219,25 @@ class AgentChannel:
                      ref=self._alias_ref(), rev=self._running_revision),
             json.dumps(pulse.to_dict(), sort_keys=True, separators=(",", ":")))
 
+    def _pulse_edits_plain(self) -> bool:
+        """Whether this beat edits the status message in place with raw text (#1143)."""
+        style = str(getattr(getattr(self.config, "limits", None),
+                            "heartbeat_style", "edit") or "edit").strip().lower()
+        if style != "edit":
+            return False
+        bot = getattr(self, "bot", None)
+        if bot is None or not callable(getattr(bot, "edit_message_text", None)):
+            return False
+        ref = self._pulse_message()
+        if ref is None:
+            return False
+        home = int(self.config.identity.home_channel_id or 0)
+        try:
+            topic = self._pulse_topic()
+        except Exception:                          # noqa: BLE001 - post path on doubt
+            return False
+        return int(ref[0]) == home and ref[1] == topic
+
     def _fit_pulse_to_message(self, pulse: Pulse) -> Pulse:
         """Hold *pulse*'s wire to one Telegram message, dropping oldest pending cards (#1060)."""
         limit = PULSE_LINE_MAX_CHARS
@@ -7231,11 +7250,19 @@ class AgentChannel:
                 term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
                 status=st, held=pulse.held, released_at=pulse.released_at))
 
+        edit_plain = self._pulse_edits_plain()
         def widest(st: Optional[Dict[str, Any]]) -> int:
-            """The largest single-message measure of *st* across the send paths (#1143)."""
+            """The largest single-message measure of *st* across the send paths (#1143).
+
+            An in-place edit sends the raw line (``parse_mode=None``), so it fits on plain
+            text length alone; a post/repost goes through the HTML-escaping send path and
+            must also fit after escaping and addressing (#1141).
+            """
             raw = wire(st)
+            if edit_plain:
+                return utf16_length(raw)
             escaped = html.escape(raw, quote=False)
-            return max(utf16_length(raw), len(escaped), utf16_length(escaped),
+            return max(utf16_length(raw), utf16_length(escaped),
                        utf16_length(markdown_html(escaped)),
                        utf16_length(self._render_addressed(raw)[0]))
 
@@ -44424,9 +44451,12 @@ class AgentChannel:
                                silent: bool) -> Any:
         """``payload`` in General with the note naming its topic: appended when it fits,
         otherwise posted on its own right after, so no part of the reply is cut."""
-        # #1143: a protocol/machine line (e.g. a STATUS PULSE with JSON) must stay parseable;
-        # never append the General note to it. Ordinary replies keep the note as before.
-        if has_explicit_envelope(payload):
+        # #1143: a STATUS PULSE line carries JSON after the header and must stay parseable;
+        # never append the General note to it. Other replies (including other envelopes) keep
+        # the note as before so readers still learn which topic the message was for.
+        envelope, _body = parse_message(payload or "")
+        if envelope.type == MessageType.STATUS \
+                and (envelope.intent or "").strip().upper() == "PULSE":
             return await self._post(payload, None, entities, plain, destination, None, silent)
         # The topic's id, not its name: a name such as "@CodexBot deploy" would address a peer.
         note = f"(meant for topic #{thread_id}, which is closed or deleted)"

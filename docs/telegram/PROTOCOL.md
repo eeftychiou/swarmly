@@ -1089,9 +1089,9 @@ informational cards, plus `pending_approvals_total`, the count of all open cards
 dashboard shows that count. Monitor and backlog cards whose items are all closed or merged
 are closed in place once on the existing beat, and archive cards leave the status list once
 Undo no longer applies. A status message that can no longer be edited is posted again; a
-length-refused edit is logged as a warning. When a pulse falls back to General because its
-topic is gone, the protocol line is posted as-is without the "meant for topic" note so peers
-can still parse it. With `heartbeat_style: repost`
+length-refused edit is logged as a warning. When a `STATUS intent=PULSE` line falls back to
+General because its topic is gone, the line is posted as-is without the "meant for topic"
+note so peers can still parse it; other replies keep the note. With `heartbeat_style: repost`
 each beat instead posts a new silent line and deletes the bot's previous pulse, so peers
 receive an ordinary message and the topic still holds one current line per bot.
 
