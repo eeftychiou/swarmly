@@ -37680,6 +37680,29 @@ class AgentChannel:
             return []
         return parents
 
+    def _item_linked_in_topic(self, store: Any, repo_s: str, num: int, tid: int) -> bool:
+        """Whether an open registry link for ``repo_s#num`` is already in topic *tid*."""
+        from swarmly.state import keys as K
+        try:
+            topic = store.read(K.topic(int(tid))) or {}
+        except Exception:                              # noqa: BLE001
+            topic = {}
+        if not isinstance(topic, dict):
+            return False
+        if str(topic.get("status") or "open") == "closed" or topic.get("archived"):
+            return False
+        want = (str(repo_s or "").strip().lower(), int(num))
+        for link in topic.get("links") or ():
+            if not isinstance(link, dict):
+                continue
+            if str(link.get("added_by") or "") == "legacy":
+                continue
+            if str(link.get("status") or "open") == "closed":
+                continue
+            if self.state_link._github_item_key(link.get("ref")) == want:
+                return True
+        return False
+
     async def _item_placed_in_topic(self, store: Any, repo: str, number: int,
                                     chat_id: Any, thread_id: Any, *,
                                     kind_hint: str = "") -> bool:
@@ -37703,6 +37726,10 @@ class AgentChannel:
             if (p_repo, p_num) == (repo_s, num):
                 continue
             if self._single_item_placed_in_topic(store, p_repo, p_num, chat_id, tid):
+                return True
+            # #1120: a PR whose text references an item already linked in this topic
+            # belongs here at once -- the transport would link it there on the next poll.
+            if self._item_linked_in_topic(store, p_repo, int(p_num), tid):
                 return True
         return False
 

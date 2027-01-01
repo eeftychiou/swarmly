@@ -50,6 +50,29 @@ def peer_alias(channel: Any, handle: str) -> str:
                            config=getattr(channel, "config", None))
 
 
+def _admin_handles(channel: Any) -> Set[str]:
+    """The admin's handles and ids, and any peer alias that is the owner (a person, #1120)."""
+    config = getattr(channel, "config", None)
+    identity = getattr(config, "identity", None)
+    out: Set[str] = set()
+    for raw in (getattr(identity, "maintainer_username", None),
+                getattr(identity, "admin_user_id", None)):
+        name = _norm(raw)
+        if name:
+            out.add(name)
+    peers = getattr(config, "peers", {}) or {}
+    try:
+        owners = list(getattr(config, "owner_peers", lambda: [])() or [])
+    except Exception:                              # noqa: BLE001 - unknown is not the admin
+        owners = []
+    for alias in owners:
+        out.add(_norm(alias))
+        target = peers.get(alias) if isinstance(peers, dict) else None
+        if target:
+            out.add(_norm(target))
+    return {name for name in out if name}
+
+
 def _handle_for(channel: Any, alias: str) -> str:
     target = (getattr(channel.config, "peers", {}) or {}).get(alias)
     if not target:
@@ -279,7 +302,10 @@ async def after_reply(channel: Any, event: Any, text: str,
     held: List[Dict[str, Any]] = []
     drop: Set[int] = set()
     from swarmly.telegram.topic_open import issue_refs
+    people = _admin_handles(channel)
     for handle, block, indices in handoff_blocks_indexed(text):
+        if _norm(handle) in people:
+            continue                               # addressed to the admin: never held (#1120)
         refs = builds.github_refs(block, default_repo, topic_ids)
         if not refs:
             refs = [(default_repo, int(ref.lstrip("#")))

@@ -88,6 +88,8 @@ def depends_on(body: str, default_repo: str = "", *, own: int = 0
     errors: List[str] = []
     for match in matches:
         value = str(match.group(1) or "").strip()
+        if value and value.rstrip(".").strip().lower() == "none":
+            continue                               # explicit "none": no dependencies
         parsed = extract_refs(value, default_repo, own=own)
         if not value:
             errors.append("Depends on: names no issue")
