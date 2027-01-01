@@ -889,6 +889,10 @@ class SubprocessAdapter(AgentAdapter):
     """
 
     default_stall_seconds: float = 0.0
+    #: Tool-call timeout assumed when a streamed event names none (#1063).
+    default_tool_timeout: float = 300.0
+    #: Extra time past a tool call's own timeout before the turn is killed as stalled.
+    tool_timeout_margin: float = 60.0
 
     def __init__(self, alias: str, settings: Optional[AdapterSettings] = None,
                  runner: Optional[Runner] = None,
@@ -913,6 +917,12 @@ class SubprocessAdapter(AgentAdapter):
         # make a hung one look alive. Times are monotonic; a discussion missing from here has
         # no run this adapter can see, so the caller falls back to "since the turn started".
         self._output_at: Dict[str, float] = {}
+        # #1063: open tool calls and the last tool call seen, keyed like _output_at so two
+        # parallel topics never mix their limits.
+        self._open_tools: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._last_tool: Dict[str, str] = {}
+        # Wakes the stall watcher as soon as a tool_call/tool_result changes the limit.
+        self._stall_wake: Dict[str, asyncio.Event] = {}
         self._run_key: contextvars.ContextVar[str] = contextvars.ContextVar(
             "a2a_run_key", default="")
         #: The prompt this task's CLI reads on stdin, when argv could not carry it (#179).
@@ -932,6 +942,107 @@ class SubprocessAdapter(AgentAdapter):
     def _note_output(self) -> None:
         """Record that this task's CLI said something just now."""
         self._output_at[self._run_key.get()] = time.monotonic()
+
+    # -- open tool calls and their own timeout (#1063) -------------------------------
+    def _observe_stream_line(self, raw: bytes) -> None:
+        """Track tool calls in a streamed JSON event line, for the stall watchdog."""
+        line = raw.strip()
+        if not line.startswith(b"{"):
+            return
+        try:
+            event = json.loads(line.decode("utf-8", "ignore"))
+        except (ValueError, UnicodeError):
+            return
+        if isinstance(event, dict) and isinstance(event.get("type"), str):
+            self._note_tool_event(event)
+
+    def _event_tool_timeout(self, event: Dict[str, Any]) -> float:
+        """The timeout a tool_call/tool_use event asks for, or the default tool wait."""
+        source: Any = event.get("input")
+        if not isinstance(source, dict):
+            source = event.get("arguments")
+        if not isinstance(source, dict):
+            source = event
+        for key, scale in (("timeout_ms", 0.001), ("timeoutMs", 0.001),
+                           ("timeout_seconds", 1.0), ("timeoutSeconds", 1.0)):
+            number = _positive_number(source.get(key))
+            if number is not None:
+                return number * scale
+        number = _positive_number(source.get("timeout"))
+        if number is not None:
+            return number / 1000.0 if number >= 1000 else number
+        return max(0.0, float(self.default_tool_timeout))
+
+    def _open_tool_call(self, key: str, call_id: Any, name: Any,
+                        event: Dict[str, Any]) -> None:
+        tool = str(name or "tool")
+        ident = str(call_id) if call_id not in (None, "") else f"{tool}-{time.monotonic_ns()}"
+        timeout = self._event_tool_timeout(event)
+        margin = max(0.0, float(self.tool_timeout_margin))
+        self._last_tool[key] = tool
+        self._open_tools.setdefault(key, {})[ident] = {
+            "name": tool,
+            "deadline": time.monotonic() + timeout + margin,
+        }
+        self._wake_stall_watcher(key)
+
+    def _close_tool_call(self, key: str, call_id: Any) -> None:
+        open_calls = self._open_tools.get(key)
+        if not open_calls:
+            return
+        if call_id in (None, ""):
+            open_calls.clear()
+        else:
+            open_calls.pop(str(call_id), None)
+        if not open_calls:
+            self._open_tools.pop(key, None)
+        self._wake_stall_watcher(key)
+
+    def _wake_stall_watcher(self, key: str) -> None:
+        wake = self._stall_wake.get(key)
+        if wake is not None:
+            wake.set()
+
+    def _note_tool_event(self, event: Dict[str, Any]) -> None:
+        key = self._run_key.get()
+        kind = event.get("type")
+        if kind == "tool_call":
+            self._open_tool_call(key, event.get("callId") or event.get("call_id")
+                                 or event.get("id"),
+                                 event.get("tool") or event.get("name"), event)
+            return
+        if kind == "tool_result":
+            self._close_tool_call(key, event.get("callId") or event.get("call_id")
+                                  or event.get("id"))
+            return
+        if kind in ("assistant", "user", "message"):
+            message = event.get("message")
+            content = (message.get("content") if isinstance(message, dict)
+                       else event.get("content"))
+            if not isinstance(content, list):
+                return
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_use":
+                    self._open_tool_call(key, block.get("id") or block.get("callId")
+                                         or block.get("call_id"),
+                                         block.get("name") or block.get("tool"), block)
+                elif btype == "tool_result":
+                    self._close_tool_call(key, block.get("tool_use_id")
+                                          or block.get("callId") or block.get("call_id"))
+
+    def _stall_remaining(self, stall: float, started: float, now: float) -> float:
+        """Seconds until the watchdog should end the run: a tool call's own limit while one
+        is open, otherwise the plain silence limit (#1063)."""
+        key = self._run_key.get()
+        open_calls = self._open_tools.get(key)
+        if open_calls:
+            deadline = max(float(call.get("deadline", now)) for call in open_calls.values())
+            return deadline - now
+        last = self.last_output_at() or started
+        return stall - (now - last)
 
     def use_child_registry(self, path: Optional[Path]) -> None:
         """Persist the pids of the CLIs this adapter starts, so a restart can reap orphans."""
@@ -1085,6 +1196,11 @@ class SubprocessAdapter(AgentAdapter):
 
     async def _run(self, argv: Sequence[str]) -> Any:
         hard = self._run_timeout()
+        run_key = self._run_key.get()
+        self._open_tools.pop(run_key, None)          # a retried run starts no tool call
+        self._last_tool.pop(run_key, None)
+        wake = asyncio.Event()
+        self._stall_wake[run_key] = wake
         logger.debug("%s: running %s in %s (timeout %ss)", self.alias, _describe_argv(argv),
                      self.settings.cwd or ".", hard)
         started = time.monotonic()
@@ -1105,12 +1221,19 @@ class SubprocessAdapter(AgentAdapter):
         async def _watch_stall() -> None:
             nonlocal stalled
             while True:
-                last = self.last_output_at() or started
-                remaining = stall - (time.monotonic() - last)
+                remaining = self._stall_remaining(stall, started, time.monotonic())
                 if remaining <= 0:
                     stalled = True
                     return
-                await asyncio.sleep(min(remaining, 5.0))
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=min(remaining, 5.0))
+                except asyncio.TimeoutError:
+                    pass
+
+        def _last_tool_note() -> str:
+            tool = self._last_tool.get(run_key)
+            return f"; last tool call: {tool}" if tool else ""
 
         stall_task = asyncio.ensure_future(_watch_stall()) if stall > 0 else None
         try:
@@ -1133,11 +1256,12 @@ class SubprocessAdapter(AgentAdapter):
                         pass
                     elapsed = time.monotonic() - started
                     logger.warning(
-                        "%s: CLI run %s after %.1fs; killing pid %s",
+                        "%s: CLI run %s after %.1fs; killing pid %s%s",
                         self.alias,
                         f"stalled ({stall:g}s without output)" if stalled else "ended by TimeoutError",
                         elapsed,
                         getattr(process, "pid", "?"),
+                        _last_tool_note(),
                     )
                     await _kill(process)
                     self._forget_child(process)
@@ -1154,8 +1278,9 @@ class SubprocessAdapter(AgentAdapter):
             except (asyncio.CancelledError, Exception):
                 pass
             elapsed = time.monotonic() - started
-            logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s", self.alias,
-                           type(exc).__name__, elapsed, getattr(process, "pid", "?"))
+            logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s%s",
+                           self.alias, type(exc).__name__, elapsed,
+                           getattr(process, "pid", "?"), _last_tool_note())
             await _kill(process)
             self._forget_child(process)
             raise _RunTimeout(bytes(buffers[0]), bytes(buffers[1]),
@@ -1166,9 +1291,9 @@ class SubprocessAdapter(AgentAdapter):
                 stall_task.cancel()
             # A /stop cancels the wait, not the program: end it too, or it keeps
             # running (and editing files) after the channel has moved on.
-            logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s", self.alias,
-                           type(exc).__name__, time.monotonic() - started,
-                           getattr(process, "pid", "?"))
+            logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s%s",
+                           self.alias, type(exc).__name__, time.monotonic() - started,
+                           getattr(process, "pid", "?"), _last_tool_note())
             await _kill(process)
             self._forget_child(process)                     # it is gone, not orphaned (#68)
             raise
@@ -1220,12 +1345,24 @@ class SubprocessAdapter(AgentAdapter):
         tripped = []
 
         async def pump(stream: Any, sink: bytearray) -> None:
+            partial = bytearray()
             while True:
                 chunk = await stream.read(65536)
                 if not chunk:                            # EOF: the CLI closed its side
+                    if partial:
+                        self._observe_stream_line(bytes(partial))
                     return
                 sink.extend(chunk)
                 self._note_output()
+                partial.extend(chunk)
+                while True:
+                    newline = partial.find(b"\n")
+                    if newline < 0:
+                        break
+                    self._observe_stream_line(bytes(partial[:newline]))
+                    del partial[:newline + 1]
+                if len(partial) > 4_000_000:             # an unterminated non-JSON line
+                    partial.clear()
                 scanner = self.honeytokens
                 if scanner and not tripped:
                     # security.honeytokens: a planted token in the live output ends the run
@@ -1487,6 +1624,21 @@ def _decode(raw: Optional[bytes]) -> str:
     if not raw:
         return ""
     return raw.decode("utf-8", errors="replace")
+
+
+def _positive_number(value: Any) -> Optional[float]:
+    """A positive numeric timeout, or None for anything else (#1063)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if number > 0 else None
+    return None
 
 
 def looks_like_event_stream(text: str) -> bool:
