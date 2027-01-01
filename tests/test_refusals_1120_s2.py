@@ -151,6 +151,27 @@ class ReviewerAssignOnLinkedRolesTests(RefusedHandoffCase):
                     self.assertEqual(link.get("reviewers") or [], [])
                     self.assertEqual(link.get("assignees") or [], [])
 
+    def test_reviewer_on_tracking_link_moves_to_assignees_when_link_becomes_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tracking = self._links()[0]
+            self.start_swarm(tmp, topics=((T1, "Review design", (tracking,)),))
+            coord = self.channels["Claudebot"]
+
+            async def approve():
+                await coord.state_link.approve_item(HANDOFF_REPO, 1069,
+                                                    by="admin:1", source="card")
+
+            run(approve())
+            self.coordinator_reply("ASSIGN: @Codex L1 as reviewer", message_id=602)
+            self.coordinator_reply("LINK: #1069 as work", message_id=603)
+            data = coord.state_link.store.read(K.topic(T1)) or {}
+            link = next(lk for lk in data.get("links") or [] if lk.get("id") == "L1")
+            self.assertEqual(link.get("role"), "work")
+            self.assertEqual(link.get("reviewers") or [], [])
+            roles = [(a.get("agent"), a.get("as"))
+                     for a in link.get("assignees") or []]
+            self.assertIn(("Codex", "reviewer"), roles, roles)
+
     def test_developer_still_needs_a_work_item_on_tracking_and_reference_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             tracking, reference = self._links()
@@ -230,6 +251,32 @@ class GroupedRefusalNoticeTests(RefusedHandoffCase):
             self.assertNotIn("Approve #N", lines[0])
             self.assertEqual(len(briefs), 1, briefs)
 
+    def test_two_titled_items_with_one_cause_give_one_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            coord = self.channels["Claudebot"]
+            for number in (1069, 1070):
+                run(coord.state_link.approve_item(HANDOFF_REPO, number,
+                                                  by="admin:1", source="card"))
+            self.coordinator_reply(
+                "LINK: #1069 as work — Design A\n"
+                "LINK: #1070 as work — Fix B", message_id=702)
+            for number in (1069, 1070):
+                run(coord.state_link.deny_item(HANDOFF_REPO, number,
+                                               by="admin:1", source="card"))
+            briefs = []
+            coord._run_own_task = (
+                lambda text, chat, thread, name="": briefs.append(text))
+            self.coordinator_reply(
+                "PHASE: #1069 review\nPHASE: #1070 review", message_id=703)
+            notices = [row["text"] for row in coord._test_sender.sent
+                       if "Registry refused" in row["text"]]
+            self.assertTrue(notices, coord._test_sender.sent)
+            lines = [ln for text in notices for ln in text.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, notices)
+            self.assertIn("Approve #1069 and #1070", lines[0])
+            self.assertEqual(len(briefs), 1, briefs)
+
 
 class RefusalNoticeUnitTests(unittest.TestCase):
     def test_open_work_and_tracked_in_topic_fold_into_one_line(self):
@@ -248,6 +295,31 @@ class RefusalNoticeUnitTests(unittest.TestCase):
             ("LINK: #2 as work",
              "o/r#2 is not approved: parent #9 is not approved by the admin")])
         self.assertEqual(len(notice.splitlines()), 2, notice)
+
+    def test_link_id_refusal_reads_item_number_from_reason(self):
+        from swarmly.telegram.refusal_notice import format_notice
+        notice = format_notice([
+            ("LINK: L1 as work",
+             "o/r#1069 (Design A) is not approved by the admin; only the admin's "
+             "approval card or a Telegram message naming it approves an item")])
+        self.assertIn("Approve #1069", notice)
+        self.assertNotIn("Approve #N", notice)
+
+    def test_unapproved_parent_is_the_approve_target(self):
+        from swarmly.telegram.refusal_notice import format_notice
+        notice = format_notice([
+            ("LINK: #601 as work",
+             "o/r#601 is not approved: parent #600 is not approved by the admin")])
+        self.assertIn("Approve #600", notice)
+        self.assertNotIn("Approve #601", notice)
+
+    def test_reviewers_show_in_topic_search_and_assignees(self):
+        from swarmly.telegram import topic_filter
+        record = {"title": "Design topic", "links": [
+            {"role": "reference", "title": "Design",
+             "reviewers": [{"agent": "Codex", "as": "reviewer"}]}]}
+        self.assertTrue(topic_filter.Filters(search="Codex").search_ok(record))
+        self.assertEqual(topic_filter.assignees_of(record["links"][0]), ["Codex"])
 
 
 class HeldReportTests(RefusedHandoffCase):
@@ -313,7 +385,7 @@ class HeldReportTests(RefusedHandoffCase):
 
 
 class RefusalReportGuardTests(RefusedHandoffCase):
-    def test_after_reply_failure_still_reports_the_refusal(self):
+    def test_after_reply_failure_still_reports_and_never_posts_unfiltered(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.start_swarm(tmp)
             coord = self.channels["Claudebot"]
@@ -322,11 +394,35 @@ class RefusalReportGuardTests(RefusedHandoffCase):
                 lambda text, chat, thread, name="": briefs.append(text))
             with mock.patch("swarmly.telegram.handoff_holds.refused_entries",
                             side_effect=RuntimeError("boom")):
-                self.coordinator_reply("LINK: #1069 as work", message_id=730)
+                self.coordinator_reply(
+                    "LINK: #1069 as work\n@HermesBot: build o/r#1069",
+                    message_id=730)
             told = self.sent("Claudebot")
             self.assertIn("Registry refused", told)
-            self.assertIn("LINK: #1069 as work", told)
+            self.assertIn("LINK: #1069", told)
+            self.assertNotIn("build o/r#1069", told,
+                             "the reply reached peers unfiltered after a hold failure")
             self.assertEqual(len(briefs), 1, briefs)
+
+    def test_a_failing_reporter_falls_back_once_without_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            coord = self.channels["Claudebot"]
+            calls = []
+
+            async def failing(*args, **kwargs):
+                calls.append((args, kwargs))
+                raise RuntimeError("reporter down")
+
+            coord.state_link.report_refusals = failing
+            self.coordinator_reply(
+                "LINK: #1069 as work\n@HermesBot: build o/r#1069",
+                message_id=731)
+            self.assertEqual(len(calls), 1, calls)
+            self.assertEqual(len(self.held()), 1, self.held())
+            notices = [row["text"] for row in coord._test_sender.sent
+                       if "Held hand-off" in row["text"]]
+            self.assertEqual(len(notices), 1, notices)
 
 
 if __name__ == "__main__":
