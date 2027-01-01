@@ -2393,9 +2393,14 @@ class GitHubWatcher:
         parent = approvals_mod.inherits_approval(
             store, repo, number, body=raw.get("body") or "", author=login,
             swarm_logins=swarm_logins, parents=parents, closed_parents=closed_parents)
-        if parent is None:
-            return False
-        key = f"{repo.lower()}#{parent}"
+        key = f"{repo.lower()}#{parent}" if parent is not None else ""
+        if not key:
+            anchor = approvals_mod.find_topic_scope_anchor(
+                store, repo, number, body=raw.get("body") or "", author=login,
+                swarm_logins=swarm_logins, default_repo=repo)
+            if anchor is None:
+                return False
+            key = f"{str(anchor[0]).lower()}#{int(anchor[1])}"
         try:
             ok = await approvals_mod.record_approval(
                 store, repo, number, by=f"github:{login}", source="inherited",
@@ -2441,12 +2446,18 @@ class GitHubWatcher:
             parent = approvals_mod.inherits_approval(
                 store, repo, number, body=body, author=login,
                 swarm_logins=swarm_logins, closed_parents=closed_parents)
-            if parent is None:
-                continue
+            anchor_key = f"{repo.lower()}#{parent}" if parent is not None else ""
+            if not anchor_key:
+                anchor = approvals_mod.find_topic_scope_anchor(
+                    store, repo, number, body=body, author=login,
+                    swarm_logins=swarm_logins, default_repo=repo)
+                if anchor is None:
+                    continue
+                anchor_key = f"{str(anchor[0]).lower()}#{int(anchor[1])}"
             requests.append({
                 "repo": repo, "number": number, "by": f"github:{login}",
                 "source": "inherited", "at": _utc(),
-                "inherited_from": f"{repo.lower()}#{parent}",
+                "inherited_from": anchor_key,
             })
         if not requests:
             return 0
@@ -2465,14 +2476,26 @@ class GitHubWatcher:
     _PART_OF_NUM = re.compile(r"(?i)\bpart\s+of:?\s+#(\d+)\b")
     _BRANCH_ISSUE = re.compile(r"(?:^|/)(\d+)(?:-|_|$)")
 
-    def _pr_issue_refs(self, raw: Dict[str, Any]) -> List[int]:
-        """Issue numbers referenced by a PR's body (Closes/Part of) or branch name (#894)."""
+    def _pr_issue_refs(self, raw: Dict[str, Any], repo: str = "") -> List[int]:
+        """Issue numbers referenced by a PR's body (any wording) or branch name (#894).
+
+        #1132: a body reference to any item already in a topic counts, whatever the
+        wording (plain mention, tracked in, Fixes, ...); the branch fallback is routing
+        only and never approves the PR.
+        """
+        from swarmly.state import approvals as approvals_mod
         body = str(raw.get("body") or "")
         seen = set()
         refs: List[int] = []
         for pattern in (self._CLOSES, self._PART_OF_NUM):
             for hit in pattern.findall(body):
                 num = int(hit)
+                if num > 0 and num not in seen:
+                    seen.add(num)
+                    refs.append(num)
+        if repo:
+            for _ref_repo, ref_num in approvals_mod.extract_item_refs(body, repo):
+                num = int(ref_num)
                 if num > 0 and num not in seen:
                     seen.add(num)
                     refs.append(num)
@@ -2508,7 +2531,7 @@ class GitHubWatcher:
         if not self._is_swarm_pr_author(raw):
             return False
         if repo and self.channel is not None:
-            for issue_num in self._pr_issue_refs(raw):
+            for issue_num in self._pr_issue_refs(raw, repo):
                 target = await self._linked_or_reopened_topic(repo, issue_num)
                 if target is None or target[1] is None:
                     continue
@@ -2810,8 +2833,10 @@ class GitHubWatcher:
             if self._is_swarm_pr_author(raw):
                 # #894/#886: reopen a closed linked parent first, so a body Part of/Closes
                 # reference can inherit the approved parent's approval before the card.
-                for parent in approvals_mod.parent_refs(raw.get("body") or ""):
-                    await self._linked_or_reopened_topic(repo, parent)
+                for p_repo, parent in approvals_mod.extract_item_refs(
+                        raw.get("body") or "", repo):
+                    if str(p_repo).strip().lower() == str(repo).strip().lower():
+                        await self._linked_or_reopened_topic(repo, int(parent))
                 await self._record_inherited_approval(project, raw)
                 if self._item_approved(repo, number):
                     await self._route_new_pr(project, raw)
