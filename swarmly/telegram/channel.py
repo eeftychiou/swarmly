@@ -37725,10 +37725,16 @@ class AgentChannel:
                 return False
         except Exception:                              # noqa: BLE001
             return False
+        meta_fn = getattr(self.state_link, "_github_item_meta", None)
         for p_repo, p_num in await self._pr_issue_parents(store, repo_s, num, tid):
             try:
                 if not approvals_mod.is_approved(store, p_repo, int(p_num)):
                     continue
+                if callable(meta_fn):
+                    p_meta = await meta_fn(p_repo, int(p_num))
+                    if isinstance(p_meta, dict) \
+                            and str(p_meta.get("state") or "").strip().lower() == "closed":
+                        continue
             except Exception:                          # noqa: BLE001
                 continue
             try:

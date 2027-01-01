@@ -1083,17 +1083,19 @@ def author_login(raw: Any) -> str:
 
 def inherits_approval(store: Any, repo: str, number: int, *, body: Any,
                       author: Any, swarm_logins: Sequence[str],
-                      parents: Optional[Sequence[int]] = None) -> Optional[int]:
+                      parents: Optional[Sequence[int]] = None,
+                      closed_parents: Optional[Sequence[int]] = None) -> Optional[int]:
     """The approved parent number if ``repo#number`` inherits its approval, else None.
 
     Inheritance requires the author's login to be one of *swarm_logins* (never a body
-    signature) and a ``Part of`` / ``Closes`` reference to an approved parent.
+    signature) and a ``Part of`` / ``Closes`` reference to an open, approved parent.
     """
     login = str(author or "").strip().lstrip("@").lower()
     known = {str(name or "").strip().lstrip("@").lower() for name in swarm_logins or ()}
     if not login or login not in known:
         return None
     numbers = list(parents) if parents is not None else parent_refs(body)
+    closed = {int(p) for p in (closed_parents or ())}
     try:
         mine = store.read(K.approval(repo, number))
     except Exception:                              # noqa: BLE001 - unreadable fails closed
@@ -1101,7 +1103,7 @@ def inherits_approval(store: Any, repo: str, number: int, *, body: Any,
     if _record_decision(mine) is False:
         return None
     for parent in numbers:
-        if parent == int(number):
+        if parent == int(number) or parent in closed:
             continue
         if is_approved(store, repo, parent):
             return parent

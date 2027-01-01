@@ -39,6 +39,7 @@ class RegistryOps:
                  effort_resolver: Optional[Callable[[int, str, str], Tuple[str, str]]] = None,
                  config: Any = None,
                  project_resolver: Optional[Callable[[], Optional[Any]]] = None,
+                 approval_reasons: Optional[Dict[Tuple[str, int], str]] = None,
                  ) -> None:
         self.store = store
         self.home = int(home)
@@ -50,6 +51,7 @@ class RegistryOps:
         self.effort_resolver = effort_resolver
         self.config = config
         self.project_resolver = project_resolver
+        self.approval_reasons = dict(approval_reasons or {})
 
     def is_home(self, thread_id: int) -> bool:
         """Whether *thread_id* is its project's home topic (#983): no work happens there."""
@@ -149,9 +151,14 @@ class RegistryOps:
         """Refuse an unapproved GitHub item (#967): LINK work/tracking, ASSIGN, PHASE."""
         if is_approved(self.store, repo, number):
             return
-        name = f"{str(repo).strip().lower()}#{int(number)}"
-        if label and label not in (name, f"#{int(number)}", f"{repo}#{int(number)}"):
+        repo_s = str(repo).strip().lower()
+        num = int(number)
+        name = f"{repo_s}#{num}"
+        if label and label not in (name, f"#{num}", f"{repo}#{num}"):
             name += f" ({label})"
+        why = self.approval_reasons.get((repo_s, num))
+        if why:
+            raise ValueError(f"{name} is not approved: {why}")
         raise ValueError(
             f"{name} is not approved by the admin; only the admin's approval card or a "
             f"Telegram message naming it approves an item")
