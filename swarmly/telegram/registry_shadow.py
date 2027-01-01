@@ -325,7 +325,12 @@ class RegistryShadow:
         """``L2 #256 review [DeepSeek developer]`` for a work item, the title otherwise."""
         name = f"{link.get('id', '?')} {link.get('title') or link.get('ref', '?')}"
         if link.get("role") != "work":
-            return name if link.get("added_by") != "legacy" else str(link.get("title") or name)
+            if link.get("added_by") == "legacy":
+                return str(link.get("title") or name)
+            who = ", ".join(
+                f"{a.get('agent')} {a.get('as')}"
+                for a in link.get("reviewers") or [])
+            return f"{name} [{who}]" if who else name
         who = ", ".join(
             f"{a.get('agent')} {a.get('as')}"
             + (f" effort {a.get('effort')}" if a.get("effort") else

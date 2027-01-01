@@ -179,7 +179,8 @@ function topicCard(topic) {
       link.phase));
     if (link.stalled) line.append(el("span", "sub",
       "no phase change for " + ago(link.phase_age)));
-    const who = (link.assignees || []).filter((a) => a.agent)
+    const who = [...(link.assignees || []), ...(link.reviewers || [])]
+      .filter((a) => a.agent)
       .map((a) => {
         let text = a.agent + (a.as ? " " + a.as : "");
         if (a.effort) text += " effort " + a.effort;

@@ -2133,7 +2133,7 @@ class StateLink:
                 out["applied"] = False
             return False
         if not defer_report:
-            await self._report_refusals(chat_id, thread_id, refusals, wake=wake)
+            await self.report_refusals(chat_id, thread_id, refusals, wake=wake)
         await self._report_effort_notes(chat_id, thread_id, effort_notes)
         post_move = getattr(self.channel, "_post_move_refusal_card", None)
         if callable(post_move):
@@ -2416,10 +2416,10 @@ class StateLink:
                 out.append((describe_line(line), said[len("refused:"):].strip()))
         return out
 
-    async def _report_refusals(self, chat_id: int, thread_id: Optional[int],
-                               refusals: List[Tuple[str, str]], *,
-                               wake: bool = True,
-                               held: Optional[List[Dict[str, Any]]] = None) -> None:
+    async def report_refusals(self, chat_id: int, thread_id: Optional[int],
+                              refusals: List[Tuple[str, str]], *,
+                              wake: bool = True,
+                              held: Optional[List[Dict[str, Any]]] = None) -> None:
         """Log every refused control line and report it back visibly (#719).
 
         Every refusal in one turn that shares a cause (and any held hand-offs with the same
@@ -4029,7 +4029,7 @@ class StateLink:
                 label = str((info or {}).get("title") or ref)
                 await self._post_move_notices(int(chat_id), owner, int(thread_id),
                                               label, source=True, target=True)
-            await self._report_refusals(chat_id, thread_id, refusals, wake=False)
+            await self.report_refusals(chat_id, thread_id, refusals, wake=False)
         self._spawn(record())
 
     def _spawn(self, work: Any) -> None:

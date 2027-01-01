@@ -284,107 +284,116 @@ async def after_reply(channel: Any, event: Any, text: str,
     """Hold hand-offs for refused items, report one line per cause, filter the reply.
 
     #1057: a refused line holds its hand-off until the item is approved and assigned;
-    #1120: all refusals and holds with one cause in this turn become one notice line."""
+    #1120: all refusals and holds with one cause in this turn become one notice line.
+    Reporting runs in ``finally`` so a failure while holding hand-offs never drops the
+    refusal notice the reply path deferred to here (#1120 review S3)."""
     refusals = list(decision.get("refusals") or [])
-    entries = refused_entries(channel, decision, event.thread_id)
-    if not entries and not refusals:
-        return text
     state_link = getattr(channel, "state_link", None)
-    reporter = getattr(state_link, "_report_refusals", None)
+    reporter = getattr(state_link, "report_refusals", None)
+    held_info: List[Dict[str, Any]] = []
+    reported = False
 
     async def report(held_items: List[Dict[str, Any]]) -> bool:
-        if not refusals and not held_items:
+        nonlocal reported
+        if reported or (not refusals and not held_items):
             return False
         if not callable(reporter):
             return False
         try:
             await reporter(int(event.chat_id), event.thread_id, refusals,
                            wake=bool(refusals), held=held_items)
+            reported = True
+            decision["_refusals_reported"] = True
             return True
         except Exception:                          # noqa: BLE001 - never fail the reply
             logger.warning("held hand-offs: could not report the refusals", exc_info=True)
             return False
 
-    store = getattr(state_link, "store", None)
-    if not entries or store is None or not getattr(store, "ready", False):
-        await report([])
-        return text
     try:
-        await store.refresh()
-    except Exception:                              # noqa: BLE001 - local view still works
-        logger.debug("held hand-offs: refresh failed", exc_info=True)
-    default_repo = str(decision.get("default_repo") or "")
-    if not default_repo:
-        for entry in entries:
-            if entry.get("repo"):
-                default_repo = str(entry["repo"])
-                break
-    topic_ids = _topic_ids(channel)
-    held: List[Dict[str, Any]] = []
-    drop: Set[int] = set()
-    from swarmly.telegram.topic_open import issue_refs
-    people = _admin_handles(channel)
-    for handle, block, indices in handoff_blocks_indexed(text):
-        if _norm(handle) in people:
-            continue                               # addressed to the admin: never held (#1120)
-        refs = builds.github_refs(block, default_repo, topic_ids)
-        if not refs:
-            refs = [(default_repo, int(ref.lstrip("#")))
-                    for ref in issue_refs(block, topic_ids)
-                    if ref.lstrip("#").isdigit()]
-        peer = peer_alias(channel, handle)
-        match = next((entry for entry in entries if _entry_matches(entry, refs)), None)
-        if match is None:
-            match = next((entry for entry in entries
-                          if not refs and _peer_matches(channel, store, peer, handle, entry)),
-                         None)
-        if match is None:
-            continue
-        held.append({"handle": handle, "peer": peer, "block": block,
-                     "indices": indices, "entry": match})
-        drop.update(indices)
-    if not held:
-        await _stop_refused_turns(channel, store, event, entries, set())
-        await report([])
-        return text
-    chat, thread = int(event.chat_id), event.thread_id
-    held_info: List[Dict[str, Any]] = []
-    for item in held:
-        entry = item["entry"]
-        hold_id = uuid.uuid4().hex[:12]
-        record = {
-            "id": hold_id, "chat": chat, "topic": thread,
-            "peer": item["peer"], "handle": item["handle"],
-            "text": item["block"], "repo": str(entry.get("repo") or "").lower(),
-            "number": entry.get("number"), "ref": str(entry.get("ref") or ""),
-            "reason": str(entry.get("reason") or ""),
-            "by": str(channel.config.identity.alias or ""),
-            "at": _wall(channel), "message_id": getattr(event, "message_id", None),
-        }
+        entries = refused_entries(channel, decision, event.thread_id)
+        if not entries and not refusals:
+            return text
+        store = getattr(state_link, "store", None)
+        if not entries or store is None or not getattr(store, "ready", False):
+            await report([])
+            return text
         try:
-            result = await store.write(
-                K.held_handoff(channel.config.identity.alias, hold_id), record)
-            if not getattr(result, "applied", False):
-                logger.warning("held hand-offs: could not store hold %s", hold_id)
-        except Exception:                          # noqa: BLE001 - never fail the reply
-            logger.warning("held hand-offs: could not store hold %s", hold_id,
-                           exc_info=True)
-        held_info.append({
-            "handle": item["handle"], "peer": item["peer"],
-            "label": _label(entry),
-            "reason": str(entry.get("reason") or "refused line"),
-        })
-    if not await report(held_info):
+            await store.refresh()
+        except Exception:                          # noqa: BLE001 - local view still works
+            logger.debug("held hand-offs: refresh failed", exc_info=True)
+        default_repo = str(decision.get("default_repo") or "")
+        if not default_repo:
+            for entry in entries:
+                if entry.get("repo"):
+                    default_repo = str(entry["repo"])
+                    break
+        topic_ids = _topic_ids(channel)
+        held: List[Dict[str, Any]] = []
+        drop: Set[int] = set()
+        from swarmly.telegram.topic_open import issue_refs
+        people = _admin_handles(channel)
+        for handle, block, indices in handoff_blocks_indexed(text):
+            if _norm(handle) in people:
+                continue                           # addressed to the admin: never held (#1120)
+            refs = builds.github_refs(block, default_repo, topic_ids)
+            if not refs:
+                refs = [(default_repo, int(ref.lstrip("#")))
+                        for ref in issue_refs(block, topic_ids)
+                        if ref.lstrip("#").isdigit()]
+            peer = peer_alias(channel, handle)
+            match = next((entry for entry in entries if _entry_matches(entry, refs)), None)
+            if match is None:
+                match = next((entry for entry in entries
+                              if not refs and _peer_matches(channel, store, peer, handle,
+                                                            entry)), None)
+            if match is None:
+                continue
+            held.append({"handle": handle, "peer": peer, "block": block,
+                         "indices": indices, "entry": match})
+            drop.update(indices)
+        if not held:
+            await _stop_refused_turns(channel, store, event, entries, set())
+            await report([])
+            return text
+        chat, thread = int(event.chat_id), event.thread_id
         for item in held:
             entry = item["entry"]
-            await _notice(channel, chat, thread,
-                          f"⚠️ Held hand-off to @{item['handle']} for {_label(entry)}: "
-                          f"{entry.get('reason') or 'refused line'}.")
-    await _stop_refused_turns(channel, store, event, entries,
-                              {_norm(item["peer"]) for item in held}
-                              | {_norm(item["handle"]) for item in held})
-    return _drop_lines(text, drop)
-
+            hold_id = uuid.uuid4().hex[:12]
+            record = {
+                "id": hold_id, "chat": chat, "topic": thread,
+                "peer": item["peer"], "handle": item["handle"],
+                "text": item["block"], "repo": str(entry.get("repo") or "").lower(),
+                "number": entry.get("number"), "ref": str(entry.get("ref") or ""),
+                "reason": str(entry.get("reason") or ""),
+                "by": str(channel.config.identity.alias or ""),
+                "at": _wall(channel), "message_id": getattr(event, "message_id", None),
+            }
+            try:
+                result = await store.write(
+                    K.held_handoff(channel.config.identity.alias, hold_id), record)
+                if not getattr(result, "applied", False):
+                    logger.warning("held hand-offs: could not store hold %s", hold_id)
+            except Exception:                      # noqa: BLE001 - never fail the reply
+                logger.warning("held hand-offs: could not store hold %s", hold_id,
+                               exc_info=True)
+            held_info.append({
+                "handle": item["handle"], "peer": item["peer"],
+                "label": _label(entry), "ref": str(entry.get("ref") or ""),
+                "reason": str(entry.get("reason") or "refused line"),
+            })
+        if not await report(held_info):
+            for item in held:
+                entry = item["entry"]
+                await _notice(channel, chat, thread,
+                              f"⚠️ Held hand-off to @{item['handle']} for {_label(entry)}: "
+                              f"{entry.get('reason') or 'refused line'}.")
+        await _stop_refused_turns(channel, store, event, entries,
+                                  {_norm(item["peer"]) for item in held}
+                                  | {_norm(item["handle"]) for item in held})
+        return _drop_lines(text, drop)
+    finally:
+        if not reported and refusals:
+            await report(held_info)
 
 async def _stop_refused_turns(channel: Any, store: Any, event: Any,
                               entries: List[Dict[str, Any]], peers: Set[str]) -> None:
@@ -440,6 +449,10 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
         approved = bool(approvals_mod.is_approved(store, repo, int(number)))
     except Exception:                              # noqa: BLE001 - unknown is not ready
         approved = False
+    try:
+        denied = bool(approvals_mod.is_denied(store, repo, int(number)))
+    except Exception:                              # noqa: BLE001 - unknown fails closed
+        denied = True
     from swarmly.telegram.bot_names import same_bot
     config = getattr(channel, "config", None)
     names = [name for name in (record.get("peer"), record.get("handle"))
@@ -465,11 +478,18 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
                 continue
             if builds._link_item(link) != (repo, int(number)):
                 continue
-            # #1120: a reviewer assignment on a reference link is accepted without the
-            # reference item's own approval; work and tracking holds still wait for it.
-            if role != "reference" and not approved:
-                continue
-            for row in link.get("assignees") or ():
+            if role == "work":
+                if not approved:
+                    continue
+                rows = link.get("assignees") or ()
+            else:
+                if role == "reference":
+                    if denied:
+                        continue
+                elif not approved:
+                    continue
+                rows = link.get("reviewers") or ()
+            for row in rows:
                 if not isinstance(row, dict):
                     continue
                 agent = row.get("agent")

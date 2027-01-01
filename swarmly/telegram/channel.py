@@ -21804,10 +21804,25 @@ class AgentChannel:
                             event.chat_id, event.thread_id, reply.text,
                             self._peer_handles_named(reply.text)) or {}
                         from swarmly.telegram import handoff_holds
-                        filtered = await handoff_holds.after_reply(
-                            self, event, reply.text, decision)
-                        if filtered != reply.text:
-                            reply.text = filtered
+                        try:
+                            filtered = await handoff_holds.after_reply(
+                                self, event, reply.text, decision)
+                            if filtered != reply.text:
+                                reply.text = filtered
+                        except Exception:              # noqa: BLE001 - never drop refusals
+                            logger.warning("handoff holds: reply processing failed",
+                                           exc_info=True)
+                            if not decision.get("_refusals_reported"):
+                                reporter = getattr(self.state_link, "report_refusals", None)
+                                if callable(reporter):
+                                    try:
+                                        await reporter(
+                                            int(event.chat_id), event.thread_id,
+                                            list(decision.get("refusals") or []), wake=True)
+                                    except Exception:  # noqa: BLE001 - reported on the beat
+                                        logger.warning(
+                                            "handoff holds: could not report refusals",
+                                            exc_info=True)
                     else:
                         self.state_link.note_reply(
                             event.chat_id, event.thread_id, reply.text,

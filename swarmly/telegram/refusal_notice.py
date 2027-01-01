@@ -14,13 +14,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: ``(key, reason substring, what resolves it)`` in matching order.
 _CAUSES: Sequence[Tuple[str, str, str]] = (
-    ("not_approved", " is not approved",
-     'tap the Approve button on its card (or write "Approve #N")'),
+    ("not_approved", " is not approved", ""),
     ("not_placed", "is not placed here",
      "home has been asked to place it"),
     ("not_linked", "is not linked to this topic",
      "LINK the item first"),
-    ("not_work", "is not a work item",
+    ("not_work", "not a work item",
      "a reviewer can use a tracking or reference link; a developer needs a work link"),
     ("unknown_phase", "unknown phase",
      "use a phase from the LINK/PHASE syntax"),
@@ -32,9 +31,12 @@ _CAUSES: Sequence[Tuple[str, str, str]] = (
      "assign another bot or item"),
     ("tracked_elsewhere", "is tracked in topic",
      "use that topic or move the item"),
+    ("tracked_elsewhere", "is open work in",
+     "use that topic or move the item"),
 )
 _MALFORMED_ACTION = "check the LINK/ASSIGN/PHASE syntax"
-_NUMBER = re.compile(r"#\d+|\b\d+\b")
+_NUMBER = re.compile(r"#\d+|\b[Ll]\d+\b|\b\d+\b")
+_ITEM_REF = re.compile(r"#(\d+)\b|/(?:issues|pull)/(\d+)\b", re.I)
 _LINK_LINE = re.compile(r"^\s*LINK:\s*(\S+)", re.I)
 _TAIL_NUM = re.compile(r"(?:#|/)(\d+)$")
 _UNLINKED = re.compile(r"^(.+?) is not linked to this topic \(LINK: it first\)$")
@@ -43,7 +45,7 @@ _DETAIL_CAP = 3500
 
 
 def cause_key(reason: Any) -> str:
-    """A stable key for the cause a refusal reason names (item numbers folded out)."""
+    """The cause kind a refusal reason names (item numbers folded out)."""
     low = str(reason or "").strip().lower()
     for key, needle, _action in _CAUSES:
         if needle in low:
@@ -56,7 +58,7 @@ def cause_key(reason: Any) -> str:
 def cause_action(key: str) -> str:
     """The fix the admin/coordinator should use for a refusal cause (a button name when one)."""
     for name, _needle, action in _CAUSES:
-        if name == key:
+        if name == key and action:
             return action
     if key == "malformed":
         return _MALFORMED_ACTION
@@ -65,6 +67,19 @@ def cause_action(key: str) -> str:
 
 def _one_line(value: Any) -> str:
     return " ".join(str(value or "").split())
+
+
+def _group_key(reason: Any) -> Tuple[str, str]:
+    """``(bucket key, cause kind)``: distinct causes keep distinct buckets.
+
+    ``not_approved`` reasons that differ in *why* (missing ``Part of``, unapproved parent)
+    stay separate lines; the same why for different items folds by number (#1120 review).
+    """
+    kind = cause_key(reason)
+    if kind == "not_approved":
+        norm = _NUMBER.sub("#N", _one_line(reason).lower())
+        return f"{kind}:{norm}", kind
+    return kind, kind
 
 
 def group(refusals: Sequence[Tuple[str, str]],
@@ -78,40 +93,41 @@ def group(refusals: Sequence[Tuple[str, str]],
     """
     groups: List[Dict[str, Any]] = []
     index: Dict[str, Dict[str, Any]] = {}
-    link_causes: Dict[str, str] = {}
+    link_causes: Dict[str, Tuple[str, str]] = {}
 
     def remember_link(line: Any, reason: Any) -> None:
-        key = cause_key(reason)
-        if key != "not_approved":
+        key, kind = _group_key(reason)
+        if kind != "not_approved":
             return
         found = _LINK_LINE.match(str(line or ""))
         if found is None:
             return
         token = found.group(1).strip().rstrip(".,;)").lower()
-        link_causes[token] = key
+        link_causes[token] = (key, kind)
         tail = _TAIL_NUM.search(token)
         if tail:
-            link_causes[f"#{tail.group(1)}"] = key
+            link_causes[f"#{tail.group(1)}"] = (key, kind)
 
-    def resolve(reason: Any) -> str:
-        key = cause_key(reason)
-        if key != "not_linked":
-            return key
+    def resolve(reason: Any) -> Tuple[str, str]:
+        key, kind = _group_key(reason)
+        if kind != "not_linked":
+            return key, kind
         found = _UNLINKED.match(str(reason or "").strip())
         if found is None:
-            return key
+            return key, kind
         token = found.group(1).strip().lower()
         mapped = link_causes.get(token)
         if mapped is None:
             tail = _TAIL_NUM.search(token)
             if tail:
                 mapped = link_causes.get(f"#{tail.group(1)}")
-        return mapped or key
+        return mapped or (key, kind)
 
-    def bucket(key: str, reason: Any) -> Dict[str, Any]:
+    def bucket(key: str, kind: str, reason: Any) -> Dict[str, Any]:
         found = index.get(key)
         if found is None:
-            found = {"key": key, "reason": _one_line(reason) or "refused",
+            found = {"key": key, "kind": kind,
+                     "reason": _one_line(reason) or "refused",
                      "refusals": [], "held": []}
             index[key] = found
             groups.append(found)
@@ -122,22 +138,52 @@ def group(refusals: Sequence[Tuple[str, str]],
     for line, reason in refusals or ():
         remember_link(line, reason)
     for line, reason in refusals or ():
-        bucket(resolve(reason), reason)["refusals"].append((str(line), str(reason)))
+        key, kind = resolve(reason)
+        bucket(key, kind, reason)["refusals"].append((str(line), str(reason)))
     for item in held or ():
         reason = item.get("reason") or "refused line"
-        bucket(resolve(reason), reason)["held"].append(dict(item))
+        key, kind = resolve(reason)
+        bucket(key, kind, reason)["held"].append(dict(item))
     return groups
 
 
-def _plural(count: int, one: str, many: str) -> str:
-    return one if count == 1 else many
+def _item_refs(item: Dict[str, Any]) -> List[str]:
+    """The refused item numbers named by a group's lines and held labels, in order."""
+    texts: List[str] = [str(line) for line, _reason in item.get("refusals") or ()]
+    for entry in item.get("held") or ():
+        texts.append(f"{entry.get('label') or ''} {entry.get('ref') or ''}")
+    out: List[str] = []
+    for text in texts:
+        for match in _ITEM_REF.finditer(text):
+            number = match.group(1) or match.group(2)
+            ref = f"#{int(number)}"
+            if ref not in out:
+                out.append(ref)
+    return out
+
+
+def _approve_phrase(refs: Sequence[str]) -> str:
+    if not refs:
+        return "#N"
+    if len(refs) == 1:
+        return refs[0]
+    if len(refs) == 2:
+        return f"{refs[0]} and {refs[1]}"
+    return ", ".join(refs[:-1]) + f" and {refs[-1]}"
+
+
+def _action_for(item: Dict[str, Any]) -> str:
+    kind = str(item.get("kind") or "")
+    if kind == "not_approved":
+        phrase = _approve_phrase(_item_refs(item))
+        return f'write "Approve {phrase}" (or tap the Approve button on its card)'
+    return cause_action(kind)
 
 
 def format_group(item: Dict[str, Any]) -> str:
     """One line for one cause group: count, cause, the fix (button) and what was refused."""
-    key = str(item.get("key") or "")
     reason = _one_line(item.get("reason")) or "refused"
-    action = cause_action(key)
+    action = _action_for(item)
     refusals = list(item.get("refusals") or ())
     held = list(item.get("held") or ())
     n_ref, n_held = len(refusals), len(held)
@@ -172,6 +218,10 @@ def format_group(item: Dict[str, Any]) -> str:
     return _with_details(head, details)
 
 
+def _plural(count: int, one: str, many: str) -> str:
+    return one if count == 1 else many
+
+
 def _with_details(head: str, details: Sequence[str]) -> str:
     kept: List[str] = []
     length = len(head)
@@ -201,6 +251,7 @@ def held_summary(held: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "handle": item.get("handle") or "",
             "peer": item.get("peer") or "",
             "label": item.get("label") or item.get("ref") or "the item",
+            "ref": item.get("ref") or "",
             "reason": item.get("reason") or "refused line",
         })
     return out
