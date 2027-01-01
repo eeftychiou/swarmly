@@ -168,6 +168,9 @@ class Snapshot:
     can_sign_release: bool = False
     #: Whitelisted summary of pending Admin inbox / approval cards (#951). None = unknown.
     pending_approvals: Optional[List[Dict[str, Any]]] = None
+    #: #1060: how many open pending cards this bot has in total; ``pending_approvals`` carries
+    #: the newest ones that fit in the status line. None when the beat did not say.
+    pending_approvals_total: Optional[int] = None
     #: Sorted, capped SHA-256 digests of quarantines this bot verified from own evidence (#958).
     quarantined: Tuple[str, ...] = ()
 
@@ -209,6 +212,9 @@ class Snapshot:
             "can_sign_release": bool(self.can_sign_release),
             "pending_approvals": (_clean_pending_approvals(self.pending_approvals)
                                   if self.pending_approvals is not None else None),
+            "pending_approvals_total": (int(self.pending_approvals_total)
+                                        if self.pending_approvals_total is not None
+                                        else None),
             "quarantined": list(_clean_quarantined(self.quarantined)),
         }
 
@@ -291,8 +297,18 @@ class Snapshot:
             can_sign_release=bool(data.get("can_sign_release")),
             pending_approvals=(_clean_pending_approvals(data.get("pending_approvals"))
                                if data.get("pending_approvals") is not None else None),
+            pending_approvals_total=_pending_total(
+                data.get("pending_approvals_total"), data.get("pending_approvals")),
             quarantined=_clean_quarantined(data.get("quarantined")),
         )
+
+    def pending_count(self) -> Optional[int]:
+        """Open pending cards in total: the beat's count, or what its list showed (#1060)."""
+        if self.pending_approvals_total is not None:
+            return self.pending_approvals_total
+        if self.pending_approvals is None:
+            return None
+        return len(self.pending_approvals)
 
     # -- reading it ------------------------------------------------------------------
     def age(self, now: float) -> float:
@@ -335,6 +351,18 @@ class Snapshot:
         age = self.age(moment)
         parts.append(f"{'stale ' if self.is_stale(moment) else ''}age={_duration(age)}")
         return " ".join(parts)
+
+
+def _pending_total(value: Any, rows: Any) -> Optional[int]:
+    """The beat's total open-card count, never smaller than the list it sent (#1060)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    total = int(value)
+    if total < 0:
+        return None
+    if isinstance(rows, (list, tuple)):
+        total = max(total, len(rows))
+    return total
 
 
 def _names(value: Any) -> Tuple[str, ...]:

@@ -1081,10 +1081,14 @@ see a message in it, then move there, and `/cleanup` never offers it.
 `limits.heartbeat_topic_id` names another topic instead, or `-1` for General. By default
 (`limits.heartbeat_style: edit`) the bot edits one status message in place, and peers receive
 the edit as an `edited_message` update; only a pulse counts in an edited message, and an edit
-never reaches the model. A status message that can no longer be edited is posted again. With
-`heartbeat_style: repost` each beat instead posts a new silent line and deletes the bot's
-previous pulse, so peers receive an ordinary message and the topic still holds one current line
-per bot.
+never reaches the model. The line is held to one Telegram message: when the open cards do not
+all fit, its snapshot carries the newest ones plus `pending_approvals_total`, the count of all
+open cards, and the dashboard shows that count. Monitor and backlog cards whose items are all
+closed or merged are closed in place once on the existing beat, and archive cards leave the
+status list once Undo no longer applies. A status message that can no longer be edited is
+posted again; a length-refused edit is logged as a warning. With `heartbeat_style: repost`
+each beat instead posts a new silent line and deletes the bot's previous pulse, so peers
+receive an ordinary message and the topic still holds one current line per bot.
 
 A heartbeat does not belong on GitHub: at five bots it was about 150 pushes an hour plus the
 fetches to read them, so the bus carries only what must last (messages, round state, the lease).
