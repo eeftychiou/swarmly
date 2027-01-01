@@ -7231,22 +7231,30 @@ class AgentChannel:
                 term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
                 status=st, held=pulse.held, released_at=pulse.released_at))
 
-        if status is not None and utf16_length(wire(status)) > safe:
+        def widest(st: Optional[Dict[str, Any]]) -> int:
+            """The largest single-message measure of *st* across the send paths (#1143)."""
+            raw = wire(st)
+            escaped = html.escape(raw, quote=False)
+            return max(utf16_length(raw), len(escaped), utf16_length(escaped),
+                       utf16_length(markdown_html(escaped)),
+                       utf16_length(self._render_addressed(raw)[0]))
+
+        if status is not None and widest(status) > safe:
             spool = status.get("spool")
             if isinstance(spool, dict) and isinstance(spool.get("rows"), list):
                 spool = dict(spool)
                 rows_s = list(spool.get("rows") or ())
                 spool["rows"] = rows_s
                 status["spool"] = spool
-                while rows_s and utf16_length(wire(status)) > safe:
+                while rows_s and widest(status) > safe:
                     rows_s.pop()
             rows = status.get("pending_approvals")
             if isinstance(rows, list):
                 rows = list(rows)
                 status["pending_approvals"] = rows
-                while rows and utf16_length(wire(status)) > safe:
+                while rows and widest(status) > safe:
                     rows.pop()
-            over = utf16_length(wire(status)) - limit
+            over = widest(status) - limit
             if over > 0:
                 logger.warning("heartbeat: pulse is %d chars over the %d-char status limit",
                                over, limit)
@@ -44416,6 +44424,10 @@ class AgentChannel:
                                silent: bool) -> Any:
         """``payload`` in General with the note naming its topic: appended when it fits,
         otherwise posted on its own right after, so no part of the reply is cut."""
+        # #1143: a protocol/machine line (e.g. a STATUS PULSE with JSON) must stay parseable;
+        # never append the General note to it. Ordinary replies keep the note as before.
+        if has_explicit_envelope(payload):
+            return await self._post(payload, None, entities, plain, destination, None, silent)
         # The topic's id, not its name: a name such as "@CodexBot deploy" would address a peer.
         note = f"(meant for topic #{thread_id}, which is closed or deleted)"
         if utf16_length(payload) + 2 + utf16_length(note) <= self.config.limits.max_message_chars:
