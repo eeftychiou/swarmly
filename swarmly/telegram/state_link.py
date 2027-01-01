@@ -1256,6 +1256,18 @@ class StateLink:
             author = str(meta.get("author") or "").strip().lstrip("@").lower()
             if not author or author not in swarm:
                 continue
+            anchor = approvals_mod.binds_in_topic_scope(
+                store, topic, repo, number, body=meta.get("body") or "",
+                author=author, swarm_logins=swarm, default_repo=repo)
+            if anchor is not None:
+                pairs.append((repo, number))
+                requests.append({
+                    "repo": repo, "number": number,
+                    "by": f"github:{meta.get('author') or ''}",
+                    "source": "inherited", "at": now_iso(self.clock),
+                    "inherited_from": f"{str(anchor[0]).lower()}#{int(anchor[1])}",
+                })
+                continue
             parents = approvals_mod.parent_refs(meta.get("body") or "")
             if not parents:
                 if reasons is not None:
@@ -2049,6 +2061,36 @@ class StateLink:
                         lines = kept
                 start = len(topic.history)
                 done = ops.apply(topic, lines, by)
+                root_repo = base_ops.repo_for(topic) or self.registry._repo(thread_id) or ""
+                from swarmly.state import approvals as _approvals
+                for line_i, said_i in zip(lines, done):
+                    if not isinstance(line_i, LinkLine) \
+                            or str(line_i.role or "").lower() not in ("work", "tracking") \
+                            or str(said_i).startswith("refused"):
+                        continue
+                    if admin_source:
+                        self._add_topic_roots(topic, [line_i.ref], root_repo)
+                        continue
+                    parsed_item = None
+                    try:
+                        from swarmly.state.links import parse_ref as _parse_ref
+                        from swarmly.state.approvals import parse_github_item
+                        _parsed = _parse_ref(line_i.ref, repo=root_repo or None)
+                        parsed_item = (parse_github_item(_parsed.ref)
+                                       if _parsed is not None
+                                       and _parsed.provider == "github" else None)
+                    except Exception:              # noqa: BLE001 - root is optional
+                        parsed_item = None
+                    if parsed_item is None:
+                        continue
+                    try:
+                        rec = _approvals.approval_record(
+                            self.store, parsed_item[0], int(parsed_item[1]))
+                    except Exception:              # noqa: BLE001 - unreadable is not root
+                        rec = None
+                    if isinstance(rec, dict) and rec.get("approved") is True \
+                            and str(rec.get("source") or "") != "inherited":
+                        self._add_topic_roots(topic, [line_i.ref], root_repo)
                 if out is not None:
                     out["lines"] = list(lines)
                     out["done"] = list(done[:len(lines)])
@@ -3112,6 +3154,55 @@ class StateLink:
             str(ref or "").strip(), re.IGNORECASE)
         return (match.group(1).lower(), int(match.group(2))) if match else None
 
+    @staticmethod
+    def _add_topic_roots(topic: Any, refs: Any, default_repo: str = "") -> bool:
+        """Record admin-approved root items on *topic* (#1132), de-duplicated."""
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.links import parse_ref
+        changed = False
+        for ref in refs or ():
+            raw = str(ref or "").strip()
+            if not raw:
+                continue
+            parsed = parse_ref(raw, repo=default_repo or None)
+            item = (parse_github_item(parsed.ref) if parsed is not None
+                    and parsed.provider == "github" else parse_github_item(raw))
+            if item is None:
+                continue
+            key = f"{str(item[0]).strip().lower()}#{int(item[1])}"
+            if key not in topic.approved_roots:
+                topic.approved_roots.append(key)
+                changed = True
+        return changed
+
+    async def record_topic_root(self, thread_id: int, repo: str, number: int) -> bool:
+        """Record ``repo#number`` as an admin-approved root on the topic (#1132)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) \
+                or not store.holds_lease():
+            return False
+        try:
+            tid = int(thread_id)
+            num = int(number)
+        except (TypeError, ValueError):
+            return False
+        if tid <= 0 or num <= 0 or not str(repo or "").strip():
+            return False
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        name = ""
+        if getattr(self.channel, "topics", None) is not None and home:
+            try:
+                name = self.channel.topics.name(home, tid) or ""
+            except Exception:                      # noqa: BLE001 - name is optional
+                name = ""
+        async with self.topic_lock:
+            await store.refresh()
+            ops = self._ops(tid)
+            topic = ops.topic(tid, name)
+            if not self._add_topic_roots(topic, [f"{repo}#{num}"], str(repo)):
+                return True
+            return await ops.save(tid, topic)
+
     def _open_work_topic(self, ref: str, *,
                          exclude_thread_id: Optional[int] = None) -> Optional[int]:
         """Topic id holding an open ``work`` link for *ref* in the same project, or None (#894)."""
@@ -3954,7 +4045,7 @@ class StateLink:
             return
         if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
             return
-        from swarmly.state.links import parse_lines, parse_ref
+        from swarmly.state.links import LinkLine, parse_lines, parse_ref
         by = f"admin:{author_id}" if author_id is not None else "admin"
         name = self.channel.topics.name(chat_id, thread_id) or ""
 
@@ -4006,6 +4097,11 @@ class StateLink:
                         await self._ensure_inherited_approvals(topic, lines, repo)
                         start = len(topic.history)
                         done = ops.apply(topic, lines, by)
+                        for line_i, said_i in zip(lines, done):
+                            if isinstance(line_i, LinkLine) \
+                                    and str(line_i.role or "").lower() in ("work", "tracking") \
+                                    and not str(said_i).startswith("refused"):
+                                self._add_topic_roots(topic, [line_i.ref], repo or "")
                         refusals = self._line_refusals(lines, done)
                         stamp = now_iso(self.clock)
                         for ref in remaining:
@@ -4330,10 +4426,17 @@ class StateLink:
                             event.thread_id,
                             self.channel.topics.name(event.chat_id, event.thread_id) or "")
                         start = len(topic.history)
+                    default_repo = (repo or ops.repo_for(topic)
+                                    or self.registry._repo(event.thread_id) or "")
                     await self._ensure_inherited_approvals(
-                        topic, ready, repo or ops.repo_for(topic)
-                        or self.registry._repo(event.thread_id) or "")
-                    said = "; ".join(ops.apply(topic, ready, by)) or "nothing to link"
+                        topic, ready, default_repo)
+                    done_list = ops.apply(topic, ready, by)
+                    for line_i, said_i in zip(ready, done_list):
+                        if isinstance(line_i, LinkLine) \
+                                and str(line_i.role or "").lower() in ("work", "tracking") \
+                                and not str(said_i).startswith("refused"):
+                            self._add_topic_roots(topic, [line_i.ref], default_repo)
+                    said = "; ".join(done_list) or "nothing to link"
             elif command == "unlink" and args:
                 said = ops.unlink_agent(topic, args[0].lstrip("@"), by)
             elif command == "phase" and len(args) == 2:

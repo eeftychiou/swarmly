@@ -14,6 +14,11 @@ work is not stopped.
 A GitHub issue or PR opened by a swarm account inherits its parent's approval through a
 ``Part of`` / ``Closes`` reference in the body, decided by the author's login only.
 
+#1132: approval scope is the topic.  The admin-approved root item(s) are recorded on the
+topic record (``approved_roots``); any swarm-authored item filed in, linked in, or
+referencing any item already in that topic is in scope automatically, whatever the body
+wording.  Outside accounts still need the admin's approval.
+
 #1014: a clear admin work request in a topic approves the issues a swarm account files in
 that topic's project repo during the turn that answers it (``admin-topic-request``), and a
 child with an approved parent is checked at link time (``inherited``).  Neither automatic
@@ -42,7 +47,8 @@ _HASH_REF = re.compile(r"(?<![\w/])#(\d{1,7})\b")
 _NAMED_REF = re.compile(
     r"(?i)\b(?:issue|pull\s+request|pr)\s*#?(\d{1,7})\b")
 _ACTION_REF = re.compile(
-    r"(?i)\b(?:work\s+on|approve[sd]?|take(?:\s+on)?|do|start|handle)\s+#?(\d{1,7})\b")
+    r"(?i)\b(?:work\s+on|approve[sd]?|finish(?:\s+up)?|complete|"
+    r"continue(?:\s+with)?|take(?:\s+on)?|do|start|handle)\s+#?(\d{1,7})\b")
 _PARENT_REF = re.compile(
     r"(?i)\b(?:part\s+of|close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b")
 
@@ -64,12 +70,14 @@ def parse_github_item(ref: Any) -> Optional[Tuple[str, int]]:
 _QUOTED_DOUBLE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
 _FENCE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
 _REQUEST_VERB = re.compile(
-    r"(?i)\b(?:work\s+on|approve[sd]?|fix(?:es|ed)?|handle|take(?:\s+on)?|start|"
-    r"implement|investigate|look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|"
+    r"(?i)\b(?:work\s+on|approve[sd]?|finish(?:\s+up)?|complete|"
+    r"continue(?:\s+with)?|fix(?:es|ed)?|handle|take(?:\s+on)?|start|"
+    r"implement|investigate|look\s+into|go\s+ahead(?:\s+with)?|proceed\s+with|pick\s+up|"
     r"tackle|do|assign|claim|own|review)\b")
 _BARE_ACTION = re.compile(
-    r"(?i)\b(?:work\s+on|approve[sd]?|fix|handle|take(?:\s+on)?|start|implement|"
-    r"investigate|look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|"
+    r"(?i)\b(?:work\s+on|approve[sd]?|finish(?:\s+up)?|complete|"
+    r"continue(?:\s+with)?|fix|handle|take(?:\s+on)?|start|implement|"
+    r"investigate|look\s+into|go\s+ahead(?:\s+with)?|proceed\s+with|pick\s+up|tackle|do|"
     r"assign|claim|own|review)\s+#?(\d{1,7})\b")
 _NEGATION = re.compile(
     r"(?i)(?:\b(?:not|no|never|skip|skipping|leave|leaving|hold\s+off(?:\s+on)?|avoid|"
@@ -93,8 +101,9 @@ _REQUEST_OPENER = re.compile(
     r"(?i)^\s*(?:(?:please\s+)?(?:can\s+you|could\s+you|would\s+you)\s+(?:please\s+)?|"
     r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
     r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
-    r"(?:work\s+on|approve|fix|handle|take(?:\s+on)?|start|implement|investigate|"
-    r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
+    r"(?:work\s+on|approve|finish(?:\s+up)?|complete|continue(?:\s+with)?|fix|handle|"
+    r"take(?:\s+on)?|start|implement|investigate|"
+    r"look\s+into|go\s+ahead(?:\s+with)?|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
     r"review)\b")
 
 #: Whole-message work-request grammar (#1014): the admin asks for work without naming an
@@ -103,8 +112,9 @@ _REQUEST_OPENER = re.compile(
 #: discussed work on ...") are not requests; questions, negations, quotes and fenced
 #: examples are excluded by :func:`is_work_request`.
 _WORK_ACTIONS = (
-    r"work\s+on|fix|handle|take(?:\s+on)?|start|implement|investigate|look\s+into|"
-    r"go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|create|file|open|build|"
+    r"work\s+on|finish(?:\s+up)?|complete|continue(?:\s+with)?|fix|handle|"
+    r"take(?:\s+on)?|start|implement|investigate|look\s+into|"
+    r"go\s+ahead(?:\s+with)?|proceed\s+with|pick\s+up|tackle|create|file|open|build|"
     r"add|write|make|prepare|set\s*up|design|plan|do|approve|assign|claim|"
     r"own|review"
 )
@@ -368,12 +378,78 @@ def _clauses(sentence: str) -> List[Tuple[int, int, str, str]]:
     return spans
 
 
+_APPROVAL_PAST = re.compile(
+    r"(?i)^\s*approved\s*:?\s+(?P<rest>.+?)\s*[.!]*$")
+_APPROVAL_PASSIVE = re.compile(
+    r"(?i)^\s*(?P<rest>.+?)\s+(?:(?:is|are|was|were)\s+)?approved\s*[.!]*$")
+_APPROVAL_FIRST = re.compile(
+    r"(?i)^\s*i\s+(?:have\s+)?approve(?:d)?\s+(?P<rest>.+?)\s*[.!]*$")
+#: Words that may sit beside item refs in a message that only states an approval.
+_APPROVAL_GLUE = frozenset({
+    "and", "or", "also", "plus", "too", "then", "item", "items", "issue", "issues",
+    "pr", "prs", "pull", "request", "requests", "the", "both", "all", "these", "those",
+    "my", "i", "we", "approve", "approved", "is", "are", "was", "were", "a", "an",
+})
+
+
+def _approval_only_pairs(sentence: str, default_repo: str
+                         ) -> Optional[List[Tuple[str, int]]]:
+    """Pairs for a message that only states an approval (#1040), else None.
+
+    Only the three short declarative forms count: ``Approved #N``, ``#N approved`` and
+    ``I approve #N`` (with refs and list glue only).  Reports, questions, negations and
+    extra prose approve nothing, so an ordinary decision still uses the cards.
+    """
+    text = _strip_addresses(str(sentence or "")).strip()
+    if not text or _is_question(text):
+        return None
+    patterns = (_APPROVAL_PAST, _APPROVAL_PASSIVE, _APPROVAL_FIRST)
+    found = next((match for pattern in patterns
+                  for match in [pattern.match(text)] if match is not None), None)
+    if found is None:
+        return None
+    rest = str(found.group("rest") or "")
+    if _UNREQUEST.search(rest) or _NEGATION.search(rest):
+        return None
+    refs = sorted(_ref_candidates(rest, default_repo),
+                  key=lambda row: (row[0], -(row[1] - row[0])))
+    chosen: List[Tuple[int, int, str, int]] = []
+    last = 0
+    for row in refs:
+        if row[0] < last:
+            continue
+        chosen.append(row)
+        last = row[1]
+    pieces: List[str] = []
+    cursor = 0
+    for start, end, _repo, _num in chosen:
+        pieces.append(rest[cursor:start])
+        cursor = max(cursor, end)
+    pieces.append(rest[cursor:])
+    leftover = " ".join(pieces)
+    tokens = [token.strip(".,;:!?()[]{}\"'").lower()
+              for token in _TOKEN_RE.findall(leftover)]
+    tokens = [token for token in tokens if token]
+    if any(token not in _APPROVAL_GLUE for token in tokens):
+        return None
+    out: List[Tuple[str, int]] = []
+    for _start, _end, raw_repo, num in chosen:
+        repo_s = str(raw_repo or "").strip()
+        if not repo_s or "/" not in repo_s or int(num) <= 0:
+            continue
+        out.append((repo_s, int(num)))
+    return out
+
+
 def _approved_in_sentence(sentence: str, default_repo: str, *,
                           list_mode: bool = False,
                           extra: Optional[List[Tuple[int, int, str, int]]] = None
                           ) -> List[Tuple[str, int]]:
     if _is_question(sentence):
         return []
+    strict = _approval_only_pairs(sentence, default_repo)
+    if strict is not None:
+        return strict
     refs = sorted(_ref_candidates(sentence, default_repo) + list(extra or []),
                   key=lambda row: row[0])
     if not refs:
@@ -1079,6 +1155,176 @@ def author_login(raw: Any) -> str:
     if isinstance(author, dict):
         author = author.get("login")
     return str(author or "").strip().lstrip("@").lower()
+
+
+# -- #1132: approval scope is the topic -----------------------------------------------
+def _topic_data(topic: Any) -> Dict[str, Any]:
+    if hasattr(topic, "to_dict"):
+        try:
+            topic = topic.to_dict()
+        except Exception:                          # noqa: BLE001 - unreadable is empty
+            return {}
+    return dict(topic) if isinstance(topic, dict) else {}
+
+
+def _topic_open(data: Dict[str, Any]) -> bool:
+    if not data:
+        return False
+    return str(data.get("status") or "open").strip().lower() != "closed" \
+        and not bool(data.get("archived"))
+
+
+def _topic_ref_items(values: Any) -> List[Tuple[str, int]]:
+    items: List[Tuple[str, int]] = []
+    seen = set()
+    for value in values or ():
+        item = parse_github_item(value)
+        if item is None:
+            continue
+        key = (item[0].lower(), int(item[1]))
+        if key not in seen:
+            seen.add(key)
+            items.append(key)
+    return items
+
+
+def topic_approved_root_items(topic: Any) -> List[Tuple[str, int]]:
+    """Canonical ``(repo, number)`` approved roots recorded on the topic (#1132)."""
+    data = _topic_data(topic)
+    return _topic_ref_items(data.get("approved_roots") or ())
+
+
+def topic_link_items(topic: Any) -> List[Tuple[str, int]]:
+    """Every GitHub item already linked in the topic (all roles), canonical (#1132)."""
+    data = _topic_data(topic)
+    refs = []
+    for link in data.get("links") or ():
+        if isinstance(link, dict):
+            item = parse_github_item(link.get("ref"))
+            if item is not None:
+                refs.append(f"{item[0]}#{int(item[1])}")
+    return _topic_ref_items(refs)
+
+
+def topic_scope_anchors(topic: Any) -> List[Tuple[str, int]]:
+    """The items an in-scope item may reference: approved roots and topic links."""
+    out: List[Tuple[str, int]] = []
+    seen = set()
+    for item in topic_approved_root_items(topic) + topic_link_items(topic):
+        key = (item[0].lower(), int(item[1]))
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def topic_scope_active(store: Any, topic: Any) -> bool:
+    """Whether the topic has an admin-approved root (or a legacy approved link)."""
+    data = _topic_data(topic)
+    if not _topic_open(data):
+        return False
+    roots = topic_approved_root_items(data)
+    if roots:
+        return any(is_approved(store, repo, number) for repo, number in roots)
+    return any(is_approved(store, repo, number) for repo, number in topic_link_items(data))
+
+
+def binds_in_topic_scope(store: Any, topic: Any, repo: str, number: int, *,
+                         body: Any, author: Any, swarm_logins: Sequence[str],
+                         default_repo: str = "") -> Optional[Tuple[str, int]]:
+    """The anchor item when a swarm-authored item is in *topic*'s approval scope (#1132).
+
+    Scope requires a swarm bot account (outside accounts never inherit), an active topic
+    (an approved root, or a pre-upgrade approved link), and either the item already being
+    in the topic, a filed-from-this-topic record, or a reference in any wording to any
+    item already in the topic.  An explicit denial on the item always wins.
+    """
+    data = _topic_data(topic)
+    if not _topic_open(data):
+        return None
+    login = str(author or "").strip().lstrip("@").lower()
+    known = {str(name or "").strip().lstrip("@").lower() for name in swarm_logins or ()}
+    if not login or login not in known:
+        return None
+    repo_s = str(repo or "").strip().lower()
+    try:
+        num = int(number)
+    except (TypeError, ValueError):
+        return None
+    if not repo_s or "/" not in repo_s or num <= 0:
+        return None
+    if is_denied(store, repo_s, num):
+        return None
+    if not topic_scope_active(store, data):
+        return None
+    anchors = topic_scope_anchors(data)
+    if not anchors:
+        return None
+    anchor_set = {(r.lower(), int(n)) for r, n in anchors}
+    want = (repo_s, num)
+    if want in anchor_set:
+        roots = [item for item in topic_approved_root_items(data)
+                 if is_approved(store, item[0], item[1])]
+        return roots[0] if roots else want
+    refs = extract_item_refs(str(body or ""), str(default_repo or repo))
+    for ref_repo, ref_num in refs:
+        key = (str(ref_repo).strip().lower(), int(ref_num))
+        if key in anchor_set:
+            return key
+    try:
+        filed = store.read(K.filed(repo_s, num))
+    except Exception:                              # noqa: BLE001 - unreadable is not filed
+        filed = None
+    if isinstance(filed, dict):
+        try:
+            same_topic = int(filed.get("topic_thread")) == int(data.get("topic_id"))
+        except (TypeError, ValueError):
+            same_topic = False
+        if same_topic:
+            roots = [item for item in topic_approved_root_items(data)
+                     if is_approved(store, item[0], item[1])]
+            return roots[0] if roots else anchors[0]
+    return None
+
+
+def find_topic_scope_anchor(store: Any, repo: str, number: int, *,
+                            body: Any, author: Any, swarm_logins: Sequence[str],
+                            default_repo: str = "",
+                            topic_id: Optional[int] = None
+                            ) -> Optional[Tuple[str, int]]:
+    """Find an open topic whose approval scope covers this item, else None (#1132)."""
+    if store is None or not getattr(store, "ready", False):
+        return None
+    candidates: List[Dict[str, Any]] = []
+    if topic_id is not None:
+        try:
+            data = store.read(K.topic(int(topic_id)))
+        except Exception:                          # noqa: BLE001 - fail closed
+            return None
+        if isinstance(data, dict):
+            candidates.append(data)
+    else:
+        try:
+            keys = sorted(store.keys("topic/"))
+        except Exception:                          # noqa: BLE001 - fail closed
+            return None
+        for key in keys:
+            place = K.topic_of(key)
+            if place is None or place[1] is not None:
+                continue
+            try:
+                data = store.read(key)
+            except Exception:                      # noqa: BLE001 - fail closed
+                continue
+            if isinstance(data, dict):
+                candidates.append(data)
+    for data in candidates:
+        anchor = binds_in_topic_scope(
+            store, data, repo, number, body=body, author=author,
+            swarm_logins=swarm_logins, default_repo=default_repo)
+        if anchor is not None:
+            return anchor
+    return None
 
 
 def inherits_approval(store: Any, repo: str, number: int, *, body: Any,

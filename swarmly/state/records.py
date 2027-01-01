@@ -312,6 +312,9 @@ class Topic(Record):
     archived_by: str = ""
     archive_reason: str = ""
     archive_pending: bool = False
+    #: Admin-approved root item(s) of the topic as ``owner/repo#N`` (#1132). Any swarm
+    #: item inside this topic, or referencing an item already in it, is in scope.
+    approved_roots: List[str] = field(default_factory=list)
 
     NESTED: ClassVar[Dict[str, Any]] = {"links": (Link, "list"), "agents": (Binding, "map"),
               "history": (Change, "list")}
@@ -334,6 +337,11 @@ class Topic(Record):
             if link.id in seen:
                 raise RecordError(f"topic {self.topic_id}: link id {link.id} twice")
             seen.add(link.id)
+        for root in self.approved_roots:
+            if not isinstance(root, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+", root):
+                raise RecordError(
+                    f"topic {self.topic_id}: approved root {root!r} must be owner/repo#N")
 
     def link(self, link_id: str) -> Optional[Link]:
         return next((link for link in self.links if link.id == link_id), None)

@@ -26805,6 +26805,19 @@ class AgentChannel:
                          f"{self._age_seconds(age_now - stamp)} old{moved}){unknown}")
         return lines
 
+    async def _record_topic_root(self, thread_id: Any, repo: str,
+                                 number: Any) -> bool:
+        """Record an admin-approved root on its topic (#1132); best effort."""
+        fn = getattr(self.state_link, "record_topic_root", None)
+        if not callable(fn) or thread_id is None:
+            return False
+        try:
+            return bool(await fn(int(thread_id), str(repo or ""), int(number)))
+        except Exception:                              # noqa: BLE001 - approval stands
+            logger.warning("approvals: could not record topic root %s#%s",
+                           repo, number, exc_info=True)
+            return False
+
     async def _finish_typed_approvals(self, approved: list,
                                       event: ChannelEvent) -> None:
         """Run move, home-topic route, and card/inbox sync after typed decisions (#979/#1061/#1006)."""
@@ -33720,6 +33733,7 @@ class AgentChannel:
                 if not ok:
                     return False, msg, thread_id, name
         await self.state_link.clear_waiting(repo, number)
+        await self._record_topic_root(thread_id, repo, number)
         if existing_work is None:
             from swarmly.state.links import clean_subject
             subject_text = clean_subject(subject or title)
@@ -33884,6 +33898,7 @@ class AgentChannel:
                         int(existing), kind_hint=kind)
                     if project_home_placement(project) else True)
                 if placed:
+                    await self._record_topic_root(int(existing), repo_s, num)
                     await approvals_mod.clear_waiting(store, repo_s, num)
                     await self._clear_route_state(store, repo_s, num)
                     continue
@@ -33899,6 +33914,7 @@ class AgentChannel:
                         reason=f"{agent} is already building it there",
                         placement="builder")
                     if ok:
+                        await self._record_topic_root(tid, repo_s, num)
                         await approvals_mod.clear_waiting(store, repo_s, num)
                         await self._clear_route_state(store, repo_s, num)
                         await self._refresh_approval_cards()
@@ -34070,6 +34086,7 @@ class AgentChannel:
                     tid, ref, title=link_title, by=by, reason=reason_text,
                     placement="builder")
                 if ok:
+                    await self._record_topic_root(tid, repo, number)
                     await self.state_link.clear_waiting(repo, number)
                     await self._clear_route_state(self.state_link.store, repo, number)
                     await self._refresh_approval_cards()
@@ -34224,6 +34241,7 @@ class AgentChannel:
             await self._note_start_owed(
                 target_chat=int(home), target_tid=int(target_tid), number=int(number),
                 title=link_title, ref=ref, by=by, reason=reason)
+            await self._record_topic_root(int(target_tid), repo, number)
             await self.state_link.clear_waiting(repo, number)
             await self._finish_topic_pick(card, f"✅ Using «{target_title}».")
             await self._refresh_approval_cards()
@@ -34248,6 +34266,7 @@ class AgentChannel:
             if not ok:
                 await self._drop_start_owed(start_row)
                 return msg
+        await self._record_topic_root(int(target_tid), repo, number)
         builder = hc.active_build(self, project, repo, number)
         await self._close_earlier_build(
             project, repo, number, builder, int(target_tid),
@@ -36894,6 +36913,7 @@ class AgentChannel:
         t_ref = self._issue_ref(t_repo, t_num, "issue")
         existing_tid = self._topic_for_tracking(project, t_repo, t_num)
         if existing_tid is not None:
+            await self._record_topic_root(int(existing_tid), t_repo, t_num)
             if is_self:
                 ok, _msg = await self.state_link.link_tracking_item(
                     existing_tid, ref, title=title, by=by,
@@ -38123,6 +38143,17 @@ class AgentChannel:
                 if pnum <= 0 or pnum == num:
                     continue
                 pair = (repo_s, pnum)
+                if pair not in parents:
+                    parents.append(pair)
+            # #1132: a swarm PR referencing any item already in the topic belongs to it,
+            # whatever wording the body uses (plain mention, tracked in, Fixes, ...).
+            topic_anchors = {(str(r).lower(), int(n))
+                             for r, n in approvals_mod.topic_scope_anchors(topic)}
+            for ref_repo, ref_num in approvals_mod.extract_item_refs(
+                    meta.get("body") or "", repo_s):
+                pair = (str(ref_repo).strip().lower(), int(ref_num))
+                if pair == (repo_s, num) or pair not in topic_anchors:
+                    continue
                 if pair not in parents:
                     parents.append(pair)
             evidence = True
@@ -41154,6 +41185,7 @@ class AgentChannel:
             link_title = self._issue_topic_title(number, title)
             if existing is not None and placement_on \
                     and int(existing) == int(target):
+                await self._record_topic_root(int(target), repo, number)
                 await approvals_mod.clear_waiting(store, repo, number)
                 await self._clear_route_state(store, repo, number)
                 await self._send_message_notice(
@@ -41180,6 +41212,7 @@ class AgentChannel:
                         target_chat=int(home_chat), target_tid=int(target),
                         number=int(number), title=link_title, ref=ref, by=by,
                         reason=reason)
+                await self._record_topic_root(int(target), repo, number)
                 await approvals_mod.clear_waiting(store, repo, number)
                 await self._clear_route_state(store, repo, number)
                 await self._refresh_approval_cards()
@@ -41226,6 +41259,7 @@ class AgentChannel:
                         chat, int(target),
                         self._dependency_wait_text(
                             int(number), list(deps.get("open") or [])))
+            await self._record_topic_root(int(target), repo, number)
             await approvals_mod.clear_waiting(store, repo, number)
             await self._clear_route_state(store, repo, number)
             await self._close_earlier_build(
