@@ -23,7 +23,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 from swarmly.github.client import (GitHubClient, GitHubError, IssueClose, Notification,
                                   PRChecks)
@@ -2328,6 +2328,42 @@ class GitHubWatcher:
         except Exception:                              # noqa: BLE001 - approval stands
             logger.warning("approvals: could not close approval waits", exc_info=True)
 
+    async def _closed_parents(self, store: Any, repo: str,
+                              numbers: Sequence[int],
+                              cache: Optional[Dict[int, bool]] = None) -> List[int]:
+        """Parent issue numbers that are approved in *store* but closed on GitHub."""
+        from swarmly.state import approvals as approvals_mod
+        item_meta = getattr(self.client, "item_meta", None)
+        if not callable(item_meta) or not numbers:
+            return []
+        closed: List[int] = []
+        for pnum in numbers:
+            try:
+                num = int(pnum)
+            except (TypeError, ValueError):
+                continue
+            if num <= 0 or not approvals_mod.is_approved(store, repo, num):
+                continue
+            if cache is not None and num in cache:
+                if cache[num]:
+                    closed.append(num)
+                continue
+            is_closed = False
+            try:
+                if inspect.iscoroutinefunction(item_meta):
+                    meta = await item_meta(repo, num)
+                else:
+                    meta = await asyncio.to_thread(item_meta, repo, num)
+                is_closed = (isinstance(meta, dict)
+                             and str(meta.get("state") or "").strip().lower() == "closed")
+            except Exception:                          # noqa: BLE001 - unreadable falls back to open
+                is_closed = False
+            if cache is not None:
+                cache[num] = is_closed
+            if is_closed:
+                closed.append(num)
+        return closed
+
     async def _record_inherited_approval(self, project: Any,
                                          raw: Dict[str, Any],
                                          *, parents: Optional[List[int]] = None) -> bool:
@@ -2351,9 +2387,12 @@ class GitHubWatcher:
             await approvals_mod.ensure_legacy_approvals(store)
         except Exception:                              # noqa: BLE001 - never fail a poll
             logger.warning("approvals: legacy snapshot failed", exc_info=True)
+        numbers = (list(parents) if parents is not None
+                   else approvals_mod.parent_refs(raw.get("body") or ""))
+        closed_parents = await self._closed_parents(store, repo, numbers)
         parent = approvals_mod.inherits_approval(
             store, repo, number, body=raw.get("body") or "", author=login,
-            swarm_logins=swarm_logins, parents=parents)
+            swarm_logins=swarm_logins, parents=parents, closed_parents=closed_parents)
         if parent is None:
             return False
         key = f"{repo.lower()}#{parent}"
@@ -2387,6 +2426,7 @@ class GitHubWatcher:
         except Exception:                              # noqa: BLE001 - never fail a poll
             logger.warning("approvals: legacy snapshot failed", exc_info=True)
         requests: List[Dict[str, Any]] = []
+        closed_cache: Dict[int, bool] = {}
         for raw in raws:
             try:
                 number = int(raw.get("number"))
@@ -2395,9 +2435,12 @@ class GitHubWatcher:
             if number <= 0:
                 continue
             login = approvals_mod.author_login(raw)
+            body = raw.get("body") or ""
+            closed_parents = await self._closed_parents(
+                store, repo, approvals_mod.parent_refs(body), cache=closed_cache)
             parent = approvals_mod.inherits_approval(
-                store, repo, number, body=raw.get("body") or "", author=login,
-                swarm_logins=swarm_logins)
+                store, repo, number, body=body, author=login,
+                swarm_logins=swarm_logins, closed_parents=closed_parents)
             if parent is None:
                 continue
             requests.append({

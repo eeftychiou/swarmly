@@ -958,7 +958,8 @@ class StateLink:
 
     # -- links and work items (phase 5) -------------------------------------------------------
     def _ops(self, thread_id: Optional[int] = None, *,
-             check_duplicate: bool = True) -> Any:
+             check_duplicate: bool = True,
+             approval_reasons: Optional[Dict[Tuple[str, int], str]] = None) -> Any:
         from swarmly.telegram.registry_ops import RegistryOps
         # Every path that adds work goes through the same duplicate check (#979);
         # check_duplicate stays accepted for callers that used to opt in.
@@ -981,6 +982,7 @@ class StateLink:
             config=getattr(self.channel, "config", None),
             project_resolver=(lambda: project_for(thread_id))
             if callable(project_for) else None,
+            approval_reasons=approval_reasons,
         )
 
     # -- admin approval of GitHub items (#967 / #970) -----------------------------------
@@ -1106,12 +1108,14 @@ class StateLink:
             raw_pr = data.get("is_pr", data.get("is_pull_request"))
             if raw_pr is None and "pull_request" in data:
                 raw_pr = data.get("pull_request") is not None
+            raw_state = data.get("state", "")
         else:
             raw_author = getattr(data, "author", "")
             raw_body = getattr(data, "body", "")
             raw_created = getattr(data, "created_at", "") or getattr(
                 data, "createdAt", "")
             raw_pr = getattr(data, "is_pr", getattr(data, "is_pull_request", False))
+            raw_state = getattr(data, "state", "")
         if isinstance(raw_author, dict):
             raw_author = raw_author.get("login") or raw_author.get("username") or ""
         if not isinstance(raw_author, str) or not isinstance(raw_body, str) \
@@ -1122,6 +1126,7 @@ class StateLink:
             "body": raw_body,
             "created_at": raw_created,
             "is_pr": bool(raw_pr) if isinstance(raw_pr, bool) else False,
+            "state": str(raw_state or "").strip().lower(),
         }
 
     async def _github_item_meta(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
@@ -1223,7 +1228,9 @@ class StateLink:
         return out
 
     async def _ensure_inherited_approvals(self, topic: Any, lines: list,
-                                          default_repo: str) -> List[Tuple[str, int]]:
+                                          default_repo: str, *,
+                                          reasons: Optional[Dict[Tuple[str, int], str]] = None
+                                          ) -> List[Tuple[str, int]]:
         """Record inherited approval for referenced GitHub items with an approved parent."""
         from swarmly.state import approvals as approvals_mod
         from swarmly.state.records import now_iso
@@ -1246,10 +1253,47 @@ class StateLink:
             meta = await self._github_item_meta(repo, number)
             if meta is None:
                 continue
+            author = str(meta.get("author") or "").strip().lstrip("@").lower()
+            if not author or author not in swarm:
+                continue
+            parents = approvals_mod.parent_refs(meta.get("body") or "")
+            if not parents:
+                if reasons is not None:
+                    reasons[(repo.lower(), int(number))] = (
+                        "body names no parent (add `Part of #<tracking>` to inherit its "
+                        "approval)")
+                continue
+            closed_parents: List[int] = []
+            unapproved_parents: List[int] = []
+            for pnum in parents:
+                if pnum == int(number):
+                    continue
+                if approvals_mod.is_approved(store, repo, pnum):
+                    p_meta = await self._github_item_meta(repo, pnum)
+                    if isinstance(p_meta, dict) \
+                            and str(p_meta.get("state") or "").strip().lower() == "closed":
+                        closed_parents.append(pnum)
+                else:
+                    unapproved_parents.append(pnum)
             parent = approvals_mod.inherits_approval(
                 store, repo, number, body=meta.get("body") or "",
-                author=meta.get("author") or "", swarm_logins=swarm)
+                author=author, swarm_logins=swarm, parents=parents,
+                closed_parents=closed_parents)
             if parent is None:
+                if reasons is not None:
+                    if closed_parents:
+                        plist = ", ".join(f"#{p}" for p in closed_parents)
+                        noun = "parents" if len(closed_parents) > 1 else "parent"
+                        verb = "are" if len(closed_parents) > 1 else "is"
+                        reasons[(repo.lower(), int(number))] = (
+                            f"{noun} {plist} {verb} closed "
+                            "(closed parents do not pass on approval)")
+                    elif unapproved_parents:
+                        plist = ", ".join(f"#{p}" for p in unapproved_parents)
+                        noun = "parents" if len(unapproved_parents) > 1 else "parent"
+                        verb = "are" if len(unapproved_parents) > 1 else "is"
+                        reasons[(repo.lower(), int(number))] = (
+                            f"{noun} {plist} {verb} not approved by the admin")
                 continue
             pairs.append((repo, number))
             requests.append({
@@ -1937,13 +1981,16 @@ class StateLink:
         ok = True
         try:
             async with self.topic_lock:
-                ops = self._ops(thread_id)
+                approval_reasons: Dict[Tuple[str, int], str] = {}
                 await store.refresh()
                 await self.ensure_legacy_approvals()
-                topic = ops.topic(thread_id, name)
+                base_ops = self._ops(thread_id)
+                topic = base_ops.topic(thread_id, name)
                 await self._ensure_inherited_approvals(
-                    topic, lines, ops.repo_for(topic)
-                    or self.registry._repo(thread_id) or "")
+                    topic, lines, base_ops.repo_for(topic)
+                    or self.registry._repo(thread_id) or "",
+                    reasons=approval_reasons)
+                ops = self._ops(thread_id, approval_reasons=approval_reasons)
                 from swarmly.state.links import (AssignLine, LinkLine, SubjectLine,
                                                  describe_line)
                 by_text = str(by or "").strip().lower()
@@ -2366,6 +2413,52 @@ class StateLink:
                 out.append((describe_line(line), said[len("refused:"):].strip()))
         return out
 
+    @staticmethod
+    def _format_admin_refusal_notice(refusals: List[Tuple[str, str]]) -> str:
+        """Group refusals sharing one cause into a single short line for the topic/admin."""
+        link_causes: Dict[str, str] = {}
+        grouped: Dict[str, List[Tuple[str, str]]] = {}
+        for line, reason in refusals:
+            cause = reason
+            m_reason = re.match(
+                r"^.+? is not approved(?::\s*(.+)| by the admin; .+)$", reason)
+            if m_reason:
+                cause = (f"not approved: {m_reason.group(1)}" if m_reason.group(1)
+                         else "not approved by the admin; only the admin's approval "
+                              "card or a Telegram message naming it approves an item")
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].upper() == "LINK:":
+                    tok = parts[1].strip().lower()
+                    link_causes[tok] = cause
+                    m_num = re.search(r"(?:#|/)(\d+)$", tok)
+                    if m_num:
+                        link_causes[f"#{m_num.group(1)}"] = cause
+            else:
+                m_unlinked = re.match(
+                    r"^(.+?) is not linked to this topic \(LINK: it first\)$", reason)
+                if m_unlinked:
+                    tok = m_unlinked.group(1).strip().lower()
+                    if tok in link_causes:
+                        cause = link_causes[tok]
+                    else:
+                        m_num = re.search(r"(?:#|/)(\d+)$", tok)
+                        if m_num and f"#{m_num.group(1)}" in link_causes:
+                            cause = link_causes[f"#{m_num.group(1)}"]
+            grouped.setdefault(cause, []).append((line, reason))
+        out: List[str] = []
+        for cause, group in grouped.items():
+            if len(group) == 1:
+                line, reason = group[0]
+                out.append(f"⚠️ Registry refused: {line} — {reason}")
+            else:
+                lines_only = [ln for ln, _ in group]
+                preview = ", ".join(lines_only[:2])
+                if len(lines_only) > 2:
+                    preview += f", +{len(lines_only) - 2} more"
+                out.append(
+                    f"⚠️ Registry refused {len(group)} lines ({preview}) — {cause}")
+        return "\n".join(out)
+
     async def _report_refusals(self, chat_id: int, thread_id: Optional[int],
                                refusals: List[Tuple[str, str]], *,
                                wake: bool = True) -> None:
@@ -2399,8 +2492,7 @@ class StateLink:
         wake_sender = wake and topic_key not in woke
         if wake_sender:
             woke[topic_key] = now
-        notice = "\n".join(f"⚠️ Registry refused: {line} — {reason}"
-                           for line, reason in refusals)
+        notice = self._format_admin_refusal_notice(refusals)
         send = getattr(self.channel, "send", None)
         if send_notice and callable(send):
             try:

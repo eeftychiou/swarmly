@@ -42,6 +42,7 @@ class TestRoleFiles(unittest.TestCase):
                 self.assertIn(moment, text)
         self.assertIn("read it before acting after a hand-over", text.lower())
         self.assertIn("not the record", text.lower())
+        self.assertIn("Part of #<tracking>", text)
 
     def test_every_builtin_role_parses(self):
         for name in BUILTIN_ROLES:

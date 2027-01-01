@@ -71,13 +71,13 @@ class FakeGitHub:
         self.prs = []
 
     def add(self, repo, number, *, author="test-bot", body="", created_at=None,
-            is_pr=False):
+            is_pr=False, state="open"):
         self.items[(str(repo).lower(), int(number))] = {
             "author": author,
             "body": body,
             "created_at": _iso(time.time() if created_at is None else created_at),
             "is_pr": bool(is_pr),
-            "state": "open",
+            "state": state,
         }
 
     def item_meta(self, repo, number):
@@ -663,6 +663,139 @@ class AdminRequestClassifierTests(unittest.TestCase):
         self.assertIn(f"repos/{REPO}/issues/513", run.call_args[0][0])
         with patch.object(client, "_run", return_value=(1, "", "HTTP 404")):
             self.assertIsNone(client.item_meta(REPO, 513))
+
+
+class SlicePartOfRefusalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slice_with_part_of_approved_parent_links_right_after_filing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            from swarmly.state import approvals as approvals_mod
+            await approvals_mod.record_approval(
+                channel.state_link.store, REPO, 600, by="admin:1", source="card")
+            client.add(REPO, 600, author="test-bot", body="Tracking")
+            client.add(REPO, 601, author="test-bot", body="Part of #600")
+            channel.state_link.note_reply(
+                GROUP, TOPIC,
+                "LINK: #601 as work\nASSIGN: @DeepSeek #601 as developer")
+            await drain(channel)
+            self.assertIn(f"https://github.com/{REPO}/issues/601", _refs(channel))
+            self.assertFalse(
+                any("Registry refused" in text for text, _kw in sent), sent)
+
+    async def test_slice_with_tracked_in_is_refused_and_names_missing_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            from swarmly.state import approvals as approvals_mod
+            await approvals_mod.record_approval(
+                channel.state_link.store, REPO, 600, by="admin:1", source="card")
+            client.add(REPO, 600, author="test-bot", body="Tracking")
+            for num in (601, 602, 603):
+                client.add(REPO, num, author="test-bot",
+                           body=f"Slice {num - 600} of #599, tracked in #600")
+            channel.state_link.note_reply(
+                GROUP, TOPIC,
+                "LINK: #601 as work\nLINK: #602 as work\nLINK: #603 as work\n"
+                "ASSIGN: @DeepSeek #601 as developer\n"
+                "ASSIGN: @DeepSeek #602 as developer\nPHASE: #601 development")
+            await drain(channel)
+            self.assertEqual(_refs(channel), [])
+            self.assertEqual(len(channel._own_briefs), 1, channel._own_briefs)
+            self.assertIn("Part of #<tracking>", channel._own_briefs[0])
+            refusal_notices = [text for text, _kw in sent if "Registry refused" in text]
+            self.assertEqual(len(refusal_notices), 1, refusal_notices)
+            self.assertEqual(len(refusal_notices[0].splitlines()), 1, refusal_notices[0])
+            self.assertIn("6 lines", refusal_notices[0])
+            self.assertIn("Part of #<tracking>", refusal_notices[0])
+
+    async def test_child_of_unapproved_parent_is_refused_with_parent_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            client.add(REPO, 600, author="test-bot", body="Tracking")
+            client.add(REPO, 601, author="test-bot", body="Part of #600")
+            channel.state_link.note_reply(GROUP, TOPIC, "LINK: #601 as work")
+            await drain(channel)
+            self.assertEqual(_refs(channel), [])
+            self.assertEqual(len(channel._own_briefs), 1, channel._own_briefs)
+            self.assertIn("parent #600 is not approved by the admin",
+                          channel._own_briefs[0])
+            refusal_notices = [text for text, _kw in sent if "Registry refused" in text]
+            self.assertEqual(len(refusal_notices), 1, refusal_notices)
+            self.assertIn("parent #600 is not approved by the admin",
+                          refusal_notices[0])
+
+    async def test_child_of_closed_approved_parent_is_refused_as_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            from swarmly.state import approvals as approvals_mod
+            await approvals_mod.record_approval(
+                channel.state_link.store, REPO, 600, by="admin:1", source="card")
+            client.add(REPO, 600, author="test-bot", body="Tracking", state="closed")
+            client.add(REPO, 601, author="test-bot", body="Part of #600")
+            channel.state_link.note_reply(GROUP, TOPIC, "LINK: #601 as work")
+            await drain(channel)
+            self.assertEqual(_refs(channel), [])
+            self.assertFalse(
+                approvals_mod.is_approved(channel.state_link.store, REPO, 601))
+            self.assertEqual(len(channel._own_briefs), 1, channel._own_briefs)
+            self.assertIn("parent #600 is closed", channel._own_briefs[0])
+            refusal_notices = [text for text, _kw in sent if "Registry refused" in text]
+            self.assertEqual(len(refusal_notices), 1, refusal_notices)
+            self.assertIn("parent #600 is closed", refusal_notices[0])
+
+    async def test_child_of_unreadable_parent_falls_back_to_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            from swarmly.state import approvals as approvals_mod
+            await approvals_mod.record_approval(
+                channel.state_link.store, REPO, 600, by="admin:1", source="card")
+            client.add(REPO, 601, author="test-bot", body="Part of #600")
+            channel.state_link.note_reply(GROUP, TOPIC, "LINK: #601 as work")
+            await drain(channel)
+            self.assertIn(f"https://github.com/{REPO}/issues/601", _refs(channel))
+            self.assertTrue(
+                approvals_mod.is_approved(channel.state_link.store, REPO, 601))
+            self.assertFalse(
+                any("Registry refused" in text for text, _kw in sent), sent)
+
+    async def test_titled_and_mixed_ref_links_group_into_one_admin_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            client.add(REPO, 601, author="test-bot", body="Slice one")
+            channel.state_link.note_reply(
+                GROUP, TOPIC,
+                f"LINK: #601 as work — Slice one\nASSIGN: @DeepSeek {REPO}#601 as developer")
+            await drain(channel)
+            self.assertEqual(_refs(channel), [])
+            refusal_notices = [text for text, _kw in sent if "Registry refused" in text]
+            self.assertEqual(len(refusal_notices), 1, refusal_notices)
+            self.assertEqual(len(refusal_notices[0].splitlines()), 1, refusal_notices[0])
+            self.assertIn("2 lines", refusal_notices[0])
+
+    async def test_watcher_and_channel_pr_inheritance_refuse_closed_parent(self):
+        from swarmly.github.watch import GitHubWatcher
+        from swarmly.state import approvals as approvals_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, _sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
+            await approvals_mod.record_approval(
+                channel.state_link.store, REPO, 600, by="admin:1", source="card")
+            client.add(REPO, 600, author="test-bot", body="Tracking", state="closed")
+            client.add(REPO, 601, author="test-bot", body="Part of #600", is_pr=True)
+            proj = channel.config.projects["app"]
+            watcher = GitHubWatcher(
+                channel.config, client=client,
+                state_path=Path(tmp) / "poll.json", channel=channel)
+            self.assertFalse(await watcher._record_inherited_approval(
+                proj, {"number": 601, "author": {"login": "test-bot"},
+                       "body": "Part of #600"}))
+            self.assertFalse(await channel._pr_inherits_issue_approval(
+                channel.state_link.store, REPO, 601, GROUP, TOPIC))
 
 
 if __name__ == "__main__":  # pragma: no cover
