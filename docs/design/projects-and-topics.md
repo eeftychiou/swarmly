@@ -187,9 +187,12 @@ late answer changes nothing; a chosen topic that closes first leaves the issue w
 home is asked again. After
 creating an issue a bot adds `FILED: #N`; code records the topic where that reply ran only
 after checking a swarm GitHub account created the issue, and home gets it as a hint only (a
-claim in the issue text gives none). Work links and assignments in home are refused, and only
-the home coordinator takes turns there. Home’s session restarts after 30 minutes without a
-message, 15 turns or 60,000 input tokens, never mid-turn, and is rebuilt from records in order
+claim in the issue text gives none). Work links and assignments still cannot live in home, and only
+the home coordinator takes turns there; since #1138 home controls any work topic of its project
+with `in <topic id>` on `LINK`/`ASSIGN`/`UNASSIGN`/`PHASE`/`UNLINK` lines (see `PROTOCOL.md`
+§11.3), and topic coordinators respect home's lines and `INSTRUCT:` messages. Home’s session
+restarts after 30 minutes without a message, 15 turns or 60,000 input tokens, never mid-turn,
+and is rebuilt from records in order
 — coordinator’s role, admin’s rules, project memory, topic table, open questions, last 10
 messages in home — with no model-written summary and without the bot’s private lessons. When
 the home coordinator freezes, its successor posts its own cards for undecided items and the old

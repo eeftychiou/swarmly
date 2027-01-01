@@ -67,7 +67,9 @@ and `stage=research|design|development|review|qa|done|blocked`, for example
 - Commands: `/link`, `/unlink`, `/phase`
 Inside a topic, admin-only: `/link @bot` links a bot, `/link <ref> [as work|tracking|reference]`
 links an issue, PR or path, `/unlink @bot` unlinks a bot, and `/phase <ref|L1> <phase>` moves
-a work item (`research`, `design`, `development`, `review`, `qa`, `done`, `blocked`). If the
+a work item (`research`, `design`, `development`, `review`, `qa`, `done`, `blocked`). A
+coordinator can also write `LINK:`, `ASSIGN:`, `UNASSIGN:`, `PHASE:` and `UNLINK:` lines; from
+a project's home topic, `in <topic id>` targets one of its work topics. If the
 item is already open work in another topic, `/link` or `/topic #N` moves it here with one
 notice in each topic instead of making a second open work link.
 
@@ -301,7 +303,12 @@ Turning it on asks for a second tap.
 - Keywords: home coordinator, topic table, route, filed, home topic, session restart, successor cards, home placement, pr placement, route move
 - Commands: `/project home <key>`, `/project home-coordination <key> on|off`
 Home's coordinator oversees the project and does no work there: only it takes turns in the
-home topic, and work links and assignments there are refused. On each read code builds a topic
+home topic, and work links and assignments cannot live there. It can still control any work
+topic of its project from home with `LINK`/`ASSIGN`/`UNASSIGN`/`PHASE`/`UNLINK` lines and
+`in <topic id>` (an untargeted assign/unassign/phase/unlink follows the item's work topic;
+`LINK ... as work|tracking in <topic id>` relinks an item in one step), and topic coordinators
+obey home's lines and `INSTRUCT:` messages; add `INSTRUCT: #N ...` when the topic coordinator
+should act now. On each read code builds a topic
 table from the store with one line per open topic: its main subject (set from the issue at
 open, kept current with the coordinator's `SUBJECT:` line or `/topic subject`), tracking
 issue, open work items (phase and assignee), finished issues newest first with short titles
