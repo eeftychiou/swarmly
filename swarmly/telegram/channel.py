@@ -37710,6 +37710,8 @@ class AgentChannel:
                 continue
             if str(link.get("added_by") or "") == "legacy":
                 continue
+            if str(link.get("role") or "") != "work":
+                continue
             if str(link.get("status") or "open") == "closed":
                 continue
             if self.state_link._github_item_key(link.get("ref")) == want:

@@ -281,12 +281,33 @@ def _drop_lines(text: str, indices: Set[int]) -> str:
 
 async def after_reply(channel: Any, event: Any, text: str,
                       decision: Dict[str, Any]) -> str:
-    """Hold hand-offs for refused items, tell the coordinator, and filter the reply (#1057)."""
+    """Hold hand-offs for refused items, report one line per cause, filter the reply.
+
+    #1057: a refused line holds its hand-off until the item is approved and assigned;
+    #1120: all refusals and holds with one cause in this turn become one notice line."""
+    refusals = list(decision.get("refusals") or [])
     entries = refused_entries(channel, decision, event.thread_id)
-    if not entries:
+    if not entries and not refusals:
         return text
-    store = getattr(getattr(channel, "state_link", None), "store", None)
-    if store is None or not getattr(store, "ready", False):
+    state_link = getattr(channel, "state_link", None)
+    reporter = getattr(state_link, "_report_refusals", None)
+
+    async def report(held_items: List[Dict[str, Any]]) -> bool:
+        if not refusals and not held_items:
+            return False
+        if not callable(reporter):
+            return False
+        try:
+            await reporter(int(event.chat_id), event.thread_id, refusals,
+                           wake=bool(refusals), held=held_items)
+            return True
+        except Exception:                          # noqa: BLE001 - never fail the reply
+            logger.warning("held hand-offs: could not report the refusals", exc_info=True)
+            return False
+
+    store = getattr(state_link, "store", None)
+    if not entries or store is None or not getattr(store, "ready", False):
+        await report([])
         return text
     try:
         await store.refresh()
@@ -324,8 +345,10 @@ async def after_reply(channel: Any, event: Any, text: str,
         drop.update(indices)
     if not held:
         await _stop_refused_turns(channel, store, event, entries, set())
+        await report([])
         return text
     chat, thread = int(event.chat_id), event.thread_id
+    held_info: List[Dict[str, Any]] = []
     for item in held:
         entry = item["entry"]
         hold_id = uuid.uuid4().hex[:12]
@@ -346,9 +369,17 @@ async def after_reply(channel: Any, event: Any, text: str,
         except Exception:                          # noqa: BLE001 - never fail the reply
             logger.warning("held hand-offs: could not store hold %s", hold_id,
                            exc_info=True)
-        await _notice(channel, chat, thread,
-                      f"⚠️ Held hand-off to @{item['handle']} for {_label(entry)}: "
-                      f"{entry.get('reason') or 'refused line'}.")
+        held_info.append({
+            "handle": item["handle"], "peer": item["peer"],
+            "label": _label(entry),
+            "reason": str(entry.get("reason") or "refused line"),
+        })
+    if not await report(held_info):
+        for item in held:
+            entry = item["entry"]
+            await _notice(channel, chat, thread,
+                          f"⚠️ Held hand-off to @{item['handle']} for {_label(entry)}: "
+                          f"{entry.get('reason') or 'refused line'}.")
     await _stop_refused_turns(channel, store, event, entries,
                               {_norm(item["peer"]) for item in held}
                               | {_norm(item["handle"]) for item in held})
@@ -406,10 +437,9 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
     if not repo or number is None:
         return False
     try:
-        if not approvals_mod.is_approved(store, repo, int(number)):
-            return False
+        approved = bool(approvals_mod.is_approved(store, repo, int(number)))
     except Exception:                              # noqa: BLE001 - unknown is not ready
-        return False
+        approved = False
     from swarmly.telegram.bot_names import same_bot
     config = getattr(channel, "config", None)
     names = [name for name in (record.get("peer"), record.get("handle"))
@@ -429,10 +459,15 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
                 and int(data.get("chat_id")) != int(record_chat):
             continue
         for link in data.get("links") or ():
-            if not isinstance(link, dict) or link.get("role") != "work" \
+            role = str(link.get("role") or "") if isinstance(link, dict) else ""
+            if role not in ("work", "tracking", "reference") \
                     or str(link.get("status") or "open") != "open":
                 continue
             if builds._link_item(link) != (repo, int(number)):
+                continue
+            # #1120: a reviewer assignment on a reference link is accepted without the
+            # reference item's own approval; work and tracking holds still wait for it.
+            if role != "reference" and not approved:
                 continue
             for row in link.get("assignees") or ():
                 if not isinstance(row, dict):

@@ -210,9 +210,12 @@ class Link(Record):
         _check("role", self.role, LINK_ROLES, optional=False)
         _check("status", self.status, LINK_STATUS)
         _check("phase", self.phase, PHASES)
-        if self.role != "work" and (self.status or self.phase or self.assignees):
-            raise RecordError(f"link {self.id}: only a work item has status, phase or "
-                              "assignees")
+        if self.role != "work" and (self.status or self.phase):
+            raise RecordError(f"link {self.id}: only a work item has a status or phase")
+        if self.role != "work" and self.assignees \
+                and any(a.role != "reviewer" for a in self.assignees):
+            raise RecordError(f"link {self.id}: only a reviewer can be assigned on a "
+                              "tracking or reference link")
         if self.role == "work" and (self.status is None or self.phase is None):
             raise RecordError(f"link {self.id}: a work item needs a status and a phase (§1a)")
         if self.reason and (len(self.reason) > REASON_CAP or "\n" in self.reason

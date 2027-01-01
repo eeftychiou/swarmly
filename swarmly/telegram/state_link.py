@@ -1712,7 +1712,7 @@ class StateLink:
             return out
         await self._apply_topic_lines(chat_id, int(thread_id), lines,
                                       list(handles or ()), by, refused,
-                                      wake=True, out=out)
+                                      wake=True, out=out, defer_report=True)
         return out
 
     def note_admin_mentions(self, chat_id: int, thread_id: Optional[int],
@@ -1967,7 +1967,8 @@ class StateLink:
                                  lines: list, handles: list, by: str,
                                  malformed: Optional[List[Tuple[str, str]]] = None, *,
                                  wake: bool = True,
-                                 out: Optional[Dict[str, Any]] = None) -> bool:
+                                 out: Optional[Dict[str, Any]] = None,
+                                 defer_report: bool = False) -> bool:
         """Apply LINK/ASSIGN/PHASE lines to one topic record and report refusals/cards."""
         store = self.store
         if store is None or not store.ready or thread_id is None:
@@ -2128,9 +2129,11 @@ class StateLink:
         except Exception:                          # noqa: BLE001 - shadow: never fatal
             logger.warning("registry: the reply's lines were not recorded", exc_info=True)
             if out is not None:
+                out["refusals"] = list(refusals)
                 out["applied"] = False
             return False
-        await self._report_refusals(chat_id, thread_id, refusals, wake=wake)
+        if not defer_report:
+            await self._report_refusals(chat_id, thread_id, refusals, wake=wake)
         await self._report_effort_notes(chat_id, thread_id, effort_notes)
         post_move = getattr(self.channel, "_post_move_refusal_card", None)
         if callable(post_move):
@@ -2413,70 +2416,29 @@ class StateLink:
                 out.append((describe_line(line), said[len("refused:"):].strip()))
         return out
 
-    @staticmethod
-    def _format_admin_refusal_notice(refusals: List[Tuple[str, str]]) -> str:
-        """Group refusals sharing one cause into a single short line for the topic/admin."""
-        link_causes: Dict[str, str] = {}
-        grouped: Dict[str, List[Tuple[str, str]]] = {}
-        for line, reason in refusals:
-            cause = reason
-            m_reason = re.match(
-                r"^.+? is not approved(?::\s*(.+)| by the admin; .+)$", reason)
-            if m_reason:
-                cause = (f"not approved: {m_reason.group(1)}" if m_reason.group(1)
-                         else "not approved by the admin; only the admin's approval "
-                              "card or a Telegram message naming it approves an item")
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].upper() == "LINK:":
-                    tok = parts[1].strip().lower()
-                    link_causes[tok] = cause
-                    m_num = re.search(r"(?:#|/)(\d+)$", tok)
-                    if m_num:
-                        link_causes[f"#{m_num.group(1)}"] = cause
-            else:
-                m_unlinked = re.match(
-                    r"^(.+?) is not linked to this topic \(LINK: it first\)$", reason)
-                if m_unlinked:
-                    tok = m_unlinked.group(1).strip().lower()
-                    if tok in link_causes:
-                        cause = link_causes[tok]
-                    else:
-                        m_num = re.search(r"(?:#|/)(\d+)$", tok)
-                        if m_num and f"#{m_num.group(1)}" in link_causes:
-                            cause = link_causes[f"#{m_num.group(1)}"]
-            grouped.setdefault(cause, []).append((line, reason))
-        out: List[str] = []
-        for cause, group in grouped.items():
-            if len(group) == 1:
-                line, reason = group[0]
-                out.append(f"⚠️ Registry refused: {line} — {reason}")
-            else:
-                lines_only = [ln for ln, _ in group]
-                preview = ", ".join(lines_only[:2])
-                if len(lines_only) > 2:
-                    preview += f", +{len(lines_only) - 2} more"
-                out.append(
-                    f"⚠️ Registry refused {len(group)} lines ({preview}) — {cause}")
-        return "\n".join(out)
-
     async def _report_refusals(self, chat_id: int, thread_id: Optional[int],
                                refusals: List[Tuple[str, str]], *,
-                               wake: bool = True) -> None:
+                               wake: bool = True,
+                               held: Optional[List[Dict[str, Any]]] = None) -> None:
         """Log every refused control line and report it back visibly (#719).
 
-        The notice goes into the topic (visible to the admin and peers) and, once per repeat
-        window, into the sender's own token space as a transport notice so the bot that
-        emitted the line re-plans instead of assuming it was recorded. The sender wake is
-        throttled once per topic per window (a corrected line that is still wrong in a new
-        way gets a notice but no new model turn); the notice keeps its per-line key. *wake*
-        is false for the admin's own ``/topic`` pin, which the coordinator did not write.
-        A channel double with neither hook still gets the log lines; reporting never fails
-        the record."""
-        if not refusals:
+        Every refusal in one turn that shares a cause (and any held hand-offs with the same
+        cause, #1120) is reported as one line naming the cause and the fix -- the Approve
+        button when the item is not approved. The notice goes into the topic (visible to
+        the admin and peers) and, once per repeat window, into the sender's own token space
+        as a transport notice so the bot that emitted the line re-plans instead of assuming
+        it was recorded. The sender wake is throttled once per topic per window (a corrected
+        line that is still wrong in a new way gets a notice but no new model turn). *wake*
+        is false for the admin's own ``/topic`` pin and for held-only reports. A channel
+        double with neither hook still gets the log lines; reporting never fails the record."""
+        if not refusals and not held:
             return
         for line, reason in refusals:
             logger.warning("registry: refused control line in topic %s: %s — %s",
                            thread_id, line, reason)
+        from swarmly.telegram import refusal_notice
+        held_rows = refusal_notice.held_summary(held or ())
+        notice = refusal_notice.format_notice(refusals, held_rows)
         now = float(self.clock())
         told = self.__dict__.setdefault("_refusal_told", {})
         woke = self.__dict__.setdefault("_refusal_wake_told", {})
@@ -2484,7 +2446,9 @@ class StateLink:
             for stale in [key for key, at in table.items()
                           if now - float(at or 0) >= self.REFUSAL_REPEAT_SECONDS]:
                 table.pop(stale, None)
-        key = (int(chat_id), thread_id, tuple(refusals))
+        key = (int(chat_id), thread_id, tuple(refusals),
+               tuple((row.get("handle"), row.get("label"), row.get("reason"))
+                     for row in held_rows))
         send_notice = key not in told
         if send_notice:
             told[key] = now
@@ -2492,7 +2456,6 @@ class StateLink:
         wake_sender = wake and topic_key not in woke
         if wake_sender:
             woke[topic_key] = now
-        notice = self._format_admin_refusal_notice(refusals)
         send = getattr(self.channel, "send", None)
         if send_notice and callable(send):
             try:
@@ -2506,8 +2469,7 @@ class StateLink:
             name = (topics.name(chat_id, thread_id)
                     if callable(getattr(topics, "name", None)) else None)
             brief = ("[Transport notice] The transport refused your registry control line(s) "
-                     "in this topic: " + "; ".join(f"{line} — {reason}"
-                                                   for line, reason in refusals)
+                     "in this topic: " + notice.replace("⚠️ ", "").replace("\n", "; ")
                      + ". Those lines changed nothing; write them corrected in your next "
                      "reply (for example `LINK:` a ref before `ASSIGN:`/`PHASE:` on it).")
             try:

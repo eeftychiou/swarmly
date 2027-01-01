@@ -237,6 +237,13 @@ class RegistryOps:
             raise ValueError(f"{link.id} is a {link.role} link, not a work item")
         return link
 
+    def _review_link(self, topic: Topic, ref: str) -> Link:
+        """#1120: a reviewer may be assigned to a work, tracking or reference link."""
+        link = self.find(topic, ref)
+        if link is None:
+            raise ValueError(f"{ref} is not linked to this topic (LINK: it first)")
+        return link
+
     def _same_agent(self, one: Any, other: Any) -> bool:
         """#1082: one shared comparison for aliases and handles."""
         from swarmly.telegram.bot_names import same_bot
@@ -345,8 +352,13 @@ class RegistryOps:
         if self.is_home(topic.topic_id):
             raise ValueError(
                 "assignments are refused in the home topic; route the issue to a work topic")
-        link = self._work(topic, line.ref)
-        self._require_link_approval(link)
+        if str(line.role).lower() == "reviewer":
+            link = self._review_link(topic, line.ref)
+            if link.role == "work":
+                self._require_link_approval(link)
+        else:
+            link = self._work(topic, line.ref)
+            self._require_link_approval(link)
         agent = self._resolve_agent(line.agent, self._project())
         requested = str(getattr(line, "effort", "") or "").strip().lower()
         if requested and line.role != "developer":
