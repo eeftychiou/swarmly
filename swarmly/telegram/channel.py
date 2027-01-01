@@ -12977,6 +12977,15 @@ class AgentChannel:
             ready = bool(registry is not None and getattr(registry, "ready", False))
             kept: List[Any] = []
             for row in rows:
+                if ready and str(getattr(row, "debtor", "") or "").strip().lower() \
+                        == owed_mod.ADMIN and str(getattr(row, "kind", "") or "").lower() \
+                        == "merge":
+                    # #1132 rule 4: no admin merge approval row; the topic coordinator
+                    # merges once the gate (review, QA, CI) passes.
+                    notes.append(
+                        f"⚠️ WAIT merge from admin not recorded for {row.item or 'this item'}: "
+                        "the topic coordinator merges once review, QA and CI pass.")
+                    continue
                 if ready and owed_mod.is_approval_wait(row):
                     item = owed_mod.item_of(row.item)
                     repo = str(row_repo(row) or "").strip().lower()
@@ -38186,6 +38195,49 @@ class AgentChannel:
                 return True
         return False
 
+    async def _item_in_topic_scope(self, store: Any, repo: str, number: int,
+                                   chat_id: Any, thread_id: Any, *,
+                                   linked: bool = False) -> bool:
+        """Whether a swarm-authored item is in ``thread_id``'s approval scope (#1132).
+
+        Uses GitHub metadata for the author/body; unreadable metadata fails closed, as an
+        outside account does.  *linked* marks a line a swarm bot is linking here now.
+        """
+        from swarmly.state import keys as _K
+        from swarmly.state import approvals as _approvals
+        if store is None or not getattr(store, "ready", False) or thread_id is None:
+            return False
+        try:
+            data = store.read(_K.topic(int(thread_id)))
+        except Exception:                          # noqa: BLE001 - unknown is not in scope
+            return False
+        if not isinstance(data, dict):
+            return False
+        try:
+            if not _approvals.topic_scope_active(store, data):
+                return False
+        except Exception:                          # noqa: BLE001 - fail closed
+            return False
+        meta_fn = getattr(self.state_link, "_github_item_meta", None)
+        meta = None
+        if callable(meta_fn):
+            try:
+                meta = await meta_fn(repo, number)
+            except Exception:                      # noqa: BLE001 - fail closed
+                meta = None
+        if not isinstance(meta, dict):
+            return False
+        logins_fn = getattr(self.state_link, "_swarm_config_logins", None)
+        swarm = set(logins_fn() if callable(logins_fn) else ())
+        try:
+            anchor = _approvals.binds_in_topic_scope(
+                store, data, repo, number, body=meta.get("body") or "",
+                author=meta.get("author") or "", swarm_logins=swarm,
+                default_repo=str(repo or ""), linked=linked)
+        except Exception:                          # noqa: BLE001 - fail closed
+            return False
+        return anchor is not None
+
     async def _item_placed_in_topic(self, store: Any, repo: str, number: int,
                                     chat_id: Any, thread_id: Any, *,
                                     kind_hint: str = "") -> bool:
@@ -38214,6 +38266,10 @@ class AgentChannel:
             # belongs here at once -- the transport would link it there on the next poll.
             if self._item_linked_in_topic(store, p_repo, int(p_num), tid):
                 return True
+        # #1132: an in-scope swarm item needs no home placement, and no GitHub read when
+        # stored placement evidence already answered it.
+        if await self._item_in_topic_scope(store, repo_s, num, chat_id, tid):
+            return True
         return False
 
     async def _pr_inherits_issue_approval(self, store: Any, repo: str, number: int,
@@ -38344,6 +38400,9 @@ class AgentChannel:
             return None
         chat_s = int(chat_id)
         tid = int(thread_id)
+        if await self._item_in_topic_scope(
+                store, repo, number, chat_s, tid, linked=True):
+            return None
         if await self._item_placed_in_topic(
                 store, repo, number, chat_s, tid,
                 kind_hint=str(parsed.kind or "issue")):

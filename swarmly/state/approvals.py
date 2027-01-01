@@ -1231,13 +1231,16 @@ def topic_scope_active(store: Any, topic: Any) -> bool:
 
 def binds_in_topic_scope(store: Any, topic: Any, repo: str, number: int, *,
                          body: Any, author: Any, swarm_logins: Sequence[str],
-                         default_repo: str = "") -> Optional[Tuple[str, int]]:
+                         default_repo: str = "",
+                         linked: bool = False) -> Optional[Tuple[str, int]]:
     """The anchor item when a swarm-authored item is in *topic*'s approval scope (#1132).
 
     Scope requires a swarm bot account (outside accounts never inherit), an active topic
     (an approved root, or a pre-upgrade approved link), and either the item already being
     in the topic, a filed-from-this-topic record, or a reference in any wording to any
-    item already in the topic.  An explicit denial on the item always wins.
+    item already in the topic.  *linked* marks an item a swarm bot is linking in this
+    active topic right now (the link is not in the record until applied).  An explicit
+    denial on the item always wins.
     """
     data = _topic_data(topic)
     if not _topic_open(data):
@@ -1262,10 +1265,12 @@ def binds_in_topic_scope(store: Any, topic: Any, repo: str, number: int, *,
         return None
     anchor_set = {(r.lower(), int(n)) for r, n in anchors}
     want = (repo_s, num)
+    roots = [item for item in topic_approved_root_items(data)
+             if is_approved(store, item[0], item[1])]
     if want in anchor_set:
-        roots = [item for item in topic_approved_root_items(data)
-                 if is_approved(store, item[0], item[1])]
         return roots[0] if roots else want
+    if linked:
+        return roots[0] if roots else anchors[0]
     refs = extract_item_refs(str(body or ""), str(default_repo or repo))
     for ref_repo, ref_num in refs:
         key = (str(ref_repo).strip().lower(), int(ref_num))
