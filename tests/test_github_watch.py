@@ -2453,6 +2453,90 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
             await self.watcher(tmp, client, ch).poll_once()
         client.close_issue.assert_not_called()
 
+    async def test_the_1119_repro_body_stays_open_with_593_merged(self):
+        """#1119 S1: an unticked line without a slice, and a mention in prose, block the close."""
+        body = (
+            "## Plan\n"
+            "- [ ] R1: reviews\n"
+            "- [ ] R2: docs fix for the notes from #593\n"
+            "- [ ] S1: build (issue TBD)\n")
+        items = {593: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+        self.assertEqual(outcome.turns_queued, 0)
+
+    async def test_all_numbered_slices_merged_with_no_other_unticked_line_closes(self):
+        """#1119 S1: leading and trailing-paren slice refs still close when all have landed.
+
+        A ticked line that names no issue is done, so it does not block the close.
+        """
+        body = ("- [x] R1: reviews\n"
+                "- [ ] #65 first slice\n"
+                "- [ ] S2: second slice (#68)\n")
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+
+    async def test_all_numbered_slices_merged_plus_an_unticked_line_without_a_number_stays_open(self):
+        """#1119 S1: one unticked checklist line that names no slice blocks the close."""
+        body = "- [ ] #65 first slice\n- [ ] S2: build (issue TBD)\n"
+        items = {65: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+
+    async def test_a_reopened_parent_is_not_closed_again_and_its_owed_rows_stay_open(self):
+        """#1119 S1 item 3: after the transport closes a parent and it is reopened, the same
+        landed slices must not close it again -- so the owed rows on the parent stay open."""
+        from swarmly.telegram.channel import OWED_GITHUB_RECHECK_SECONDS
+        from tests.test_owed_github_settle import NOW as OWED_NOW, channel_with, progress
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
+        row = progress("#34")
+        owed_channel, store = channel_with([row], {}, repos=("example-org/webapp",))
+        states = owed_channel.owed_item_reader.states
+        states["#34"] = "open"
+        gh = {"state": "OPEN"}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items)
+            client.issues_with_label.side_effect = (
+                lambda repo, label: [_tracking(state=gh["state"], body=self.BODY)])
+
+            def close_issue(repo, number, comment=""):
+                gh["state"] = "CLOSED"
+                states["#34"] = "closed"
+                return True
+
+            client.close_issue.side_effect = close_issue
+            ch = self.channel()
+            watcher = self.watcher(tmp, client, ch)
+            await watcher.poll_once()
+            self.assertEqual(client.close_issue.call_count, 1)
+            # GitHub reads the parent closed, so its owed row closes.
+            await owed_channel.owed_settle_from_github(now=OWED_NOW)
+            self.assertEqual([r.id for r in store.open_rows(now=OWED_NOW)], [])
+            # The admin reopens the parent: its owed row is owed again (#622).
+            gh["state"] = "OPEN"
+            states["#34"] = "open"
+            reopened_at = OWED_NOW + 2 * OWED_GITHUB_RECHECK_SECONDS
+            await owed_channel.owed_settle_from_github(now=reopened_at)
+            self.assertEqual([r.id for r in store.open_rows(now=reopened_at)], [row.id])
+            # The watcher sees the reopened parent over two polls: it must not close it again
+            # for the same landed slices (the first poll still carries the cleared report key).
+            await watcher.poll_once()
+            await watcher.poll_once()
+            self.assertEqual(client.close_issue.call_count, 1)
+            later = reopened_at + 2 * OWED_GITHUB_RECHECK_SECONDS
+            await owed_channel.owed_settle_from_github(now=later)
+            self.assertEqual([r.id for r in store.open_rows(now=later)], [row.id])
+
     async def test_a_prose_body_that_merely_mentions_issues_does_not_close(self):
         """#227 review blocker: #189's own shape.
 
@@ -2595,6 +2679,14 @@ class TestTrackingItemRefs(unittest.TestCase):
 
     def test_the_tracking_issue_itself_is_never_an_item(self):
         self.assertEqual(tracking_item_refs("- [ ] #69\n- [ ] #68\n", own=69), [68])
+
+    def test_a_number_in_a_sentence_is_a_mention_not_a_slice(self):
+        body = "## Plan\n- [ ] R2: docs fix for the notes from #593\n"
+        self.assertEqual(listed_item_refs(body, own=618), ([], False))
+
+    def test_a_trailing_parenthesised_ref_stands_for_its_item(self):
+        body = "## Plan\n- [ ] R2: docs fix from #593\n- [ ] S1: build (#600)\n"
+        self.assertEqual(listed_item_refs(body, own=618), ([600], True))
 
     def test_a_moved_item_stops_counting_in_both_readings(self):
         body = "- [ ] #65\n- [ ] #68 — moved to #69 (own issue)\n"
