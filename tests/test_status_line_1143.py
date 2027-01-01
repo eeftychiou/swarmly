@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from swarmly.telegram import topic_cards as cards_mod
@@ -52,6 +54,10 @@ def _channel(*, bot=None, topic_id=0, style=None, existing=False):
     if style is not None:
         kwargs["heartbeat_style"] = style
     channel = live_channel(**kwargs)
+    state = tempfile.TemporaryDirectory()
+    channel._test_state_tmp = state
+    channel.config.state.dir = state.name
+    channel.config.source_path = Path(state.name) / "config.yaml"
     channel.presence_clock = lambda: NOW
     channel._wall = lambda: NOW
     channel._clock = lambda: NOW
