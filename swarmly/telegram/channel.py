@@ -28840,6 +28840,7 @@ class AgentChannel:
             "repo": str(repo or getattr(project, "repo", "") or ""),
             "chat_id": int(card.chat_id),
             "thread_id": int(card.thread_id) if card.thread_id is not None else None,
+            "message_id": int(card.message_id) if card.message_id is not None else None,
             "title": card.title, "brief": card.brief, "items": list(card.items or []),
             "text": card.text, "item_states": dict(card.item_states or {}),
             "state": "open" if card.is_open else str(card.state or "open"),
@@ -28862,6 +28863,8 @@ class AgentChannel:
         record = dict(record)
         record["item_states"] = dict(card.item_states or {})
         record["text"] = card.text
+        if card.message_id is not None:
+            record["message_id"] = int(card.message_id)
         record["state"] = ("open" if card.is_open
                            else ("handled" if card.state in (cards_mod.HANDLED,
                                                              cards_mod.OPENED)
@@ -28976,8 +28979,142 @@ class AgentChannel:
         except Exception:                              # noqa: BLE001
             return False
 
+    @staticmethod
+    def _home_card_item_key(label: str) -> str:
+        """Stable key for an approval-card item: ``#N`` when numbered, else stripped text."""
+        text = str(label or "").strip()
+        found = re.match(r"^#(\d+)\b", text)
+        return f"#{found.group(1)}" if found is not None else text
+
+    def _home_card_undecided_items(self, store: Any, repo: str,
+                                   source: Any) -> List[str]:
+        """Return undecided item labels from a home-card dict or :class:`cards_mod.Card`."""
+        if isinstance(source, dict):
+            if str(source.get("state") or "").strip().lower() == "dismissed":
+                return []
+            items = [str(x) for x in source.get("items") or [] if str(x).strip()]
+            item_states = source.get("item_states") or {}
+        else:
+            if getattr(source, "state", "") == cards_mod.DISMISSED:
+                return []
+            items = [str(x) for x in getattr(source, "items", ()) or () if str(x).strip()]
+            item_states = getattr(source, "item_states", None) or {}
+        out: List[str] = []
+        for idx, label in enumerate(items):
+            if str(item_states.get(str(idx)) or "") in cards_mod.FINISHED_ITEM_STATES:
+                continue
+            if store is not None and repo and self._approval_item_decided(store, repo, label):
+                continue
+            if repo:
+                parsed = inbox_links.parse_item(label)
+                if parsed is not None and self._card_item_github_state(
+                        repo, f"#{parsed['number']}") in ("closed", "merged"):
+                    continue
+            out.append(label)
+        return out
+
+    def _live_home_card_for(self, *, project: Any, repo: str, chat_id: int,
+                            thread_id: Optional[int], items: Sequence[str],
+                            exclude_id: str = "") -> Optional[Dict[str, Any]]:
+        """Find the live approval card covering *items* (#1124)."""
+        from swarmly.state import keys as K
+        want_keys = {self._home_card_item_key(x) for x in items or () if str(x).strip()}
+        if not want_keys:
+            return None
+        store = self._message_store()
+        me_norm = K.norm(self.config.identity.alias)
+        pkey = str(getattr(project, "key", "") or "").strip() if project is not None else ""
+        repo_norm = K.norm(repo or (getattr(project, "repo", "") if project is not None else "") or "")
+        enforced = bool(project is not None and project_home_coordination(project)
+                        and project_home_topic(project) is not None)
+        if store is not None and enforced:
+            home_thread = project_home_topic(project)
+            home_chat = int(self.config.identity.home_channel_id or chat_id or 0)
+            active = self._active_shared_home_coordinator(
+                project, home_chat, int(home_thread))
+            try:
+                keys = list(store.keys(K.HOME_CARD_PREFIX))
+            except Exception:                          # noqa: BLE001
+                keys = []
+            for key in keys:
+                cid = K.home_card_of(key)
+                if not cid or cid == exclude_id:
+                    continue
+                rec = store.read(key)
+                if not isinstance(rec, dict) \
+                        or str(rec.get("state") or "open").strip().lower() != "open":
+                    continue
+                if pkey and str(rec.get("project") or "").strip() != pkey:
+                    continue
+                if repo_norm and K.norm(rec.get("repo") or "") != repo_norm:
+                    continue
+                if not self._valid_home_card_record(
+                        store, key, rec, project, home_chat, int(home_thread)):
+                    continue
+                owner = K.norm(rec.get("owner") or "")
+                if not active or owner != active:
+                    continue
+                local = self._topic_cards.get(cid)
+                if owner == me_norm:
+                    if local is None or not local.is_open:
+                        continue
+                    if self._card_superseded_marker(
+                            local, project, home_chat, int(home_thread)):
+                        continue
+                card_keys = {self._home_card_item_key(x)
+                             for x in rec.get("items") or [] if str(x).strip()}
+                if not (want_keys & card_keys):
+                    continue
+                mid = rec.get("message_id")
+                if mid is None and local is not None:
+                    mid = local.message_id
+                return {
+                    "id": cid,
+                    "title": str(rec.get("title") or "").strip(),
+                    "chat_id": int(rec.get("chat_id") or home_chat),
+                    "thread_id": rec.get("thread_id", int(home_thread)),
+                    "message_id": int(mid) if mid is not None else None,
+                }
+        for local in self._topic_cards.values():
+            if local.id == exclude_id or local.kind != cards_mod.APPROVAL or not local.is_open:
+                continue
+            if enforced:
+                continue
+            if pkey and str(local.project or "").strip() != pkey:
+                continue
+            if repo_norm and K.norm(local.repo or "") != repo_norm:
+                continue
+            card_keys = {self._home_card_item_key(x)
+                         for x in local.items or () if str(x).strip()}
+            if not (want_keys & card_keys):
+                continue
+            return {
+                "id": local.id,
+                "title": str(local.title or "").strip(),
+                "chat_id": int(local.chat_id),
+                "thread_id": local.thread_id,
+                "message_id": int(local.message_id) if local.message_id is not None else None,
+            }
+        return None
+
+    @staticmethod
+    def _format_replaced_card_answer(live: Dict[str, Any]) -> str:
+        """Answer naming and linking the live replacement card (#1124)."""
+        title = str(live.get("title") or "").strip() or "live card"
+        cid = str(live.get("id") or "").strip()
+        link = inbox_links.message_link(
+            live.get("chat_id"), live.get("thread_id"), live.get("message_id"))
+        name = f"{title} ({cid})" if cid else title
+        if link:
+            return f"That card was replaced by {name}: {link}"
+        return f"That card was replaced by {name}."
+
     async def _sync_home_cards(self, *, now: Optional[float] = None) -> int:
         """The current home coordinator posts its own cards for undecided items (#983)."""
+        async with self._topic_card_lock:
+            return await self._sync_home_cards_locked(now=now)
+
+    async def _sync_home_cards_locked(self, *, now: Optional[float] = None) -> int:
         store = self._message_store()
         if store is None:
             return 0
@@ -28993,7 +29130,7 @@ class AgentChannel:
         refused_logged = getattr(self, "_home_card_refused_logged", None)
         if refused_logged is None:
             refused_logged = self._home_card_refused_logged = set()
-        covered_cards: List[Tuple[Set[str], str]] = []
+        covered_cards: List[Tuple[Set[str], str, str]] = []
         for key0 in keys:
             cid0 = K.home_card_of(key0)
             rec0 = store.read(key0) if cid0 else None
@@ -29001,7 +29138,8 @@ class AgentChannel:
                     or str(rec0.get("state") or "open") != "open" \
                     or K.norm(rec0.get("owner") or "") != me_norm:
                 continue
-            project0 = projects.get(str(rec0.get("project") or "").strip())
+            pkey0 = str(rec0.get("project") or "").strip()
+            project0 = projects.get(pkey0)
             if project0 is None or not getattr(project0, "enabled", True) \
                     or not project_home_coordination(project0):
                 continue
@@ -29013,11 +29151,17 @@ class AgentChannel:
                     store, key0, rec0, project0, home_chat0, int(home_thread0)):
                 continue
             local0 = self._topic_cards.get(cid0)
-            if local0 is not None and not local0.is_open:
+            if local0 is None or not local0.is_open:
+                continue
+            if self._card_superseded_marker(
+                    local0, project0, home_chat0, int(home_thread0)):
                 continue
             covered_cards.append((
-                {str(x) for x in rec0.get("items") or [] if str(x).strip()}, cid0))
+                {self._home_card_item_key(x)
+                 for x in rec0.get("items") or [] if str(x).strip()},
+                cid0, pkey0))
         changed = 0
+        dead_groups: Dict[Tuple[str, str, int, int], Dict[str, Any]] = {}
         for key in keys:
             cid = K.home_card_of(key)
             if not cid:
@@ -29025,7 +29169,8 @@ class AgentChannel:
             rec = store.read(key)
             if not isinstance(rec, dict):
                 continue
-            if str(rec.get("state") or "open") != "open":
+            rec_state = str(rec.get("state") or "open").strip().lower()
+            if rec_state not in ("open", "handled", "superseded"):
                 continue
             pkey = str(rec.get("project") or "").strip()
             project = projects.get(pkey)
@@ -29050,11 +29195,41 @@ class AgentChannel:
                 continue
             if not self._valid_home_card_record(store, key, rec, project,
                                                 home_chat, int(home_thread)):
-                stamp = (cid, self._message_entry_pos(store, key),
-                         self._message_entry_writer(store, key))
-                if stamp not in refused_logged:
-                    refused_logged.add(stamp)
-                    logger.warning("home cards: ignored unverified card record %s", cid)
+                if rec_state == "open":
+                    stamp = (cid, self._message_entry_pos(store, key),
+                             self._message_entry_writer(store, key))
+                    if stamp not in refused_logged:
+                        refused_logged.add(stamp)
+                        logger.warning("home cards: ignored unverified card record %s", cid)
+                continue
+            if rec_state != "open":
+                if str(rec.get("recovered_into") or "").strip():
+                    continue
+                prior_marker = store.read(K.home_card_superseded(me, cid))
+                if isinstance(prior_marker, dict) and str(
+                        prior_marker.get("superseded_by") or "").strip():
+                    continue
+                repo = str(getattr(project, "repo", "") or "")
+                undecided = self._home_card_undecided_items(store, repo, rec)
+                if not undecided:
+                    continue
+                covered_for_proj: Set[str] = set()
+                for card_items, _cid0, cpkey in covered_cards:
+                    if cpkey == pkey:
+                        covered_for_proj |= card_items
+                missing = [label for label in undecided
+                           if self._home_card_item_key(label) not in covered_for_proj]
+                if not missing:
+                    continue
+                gkey = (pkey, repo, home_chat, int(home_thread))
+                group = dead_groups.setdefault(gkey, {
+                    "project": project, "items": [], "seen_keys": set(), "dead": []})
+                for label in missing:
+                    ikey = self._home_card_item_key(label)
+                    if ikey not in group["seen_keys"]:
+                        group["seen_keys"].add(ikey)
+                        group["items"].append(label)
+                group["dead"].append((key, cid, rec))
                 continue
             if K.norm(rec.get("owner") or "") != me_norm:
                 # Carry over an open card only when it predates the active stand-in:
@@ -29085,9 +29260,7 @@ class AgentChannel:
                                     "active stand-in took over", cid)
                         continue
             repo = str(getattr(project, "repo", "") or "")
-            items = [str(x) for x in rec.get("items") or [] if str(x).strip()]
-            undecided = [label for label in items
-                         if not self._approval_item_decided(store, repo, label)]
+            undecided = self._home_card_undecided_items(store, repo, rec)
             if not undecided:
                 rec2 = dict(rec)
                 rec2["state"] = "handled"
@@ -29110,9 +29283,9 @@ class AgentChannel:
             marker_key = K.home_card_superseded(me, cid)
             marker = {"card_id": cid, "by": me, "at": moment}
             existing_card = ""
-            undecided_set = {str(x) for x in undecided}
-            for card_items, cid0 in covered_cards:
-                if undecided_set <= card_items:
+            undecided_keys = {self._home_card_item_key(x) for x in undecided}
+            for card_items, cid0, cpkey in covered_cards:
+                if cpkey == pkey and undecided_keys <= card_items:
                     existing_card = cid0
                     break
             if existing_card:
@@ -29123,46 +29296,46 @@ class AgentChannel:
                     pass
                 new_id = existing_card
             else:
-                try:
-                    await store.write(marker_key, dict(marker, superseded_by=""))
-                except Exception:                      # noqa: BLE001
-                    pass
                 before = set(store.keys(K.HOME_CARD_PREFIX))
-                await self.post_monitoring_card(
+                sent = await self.post_monitoring_card(
                     project=project, kind=cards_mod.APPROVAL, items=undecided, repo=repo,
                     chat_id=home_chat, thread_id=int(home_thread))
                 after = set(store.keys(K.HOME_CARD_PREFIX)) - before
                 new_id = ""
                 for new_key in after:
                     new_id = K.home_card_of(new_key) or new_id
-                if new_id:
-                    covered_cards.append((undecided_set, new_id))
-                    new_rec = store.read(K.home_card(new_id))
-                    if isinstance(new_rec, dict):
-                        new_rec = dict(new_rec)
-                        new_rec["supersedes"] = cid
-                        try:
-                            await store.write(K.home_card(new_id), new_rec)
-                        except Exception:              # noqa: BLE001
-                            pass
-                        try:
-                            await store.write(K.home_card_issued(me, new_id), {
-                                "id": new_id,
-                                "owner": str(new_rec.get("owner") or me),
-                                "by": me,
-                                "project": str(new_rec.get("project") or ""),
-                                "repo": str(new_rec.get("repo") or repo),
-                                "chat_id": int(new_rec.get("chat_id") or home_chat),
-                                "thread_id": int(new_rec.get("thread_id")
-                                                 if new_rec.get("thread_id") is not None
-                                                 else home_thread),
-                                "items": list(new_rec.get("items") or undecided),
-                                "supersedes": cid, "at": moment,
-                            })
-                        except Exception:              # noqa: BLE001
-                            logger.warning(
-                                "home cards: could not store successor proof for %s",
-                                new_id, exc_info=True)
+                if not new_id or sent is None:
+                    logger.warning(
+                        "home cards: replacement for %s was not posted; keeping it open",
+                        cid)
+                    continue
+                covered_cards.append((undecided_keys, new_id, pkey))
+                new_rec = store.read(K.home_card(new_id))
+                if isinstance(new_rec, dict):
+                    new_rec = dict(new_rec)
+                    new_rec["supersedes"] = cid
+                    try:
+                        await store.write(K.home_card(new_id), new_rec)
+                    except Exception:                  # noqa: BLE001
+                        pass
+                    try:
+                        await store.write(K.home_card_issued(me, new_id), {
+                            "id": new_id,
+                            "owner": str(new_rec.get("owner") or me),
+                            "by": me,
+                            "project": str(new_rec.get("project") or ""),
+                            "repo": str(new_rec.get("repo") or repo),
+                            "chat_id": int(new_rec.get("chat_id") or home_chat),
+                            "thread_id": int(new_rec.get("thread_id")
+                                             if new_rec.get("thread_id") is not None
+                                             else home_thread),
+                            "items": list(new_rec.get("items") or undecided),
+                            "supersedes": cid, "at": moment,
+                        })
+                    except Exception:                  # noqa: BLE001
+                        logger.warning(
+                            "home cards: could not store successor proof for %s",
+                            new_id, exc_info=True)
                 try:
                     await store.write(marker_key, dict(marker, superseded_by=new_id))
                 except Exception:                      # noqa: BLE001
@@ -29180,6 +29353,46 @@ class AgentChannel:
                 local.state = cards_mod.HANDLED
                 self._save_topic_cards()
                 await self._sync_card_inbox_link(local)
+            changed += 1
+        for (pkey, repo, home_chat, home_thread), group in dead_groups.items():
+            covered_for_proj: Set[str] = set()
+            for card_items, _cid0, cpkey in covered_cards:
+                if cpkey == pkey:
+                    covered_for_proj |= card_items
+            missing = [label for label in group["items"]
+                       if self._home_card_item_key(label) not in covered_for_proj]
+            if not missing:
+                continue
+            before = set(store.keys(K.HOME_CARD_PREFIX))
+            sent = await self.post_monitoring_card(
+                project=group["project"], kind=cards_mod.APPROVAL, items=missing,
+                repo=repo, chat_id=home_chat, thread_id=int(home_thread))
+            after = set(store.keys(K.HOME_CARD_PREFIX)) - before
+            new_id = ""
+            for new_key in after:
+                new_id = K.home_card_of(new_key) or new_id
+            if not new_id or sent is None:
+                continue
+            covered_cards.append((
+                {self._home_card_item_key(x) for x in missing}, new_id, pkey))
+            for dead_key, dead_cid, dead_rec in group["dead"]:
+                if K.norm(dead_rec.get("owner") or "") == me_norm:
+                    updated = dict(dead_rec)
+                    updated["superseded_by"] = new_id
+                    updated["recovered_into"] = new_id
+                    updated["updated_at"] = moment
+                    try:
+                        await store.write(dead_key, updated)
+                    except Exception:                  # noqa: BLE001
+                        pass
+                else:
+                    try:
+                        await store.write(K.home_card_superseded(me, dead_cid), {
+                            "card_id": dead_cid, "by": me, "at": moment,
+                            "superseded_by": new_id,
+                        })
+                    except Exception:                  # noqa: BLE001
+                        pass
             changed += 1
         try:
             await self._retire_superseded_local_cards()
@@ -32694,6 +32907,8 @@ class AgentChannel:
                     continue
                 card.message_id = message_id
                 self._save_topic_cards()
+                if getattr(card, "home_coordination", False):
+                    await self._update_home_card_state(card)
                 await self._retire_card_fallback(card)
                 await self._sync_card_inbox_link(card)
                 self._save_topic_cards()
@@ -32879,6 +33094,101 @@ class AgentChannel:
                     asker)
         return sent
 
+    async def _handle_old_approval_card_press(
+            self, card: Optional[cards_mod.Card], card_record: Optional[Dict[str, Any]],
+            card_id: str, action: str, choice: str, fallback: str) -> str:
+        """Answer a press on a replaced/dead approval card with the live card's link (#1124)."""
+        from swarmly.state import keys as K
+        store = self._message_store()
+        source = card if card is not None else card_record
+        if source is None:
+            return fallback
+        pkey = str((card.project if card is not None else source.get("project")) or "").strip()
+        project = self.effective_projects().get(pkey) if pkey else None
+        repo = str((card.repo if card is not None else source.get("repo"))
+                   or (getattr(project, "repo", "") if project is not None else "") or "").strip()
+        if card is None and card_record is not None and project is not None \
+                and project_home_coordination(project) \
+                and project_home_topic(project) is not None:
+            home_thread = int(project_home_topic(project))
+            home_chat = int(self.config.identity.home_channel_id
+                            or card_record.get("chat_id") or 0)
+            if store is None or not home_chat or not self._valid_home_card_record(
+                    store, K.home_card(card_id), card_record, project,
+                    home_chat, home_thread):
+                return fallback
+        undecided = self._home_card_undecided_items(store, repo, source)
+        undecided_keys = {self._home_card_item_key(x) for x in undecided}
+        pressed_items: Optional[List[str]] = None
+        if card is not None and action in ("approve", "dismiss", "choose"):
+            items = self._approval_card_items(card)
+            try:
+                index = int(choice)
+            except (TypeError, ValueError):
+                index = -1
+            if 0 <= index < len(items):
+                item = items[index]
+                state = str((card.item_states or {}).get(str(index)) or "")
+                if state in cards_mod.FINISHED_ITEM_STATES or (
+                        store is not None and repo
+                        and self._approval_item_decided(store, repo, item["label"])) \
+                        or self._home_card_item_key(item["label"]) not in undecided_keys:
+                    return "That item was already handled."
+                pressed_items = [item["label"]]
+        if not undecided:
+            return fallback
+        chat_id = int((card.chat_id if card is not None else source.get("chat_id"))
+                      or self.config.identity.home_channel_id or 0)
+        thread_id = (card.thread_id if card is not None else source.get("thread_id"))
+        live = self._live_home_card_for(
+            project=project, repo=repo, chat_id=chat_id, thread_id=thread_id,
+            items=pressed_items or undecided, exclude_id=card_id)
+        if live is None and pressed_items:
+            live = self._live_home_card_for(
+                project=project, repo=repo, chat_id=chat_id, thread_id=thread_id,
+                items=undecided, exclude_id=card_id)
+        if live is not None:
+            return self._format_replaced_card_answer(live)
+        enforced = self._home_card_enforced(project, card)
+        me_norm = K.norm(self.config.identity.alias)
+        can_post = False
+        post_chat = chat_id
+        post_thread = thread_id
+        if enforced and project is not None:
+            home_thread = project_home_topic(project)
+            home_chat = int(self.config.identity.home_channel_id or chat_id or 0)
+            if home_thread is not None and home_chat:
+                active = self._active_shared_home_coordinator(
+                    project, home_chat, int(home_thread))
+                can_post = bool(active and active == me_norm)
+                post_chat = home_chat
+                post_thread = int(home_thread)
+        elif project is not None and not enforced:
+            can_post = True
+        if can_post and project is not None and post_chat:
+            before = set(self._topic_cards)
+            sent = await self.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL, items=undecided,
+                repo=repo, chat_id=post_chat, thread_id=post_thread)
+            new_ids = set(self._topic_cards) - before
+            new_card = self._topic_cards.get(next(iter(new_ids))) if new_ids else None
+            if sent is not None and new_card is not None:
+                if store is not None:
+                    try:
+                        await store.write(K.home_card_superseded(me_norm, card_id), {
+                            "card_id": card_id, "by": self.config.identity.alias,
+                            "at": self._message_clock(), "superseded_by": new_card.id,
+                        })
+                    except Exception:                  # noqa: BLE001
+                        pass
+                return self._format_replaced_card_answer({
+                    "id": new_card.id, "title": new_card.title,
+                    "chat_id": int(new_card.chat_id),
+                    "thread_id": new_card.thread_id,
+                    "message_id": new_card.message_id,
+                })
+        return fallback
+
     async def handle_topic_card_press(self, data: str, user_id: Any) -> str:
         """One press on a topic card: admin-only, Open/Dismiss or a General project pick."""
         parsed = cards_mod.parse_callback(data)
@@ -32900,6 +33210,11 @@ class AgentChannel:
         async with self._topic_card_lock:
             card = self._topic_cards.get(card_id)
             if card is None:
+                card_record = self._home_card_record(card_id)
+                if isinstance(card_record, dict):
+                    return await self._handle_old_approval_card_press(
+                        None, card_record, card_id, action, choice,
+                        "That topic card is no longer live.")
                 return "That topic card is no longer live."
             if card.state == cards_mod.OPENED:
                 return f"That card is already opened: topic {card.opened_thread_id}."
@@ -32907,6 +33222,10 @@ class AgentChannel:
                 return "That card was dismissed."
             if getattr(cards_mod, "HANDLED", "handled") == card.state \
                     and not (card.kind == cards_mod.APPROVAL and action == "move"):
+                if card.kind == cards_mod.APPROVAL:
+                    return await self._handle_old_approval_card_press(
+                        card, self._home_card_record(card.id), card.id,
+                        action, choice, "That card was already handled.")
                 return "That card was already handled."
             if card.kind == cards_mod.BACKLOG:
                 if action == "ignore":
@@ -32958,22 +33277,29 @@ class AgentChannel:
                                     "is missing.")
                         if self._card_superseded_marker(
                                 card, project, int(card.chat_id), int(home_thread)):
-                            return ("That card was replaced by the current home "
-                                    "coordinator.")
+                            return await self._handle_old_approval_card_press(
+                                card, card_record, card.id, action, choice,
+                                "That card was replaced by the current home "
+                                "coordinator.")
                         from swarmly.state import keys as K_keys
                         active = self._active_shared_home_coordinator(
                             project, int(card.chat_id), int(home_thread))
                         me = K_keys.norm(self.config.identity.alias)
                         if not active or active != me \
                                 or me != K_keys.norm(card.owner or ""):
-                            return ("That card was replaced by the current home "
-                                    "coordinator.")
+                            return await self._handle_old_approval_card_press(
+                                card, card_record, card.id, action, choice,
+                                "That card was replaced by the current home "
+                                "coordinator.")
                         # The active coordinator's own shared record vanished (e.g. an
                         # outsider deleted the ANYONE key): proceed from the local card.
                 else:
                     problem = self._home_card_problem(
                         card, card_record, allow_handled=(action == "move"))
                     if problem:
+                        if action != "move":
+                            return await self._handle_old_approval_card_press(
+                                card, card_record, card.id, action, choice, problem)
                         return problem
                 if action == "approve_all":
                     return await self._approve_all_card(card, user_id, project)
