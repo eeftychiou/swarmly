@@ -44211,6 +44211,7 @@ class AgentChannel:
                 lead=split_lead, max_chars=max_chars)
                 if allow_split else [body])
             first = None
+            char_kwargs = {"max_chars": max_chars} if max_chars is not None else {}
             self._gone_topics.discard(topic)
             for index, part in enumerate(parts):
                 if thread_id is not None and topic in self._gone_topics:
@@ -44219,7 +44220,7 @@ class AgentChannel:
                                                      return_message_id, allow_when_frozen,
                                                      silent, notice=notice,
                                                      address_peers=address_peers,
-                                                     max_chars=max_chars)
+                                                     **char_kwargs)
                     break
                 try:
                     result = await self._send_locked(
@@ -44230,7 +44231,7 @@ class AgentChannel:
                         allow_when_frozen, address_peers=address_peers and index == 0,
                         thread_id=thread_id,
                         silent=silent, notice=notice,
-                        max_chars=max_chars,
+                        **char_kwargs,
                     )
                 except TopicGone:
                     if self._drop_gone_topic_posts():
@@ -44250,7 +44251,7 @@ class AgentChannel:
                     result = await self._send_rest_in_general(
                         parts[index:], index, destination, return_message_id,
                         allow_when_frozen, silent, gone_from=thread_id, notice=notice,
-                        address_peers=address_peers, max_chars=max_chars)
+                        address_peers=address_peers, **char_kwargs)
                     if index == 0:
                         first = result
                     break
@@ -44286,7 +44287,7 @@ class AgentChannel:
                     address_peers=address_peers and start + offset == 0, thread_id=None,
                     silent=silent,
                     note_for=gone_from if offset == 0 else None, notice=notice,
-                    max_chars=max_chars)
+                    **({"max_chars": max_chars} if max_chars is not None else {}))
                 if offset == 0:
                     first = result
                 if result is _SEND_SUPPRESSED:
