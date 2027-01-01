@@ -65,7 +65,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("topic", "Admin: open a new topic, or pin these issues or PRs to this topic"),
     ("project", "Admin: list, new (with an optional URL), bind, enable/disable, assign "
                 "roles, order, or import projects"),
-    ("approve", "Admin: approve or revoke a PR head touching protected files"),
+    ("approve", "Admin: approve an issue (#N), or approve/revoke a PR head touching protected files"),
     ("inbox", "Admin: bind this topic as Admin inbox (or show it)"),
     ("schedule", "Admin: add, list or cancel timed bot schedules"),
     ("cleanup", "Admin: tidy finished topics"),
