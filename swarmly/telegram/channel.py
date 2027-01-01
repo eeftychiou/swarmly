@@ -26808,11 +26808,69 @@ class AgentChannel:
                          f"{self._age_seconds(age_now - stamp)} old{moved}){unknown}")
         return lines
 
+    async def _is_pull_request_ref(self, repo: str, number: int) -> bool:
+        """Whether *repo*#*number* is known to be a pull request rather than an issue (#1124)."""
+        from swarmly.state import keys as K
+        from swarmly.telegram import governance as gov
+        repo_norm = K.norm(repo)
+        num = int(number)
+        if not repo_norm or num <= 0:
+            return False
+        for card in self._approval_cards.values():
+            if K.norm(card.request.repo) == repo_norm and int(card.request.number or 0) == num:
+                return True
+        if gov.pr_key(repo, num) in self._approvals:
+            return True
+        for card in self._topic_cards.values():
+            if K.norm(card.repo) != repo_norm:
+                continue
+            for item in card.items or ():
+                parsed = inbox_links.parse_item(item)
+                if parsed is not None and int(parsed["number"]) == num:
+                    return parsed["kind"] == "pr"
+        store = self._message_store()
+        if store is not None:
+            try:
+                for key in store.keys(K.HOME_CARD_PREFIX):
+                    rec = store.read(key)
+                    if not isinstance(rec, dict) or K.norm(rec.get("repo") or "") != repo_norm:
+                        continue
+                    for item in rec.get("items") or ():
+                        parsed = inbox_links.parse_item(item)
+                        if parsed is not None and int(parsed["number"]) == num:
+                            return parsed["kind"] == "pr"
+            except Exception:                              # noqa: BLE001
+                pass
+            try:
+                for key in store.keys(K.TOPIC_PREFIX):
+                    topic = store.read(key)
+                    if not isinstance(topic, dict):
+                        continue
+                    for link in topic.get("links") or ():
+                        if not isinstance(link, dict):
+                            continue
+                        if self.state_link._github_item_key(link.get("ref")) != (repo_norm, num):
+                            continue
+                        ref = str(link.get("ref") or "").lower()
+                        if str(link.get("kind") or "").lower() == "pr" or "/pull/" in ref:
+                            return True
+            except Exception:                              # noqa: BLE001
+                pass
+        meta_fn = getattr(self.state_link, "_github_item_meta", None)
+        if callable(meta_fn):
+            try:
+                meta = await meta_fn(repo, num)
+                if isinstance(meta, dict) and "is_pr" in meta:
+                    return bool(meta.get("is_pr"))
+            except Exception:                              # noqa: BLE001
+                pass
+        return False
+
     async def _handle_approve(self, event: ChannelEvent) -> Optional[str]:
-        """``/approve owner/repo#N <head-sha>``, ``/approve list``, ``/approve revoke owner/repo#N``.
+        """``/approve #N`` (issue), ``/approve owner/repo#N <head-sha>`` (PR), ``list``, ``revoke``.
 
         Admin-only for mutations; any bot that sees the admin's command records it in
-        ``governance/approvals`` and mirrors it to ``<state.dir>/approvals.json``.
+        ``governance/approvals`` (for PRs) or ``approvals`` (for issues).
         """
         if not self._commands_enabled():
             return None
@@ -26889,11 +26947,12 @@ class AgentChannel:
                              "for merged/closed PRs hidden")
             return "\n".join(lines)
 
+        usage = ("Usage: /approve #N (issue) | /approve owner/repo#N <head-sha> (PR) | "
+                 "/approve list | /approve revoke owner/repo#N")
         if not self._is_admin_event(event):
             return "⛔ only the admin can approve or revoke protected changes" if speaks else ""
         if not args:
-            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
-                    "/approve revoke owner/repo#N") if speaks else ""
+            return usage if speaks else ""
 
         action = args[0].lower()
         if action == "release":
@@ -26975,13 +27034,39 @@ class AgentChannel:
             return (f"Revoked approval for {repo}#{num}." if existed
                     else f"No approval was recorded for {repo}#{num}.")
 
+        if len(args) == 1:
+            raw_ref = args[0].strip()
+            pr_ref = gov.parse_pr_ref(raw_ref)
+            if pr_ref is not None:
+                repo, num = pr_ref
+            else:
+                issue_match = re.fullmatch(r"#(\d{1,7})", raw_ref)
+                if issue_match is None:
+                    return usage if speaks else ""
+                num = int(issue_match.group(1))
+                repo = self.state_link._approval_default_repo(event.thread_id)
+                if not repo:
+                    return (f"Pass owner/repo#{num} (no default repository in this topic)."
+                            if speaks else "")
+            if await self._is_pull_request_ref(repo, num):
+                return (f"❌ Pull request {repo}#{num} requires a head SHA: "
+                        f"/approve {repo}#{num} <head-sha>" if speaks else "")
+            hook = getattr(self.state_link, "note_admin_approvals", None)
+            approved = (await hook(f"Approve {repo}#{num}", event.chat_id,
+                                   event.thread_id, event.author_id) or []
+                        if callable(hook) else [])
+            if not speaks:
+                return ""
+            if approved:
+                names = ", ".join(f"{r}#{int(n)}" for r, n in approved)
+                return f"✅ Approved: {names}"
+            return f"Could not approve {repo}#{num}."
+
         if len(args) != 2:
-            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
-                    "/approve revoke owner/repo#N") if speaks else ""
+            return usage if speaks else ""
         pr_ref = gov.parse_pr_ref(args[0])
         if pr_ref is None:
-            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
-                    "/approve revoke owner/repo#N") if speaks else ""
+            return usage if speaks else ""
         sha = args[1].strip().lower()
         if not gov.is_valid_sha(sha):
             return "Invalid head SHA: pass 7 to 40 hex characters." if speaks else ""
