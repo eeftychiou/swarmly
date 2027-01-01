@@ -33024,6 +33024,8 @@ class AgentChannel:
                     store, K.home_card(card_id), card_record, project,
                     home_chat, home_thread):
                 return fallback
+        undecided = self._home_card_undecided_items(store, repo, source)
+        undecided_keys = {self._home_card_item_key(x) for x in undecided}
         pressed_items: Optional[List[str]] = None
         if card is not None and action in ("approve", "dismiss", "choose"):
             items = self._approval_card_items(card)
@@ -33036,10 +33038,10 @@ class AgentChannel:
                 state = str((card.item_states or {}).get(str(index)) or "")
                 if state in cards_mod.FINISHED_ITEM_STATES or (
                         store is not None and repo
-                        and self._approval_item_decided(store, repo, item["label"])):
+                        and self._approval_item_decided(store, repo, item["label"])) \
+                        or self._home_card_item_key(item["label"]) not in undecided_keys:
                     return "That item was already handled."
                 pressed_items = [item["label"]]
-        undecided = self._home_card_undecided_items(store, repo, source)
         if not undecided:
             return fallback
         chat_id = int((card.chat_id if card is not None else source.get("chat_id"))
@@ -33048,6 +33050,10 @@ class AgentChannel:
         live = self._live_home_card_for(
             project=project, repo=repo, chat_id=chat_id, thread_id=thread_id,
             items=pressed_items or undecided, exclude_id=card_id)
+        if live is None and pressed_items:
+            live = self._live_home_card_for(
+                project=project, repo=repo, chat_id=chat_id, thread_id=thread_id,
+                items=undecided, exclude_id=card_id)
         if live is not None:
             return self._format_replaced_card_answer(live)
         enforced = self._home_card_enforced(project, card)

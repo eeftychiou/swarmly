@@ -306,6 +306,70 @@ class LiveApprovalCardTests(HomeHandbackCase):
 
         run(go())
 
+    def test_press_closed_item_on_old_card_does_not_post_duplicate_live_card(self):
+        home, succ, other, members, topic_members = self._env()
+        gh_states = {"#1055": "closed", "#1056": "open"}
+        home.owed_item_reader = lambda _repo, ref: gh_states.get(str(ref), "open")
+
+        async def go():
+            old_approve, old_id = await self._seed(
+                home, succ, other, members, topic_members,
+                numbers=(1055, 1056))
+            old_card = home._topic_cards[old_id]
+            old_card.state = cards_mod.HANDLED
+            home._save_topic_cards()
+            rec = dict(home.state_link.store.read(K.home_card(old_id)))
+            rec["state"] = "handled"
+            await home.state_link.store.write(K.home_card(old_id), rec)
+
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            self.assertEqual(len(self._open_cards(home)), 1)
+            sent_before = len(home.bot.sent)
+
+            answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
+            await self.drain(home)
+            self.assertIn("already handled", answer.lower())
+            self.assertEqual(len(self._open_cards(home)), 1)
+            self.assertEqual(len(home.bot.sent), sent_before, home.bot.sent)
+
+        run(go())
+
+    def test_recover_once_marker_prevents_second_recovery_when_local_card_lost(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            _old_approve, old_id = await self._seed(
+                home, succ, other, members, topic_members,
+                numbers=(1055, 1056))
+            old_card = home._topic_cards[old_id]
+            old_card.state = cards_mod.HANDLED
+            home._save_topic_cards()
+            rec = dict(home.state_link.store.read(K.home_card(old_id)))
+            rec["state"] = "handled"
+            await home.state_link.store.write(K.home_card(old_id), rec)
+
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            open_cards = self._open_cards(home)
+            self.assertEqual(len(open_cards), 1)
+            recovered_id = open_cards[0]["id"]
+
+            # Simulate losing the recovered card locally and closing its shared record;
+            # the recover-once marker on old_id prevents a second recovery.
+            home._topic_cards.pop(recovered_id, None)
+            home._save_topic_cards()
+            rec2 = dict(home.state_link.store.read(K.home_card(recovered_id)))
+            rec2["state"] = "dismissed"
+            await home.state_link.store.write(K.home_card(recovered_id), rec2)
+
+            sent_before = len(home.bot.sent)
+            await home.state_link.beat(now=self.clock() + 2)
+            await self.drain(home)
+            self.assertEqual(len(home.bot.sent), sent_before, home.bot.sent)
+
+        run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
