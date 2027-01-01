@@ -23,7 +23,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 from swarmly.github.client import (GitHubClient, GitHubError, IssueClose, Notification,
                                   PRChecks)
@@ -2114,7 +2114,7 @@ class GitHubWatcher:
                     meta = await asyncio.to_thread(item_meta, repo, num)
                 is_closed = (isinstance(meta, dict)
                              and str(meta.get("state") or "").strip().lower() == "closed")
-            except Exception:                          # noqa: BLE001
+            except Exception:                          # noqa: BLE001 - unreadable falls back to open
                 is_closed = False
             if cache is not None:
                 cache[num] = is_closed

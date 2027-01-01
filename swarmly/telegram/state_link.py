@@ -2426,10 +2426,10 @@ class StateLink:
                 cause = (f"not approved: {m_reason.group(1)}" if m_reason.group(1)
                          else "not approved by the admin; only the admin's approval "
                               "card or a Telegram message naming it approves an item")
-                m_link = re.match(r"^LINK:\s*(\S+?)(?:\s+as\b|$)", line, re.IGNORECASE)
-                if m_link:
-                    tok = m_link.group(1).strip()
-                    link_causes[tok.lower()] = cause
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].upper() == "LINK:":
+                    tok = parts[1].strip().lower()
+                    link_causes[tok] = cause
                     m_num = re.search(r"(?:#|/)(\d+)$", tok)
                     if m_num:
                         link_causes[f"#{m_num.group(1)}"] = cause
@@ -2440,6 +2440,10 @@ class StateLink:
                     tok = m_unlinked.group(1).strip().lower()
                     if tok in link_causes:
                         cause = link_causes[tok]
+                    else:
+                        m_num = re.search(r"(?:#|/)(\d+)$", tok)
+                        if m_num and f"#{m_num.group(1)}" in link_causes:
+                            cause = link_causes[f"#{m_num.group(1)}"]
             grouped.setdefault(cause, []).append((line, reason))
         out: List[str] = []
         for cause, group in grouped.items():
