@@ -21823,6 +21823,9 @@ class AgentChannel:
                                         logger.warning(
                                             "handoff holds: could not report refusals",
                                             exc_info=True)
+                            # Never post the reply unfiltered: held hand-offs must not reach
+                            # peers when the hold step failed (#1120 review S1).
+                            raise
                     else:
                         self.state_link.note_reply(
                             event.chat_id, event.thread_id, reply.text,

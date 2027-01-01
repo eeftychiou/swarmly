@@ -382,11 +382,19 @@ async def after_reply(channel: Any, event: Any, text: str,
                 "reason": str(entry.get("reason") or "refused line"),
             })
         if not await report(held_info):
-            for item in held:
-                entry = item["entry"]
-                await _notice(channel, chat, thread,
-                              f"⚠️ Held hand-off to @{item['handle']} for {_label(entry)}: "
-                              f"{entry.get('reason') or 'refused line'}.")
+            from swarmly.telegram import refusal_notice
+            try:
+                fallback = refusal_notice.format_notice(
+                    refusals, refusal_notice.held_summary(held_info))
+            except Exception:                      # noqa: BLE001 - last-resort notice
+                fallback = ""
+                logger.warning("held hand-offs: could not format the fallback notice",
+                               exc_info=True)
+            if fallback:
+                await _notice(channel, chat, thread, fallback)
+            # One notice went out (or was attempted): never retry it in finally (#1120 S3).
+            reported = True
+            decision["_refusals_reported"] = True
         await _stop_refused_turns(channel, store, event, entries,
                                   {_norm(item["peer"]) for item in held}
                                   | {_norm(item["handle"]) for item in held})

@@ -283,7 +283,8 @@ def progress_fingerprint(store: Any, repo: str, number: int) -> str:
     for tid, data, link in matches:
         topic_ids.add(tid)
         assignees = []
-        for item in link.get("assignees") or []:
+        for item in list(link.get("assignees") or []) \
+                + list(link.get("reviewers") or []):
             if isinstance(item, dict):
                 assignees.append(f"{item.get('agent') or item.get('as') or ''}:"
                                  f"{item.get('as') or item.get('role') or ''}")
@@ -336,7 +337,8 @@ def handover_facts(store: Any, repo: str, number: int) -> str:
     phase = str(link.get("phase") or "none")
     status = str(link.get("status") or "open")
     assignees = []
-    for item in link.get("assignees") or []:
+    for item in list(link.get("assignees") or []) \
+            + list(link.get("reviewers") or []):
         if isinstance(item, dict):
             assignees.append(f"{item.get('agent') or '?'} ({item.get('as') or item.get('role') or '?'})")
         elif item:

@@ -208,9 +208,13 @@ class RegistryOps:
                     existing.status = existing.status or "open"
                     existing.phase = existing.phase or DEFAULT_PHASE
                     existing.phase_at = existing.phase_at or stamp
+                    # A work link carries role assignments in ``assignees`` (#1120).
+                    existing.assignees.extend(existing.reviewers)
                     existing.reviewers = []
                 else:
                     existing.status = existing.phase = existing.phase_at = None
+                    existing.reviewers = [a for a in existing.assignees
+                                          if a.role == "reviewer"]
                     existing.assignees = []
                 existing.updated_by, existing.updated_at = by, stamp
             if line.title:

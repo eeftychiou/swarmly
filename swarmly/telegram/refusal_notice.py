@@ -72,12 +72,16 @@ def _one_line(value: Any) -> str:
 def _group_key(reason: Any) -> Tuple[str, str]:
     """``(bucket key, cause kind)``: distinct causes keep distinct buckets.
 
-    ``not_approved`` reasons that differ in *why* (missing ``Part of``, unapproved parent)
-    stay separate lines; the same why for different items folds by number (#1120 review).
+    ``not_approved`` buckets key on the *why* after ``is not approved`` (numbers folded),
+    never on the item name/title, so two titled items with one cause fold into one line;
+    different whys (missing ``Part of``, unapproved parent) stay separate (#1120 review).
     """
     kind = cause_key(reason)
     if kind == "not_approved":
-        norm = _NUMBER.sub("#N", _one_line(reason).lower())
+        low = _one_line(reason).lower()
+        marker = " is not approved"
+        why = low[low.index(marker) + len(marker):] if marker in low else low
+        norm = _NUMBER.sub("#N", why)
         return f"{kind}:{norm}", kind
     return kind, kind
 
@@ -147,18 +151,43 @@ def group(refusals: Sequence[Tuple[str, str]],
     return groups
 
 
-def _item_refs(item: Dict[str, Any]) -> List[str]:
-    """The refused item numbers named by a group's lines and held labels, in order."""
-    texts: List[str] = [str(line) for line, _reason in item.get("refusals") or ()]
-    for entry in item.get("held") or ():
-        texts.append(f"{entry.get('label') or ''} {entry.get('ref') or ''}")
+def _refs_in(texts: Sequence[Any]) -> List[str]:
     out: List[str] = []
     for text in texts:
-        for match in _ITEM_REF.finditer(text):
+        for match in _ITEM_REF.finditer(str(text or "")):
             number = match.group(1) or match.group(2)
             ref = f"#{int(number)}"
             if ref not in out:
                 out.append(ref)
+    return out
+
+
+def _item_refs(item: Dict[str, Any]) -> List[str]:
+    """The refused item numbers named by a group's lines, held labels, else reasons."""
+    texts: List[Any] = [line for line, _reason in item.get("refusals") or ()]
+    for entry in item.get("held") or ():
+        texts.append(f"{entry.get('label') or ''} {entry.get('ref') or ''}")
+    refs = _refs_in(texts)
+    if refs:
+        return refs
+    # A bucket whose lines name only link ids (L1) carries the item number in the reason.
+    reasons = [reason for _line, reason in item.get("refusals") or ()]
+    reasons += [entry.get("reason") or "" for entry in item.get("held") or ()]
+    return _refs_in(reasons)
+
+
+def _parent_refs(item: Dict[str, Any]) -> List[str]:
+    """Parents named as not approved in the why text; they are what needs approval."""
+    texts = [str(reason or "") for _line, reason in item.get("refusals") or ()]
+    texts += [str(entry.get("reason") or "") for entry in item.get("held") or ()]
+    out: List[str] = []
+    for text in texts:
+        for match in re.finditer(
+                r"(?i)\bparents?\s+((?:#\d+(?:\s*,\s*)?)+)\s+(?:is|are)\s+not approved",
+                text):
+            for ref in _refs_in([match.group(1)]):
+                if ref not in out:
+                    out.append(ref)
     return out
 
 
@@ -175,7 +204,8 @@ def _approve_phrase(refs: Sequence[str]) -> str:
 def _action_for(item: Dict[str, Any]) -> str:
     kind = str(item.get("kind") or "")
     if kind == "not_approved":
-        phrase = _approve_phrase(_item_refs(item))
+        refs = _parent_refs(item) or _item_refs(item)
+        phrase = _approve_phrase(refs)
         return f'write "Approve {phrase}" (or tap the Approve button on its card)'
     return cause_action(kind)
 
