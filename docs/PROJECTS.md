@@ -82,6 +82,12 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    close keeps the round-report flow. A `phase -> done` decision already recorded for the
    linked issue stops a later wake from asking to reopen it.
 
+   An unticked checklist line that names no slice blocks a parent from closing itself (#1119):
+   a number is a slice only when it stands for the item, leading (`- [ ] #A title`) or in a
+   trailing reference parenthesis (`- [ ] S1: title (#A)`), not a mention inside a sentence
+   ("notes from #A"). A parent the transport closed itself and that was reopened is not
+   closed again for the same landed slices, and its owed rows stay open.
+
 ### Topic-to-project binding
 
 Instead of binding an entire agent process to a single checkout, project records in the state store (`project/<key>`) bind Telegram forum topics (by numeric topic ID) to specific GitHub repositories and working folders.
