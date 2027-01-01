@@ -195,6 +195,9 @@ class Link(Record):
     phase_at: Optional[str] = None
     blocked_on: Optional[str] = None
     assignees: List[Assignment] = field(default_factory=list)
+    #: #1120: reviewers on a tracking or reference link. Work links keep role assignments
+    #: in ``assignees``; this extra field is ignored by older bots on load (safe rollback).
+    reviewers: List[Assignment] = field(default_factory=list)
     #: #1071: open dependencies holding this work item back, as ``owner/repo#N``.
     depends_on: List[str] = field(default_factory=list)
     #: #1071: why ``Depends on:`` could not be read (reported, never silently ignored).
@@ -202,7 +205,8 @@ class Link(Record):
     #: #1069: how home/admin placed this work item in its topic (empty = legacy/unknown).
     placement: str = ""
 
-    NESTED: ClassVar[Dict[str, Any]] = {"assignees": (Assignment, "list")}
+    NESTED: ClassVar[Dict[str, Any]] = {"assignees": (Assignment, "list"),
+                                        "reviewers": (Assignment, "list")}
 
     def validate(self) -> None:
         _check("provider", self.provider, PROVIDERS, optional=False)
@@ -213,6 +217,11 @@ class Link(Record):
         if self.role != "work" and (self.status or self.phase or self.assignees):
             raise RecordError(f"link {self.id}: only a work item has status, phase or "
                               "assignees")
+        if self.role == "work" and self.reviewers:
+            raise RecordError(f"link {self.id}: only a tracking or reference link has "
+                              "reviewers")
+        if any(a.role != "reviewer" for a in self.reviewers):
+            raise RecordError(f"link {self.id}: only a reviewer can be in reviewers")
         if self.role == "work" and (self.status is None or self.phase is None):
             raise RecordError(f"link {self.id}: a work item needs a status and a phase (§1a)")
         if self.reason and (len(self.reason) > REASON_CAP or "\n" in self.reason

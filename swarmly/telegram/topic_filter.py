@@ -113,10 +113,10 @@ def is_held(link: Mapping[str, Any]) -> bool:
 
 
 def assignees_of(link: Mapping[str, Any]) -> List[str]:
-    """The non-empty agent names assigned to a work item."""
+    """The non-empty agent names assigned to a work item or reviewing a link."""
     data = dict(link or {})
     out: List[str] = []
-    for item in data.get("assignees") or ():
+    for item in list(data.get("assignees") or ()) + list(data.get("reviewers") or ()):
         if isinstance(item, Mapping):
             name = str(item.get("agent") or "").strip()
         else:
@@ -268,7 +268,8 @@ class Filters:
                 str(ld.get("phase") or ""),
                 str(ld.get("stored_phase") or ""),
             ])
-            for assignee in ld.get("assignees") or ():
+            for assignee in list(ld.get("assignees") or ()) \
+                    + list(ld.get("reviewers") or ()):
                 if isinstance(assignee, Mapping):
                     parts.append(str(assignee.get("agent") or ""))
         agents = data.get("agents")

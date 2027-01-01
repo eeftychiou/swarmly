@@ -751,6 +751,9 @@ def link_cards(links: Sequence[Any] = (), *, now: float,
                 "assignees": [_assignee_card(a)
                               for a in data.get("assignees") or ()],
             })
+        reviewers = [_assignee_card(a) for a in data.get("reviewers") or ()]
+        if reviewers:
+            card["reviewers"] = reviewers
         out.append(card)
     return out
 

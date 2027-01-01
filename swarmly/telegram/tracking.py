@@ -26,6 +26,8 @@ _DEPENDS_LINE = re.compile(
 _HASH_REF = re.compile(r"^#(\d{1,7})$")
 _REPO_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,7})$")
 _PR_PREFIX = re.compile(r"(?i)(?:\bPR\s*#?|/pull/)\s*$")
+#: ``Depends on: none``, plain or wrapped in markdown emphasis/code.
+_NONE_VALUE = re.compile(r"(?i)[\s*_`~]*none[\s*_`~.]*")
 
 
 def extract_refs(text: str, default_repo: str = "", *, own: int = 0) -> List[Item]:
@@ -88,7 +90,7 @@ def depends_on(body: str, default_repo: str = "", *, own: int = 0
     errors: List[str] = []
     for match in matches:
         value = str(match.group(1) or "").strip()
-        if value and value.rstrip(".").strip().lower() == "none":
+        if _NONE_VALUE.fullmatch(value or ""):
             continue                               # explicit "none": no dependencies
         parsed = extract_refs(value, default_repo, own=own)
         if not value:

@@ -208,8 +208,13 @@ class RegistryOps:
                     existing.status = existing.status or "open"
                     existing.phase = existing.phase or DEFAULT_PHASE
                     existing.phase_at = existing.phase_at or stamp
+                    # A work link carries role assignments in ``assignees`` (#1120).
+                    existing.assignees.extend(existing.reviewers)
+                    existing.reviewers = []
                 else:
                     existing.status = existing.phase = existing.phase_at = None
+                    existing.reviewers = [a for a in existing.assignees
+                                          if a.role == "reviewer"]
                     existing.assignees = []
                 existing.updated_by, existing.updated_at = by, stamp
             if line.title:
@@ -236,6 +241,39 @@ class RegistryOps:
         if link.role != "work":
             raise ValueError(f"{link.id} is a {link.role} link, not a work item")
         return link
+
+    def _review_link(self, topic: Topic, ref: str) -> Link:
+        """#1120: a reviewer may be assigned to a work, tracking or reference link."""
+        link = self.find(topic, ref)
+        if link is None:
+            raise ValueError(f"{ref} is not linked to this topic (LINK: it first)")
+        return link
+
+    def _require_review_approval(self, link: Link) -> None:
+        """#1120: work/tracking links need approval; reference links refuse a denial."""
+        if link.provider != "github":
+            return
+        item = parse_github_item(link.ref)
+        if item is None:
+            return
+        repo, number = item
+        if link.role in ("work", "tracking"):
+            self._require_approval(repo, number, label=link.title or "")
+            return
+        from swarmly.state import approvals as approvals_mod
+        try:
+            denied = approvals_mod.is_denied(self.store, repo, number)
+        except Exception:                              # noqa: BLE001 - fail closed
+            denied = True
+        if not denied:
+            return
+        name = f"{str(repo).strip().lower()}#{int(number)}"
+        if link.title and link.title not in (
+                name, f"#{int(number)}", f"{repo}#{int(number)}"):
+            name += f" ({link.title})"
+        raise ValueError(
+            f"{name} is not approved by the admin; only the admin's approval card or a "
+            f"Telegram message naming it approves an item")
 
     def _same_agent(self, one: Any, other: Any) -> bool:
         """#1082: one shared comparison for aliases and handles."""
@@ -345,8 +383,12 @@ class RegistryOps:
         if self.is_home(topic.topic_id):
             raise ValueError(
                 "assignments are refused in the home topic; route the issue to a work topic")
-        link = self._work(topic, line.ref)
-        self._require_link_approval(link)
+        if str(line.role).lower() == "reviewer":
+            link = self._review_link(topic, line.ref)
+            self._require_review_approval(link)
+        else:
+            link = self._work(topic, line.ref)
+            self._require_link_approval(link)
         agent = self._resolve_agent(line.agent, self._project())
         requested = str(getattr(line, "effort", "") or "").strip().lower()
         if requested and line.role != "developer":
@@ -360,8 +402,9 @@ class RegistryOps:
                     f"{link.title or link.ref} already has a developer "
                     f"({taken.agent}); no second developer is assigned")
         stamp = self._stamp()
-        before = [a.agent for a in link.assignees]
-        existing = next((a for a in link.assignees
+        rows = link.reviewers if link.role != "work" else link.assignees
+        before = [a.agent for a in rows]
+        existing = next((a for a in rows
                          if self._same_agent(a.agent, agent) and a.role == line.role),
                         None)
         wanted = requested
@@ -378,11 +421,12 @@ class RegistryOps:
         if existing is not None and existing.agent != agent:
             existing.agent = agent                     # a record stored with the handle (#1082)
         if existing is None:
-            link.assignees.append(Assignment(
+            rows.append(Assignment(
                 agent=agent, role=line.role, assigned_by=by, assigned_at=stamp,
                 effort=effort, effort_note=note))
+            # The history field stays "assignees": an older reader knows that name (#1120).
             topic.history.append(Change(at=stamp, field="assignees", old=before,
-                                        to=[a.agent for a in link.assignees], by=by,
+                                        to=[a.agent for a in rows], by=by,
                                         link=link.id))
         elif wanted and (str(existing.effort or "") != effort
                          or str(existing.effort_note or "") != note):
@@ -489,6 +533,8 @@ class RegistryOps:
             del topic.agents[name]
         for link in topic.links:
             link.assignees = [a for a in link.assignees
+                              if not self._same_agent(a.agent, alias)]
+            link.reviewers = [a for a in link.reviewers
                               if not self._same_agent(a.agent, alias)]
         return f"{alias} unlinked"
 

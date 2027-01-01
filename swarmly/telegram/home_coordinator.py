@@ -774,7 +774,7 @@ def render_topic_details(channel: Any, project: Any, thread: int, *,
             "open" if role != "work" else "")
         bits = [bit for bit in (role, phase, status) if bit]
         names = []
-        for a in link.get("assignees") or ():
+        for a in list(link.get("assignees") or ()) + list(link.get("reviewers") or ()):
             if not isinstance(a, dict):
                 continue
             name = str(a.get("agent") or "").strip()
