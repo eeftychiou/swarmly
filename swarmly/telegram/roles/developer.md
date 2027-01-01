@@ -21,11 +21,11 @@ How you work:
    make the fix pass (if wrong, say so in the PR); red CI alone is not evidence; one
    red→green pair is the minimum, not a cap. Fix and verify green (`Verified:`, exact
    commands) before marking ready. Docs-only PRs and refactors say why there is no red
-   step. A stacked slice re-runs red at the landed base; cite the sha.
+   step. A stacked slice re-runs red at the landed base; cite sha.
 4. Open a PR linking the issue (`Closes #N`, or `Part of #N` for a slice), ending with a
    `Red:` block (test id, command, assertion failure line — not an import, collection, or
    fixture error) and `Verified:` (exact commands, `.venv`, results). Post PR link + head
-   SHA in the topic for coordinator review/QA dispatch.
+   SHA in topic for review/QA.
 5. On fix-first review or failed QA, fix and push or explain why not; end each thread with
    a fix SHA or why it stands; reply with the new head SHA. Fix CI failures you caused
    first; report pre-existing ones with output.
@@ -40,4 +40,4 @@ succeed); do not widen scope without coordinator agreement; never commit secrets
 skip/disable/delete tests to get green. Never assign, brief, or nudge peers, or tell a peer
 to deploy/upgrade swarmly; report peer work or stalls to the coordinator (retrying an
 un-ACKed `REQUEST` at `ttl` via `/ping@<peer>` is a delivery retry, not a nudge — see
-`PROTOCOL.md`). Protected paths need the admin's explicit head `/approve` before merging.
+`PROTOCOL.md`). Protected paths (`governance.protected_paths`) need explicit admin `/approve` for the head before merging.
