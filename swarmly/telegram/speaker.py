@@ -85,8 +85,23 @@ _ORDER_RE = re.compile(
 #: Notices that are warnings even without an old emoji: work continues, but attention is owed.
 _WARNING_RE = re.compile(r"(?i)^(?:Reminder:|Still paused|paused after)\b")
 _DECISION_RE = re.compile(
-    r"(?i)^(?:Approval needed\b|Approval ready\b|Quarantine release\b|"
-    r"Conflict —\b|Approve this\b)"
+    r"(?i)(?:^(?:Approval needed\b|Approval ready\b|Quarantine release\b|"
+    r"Conflict —\b|Approve this\b)|"
+    r"(?:^|\s)(?:#\d+\s*:\s*)?(?:approve new (?:issue|pr)\b|"
+    r"approve protected-path push\b|ready for your approval\b)|"
+    r"^(?:[\w.-]+\s+)?Admin action:)"
+)
+#: Foreign text (titles, topic names, quotes, bot-written reasons) ignored when guessing severity.
+_FOREIGN_TEXT_RE = re.compile(
+    r"(?im)^>.*$"
+    r'|"[^"\n]*"'
+    r"|“[^”\n]*”"
+    r"|«[^»\n]*»"
+    r"|`[^`\n]*`"
+    r"|(?<!\w)'[^'\n]*'(?!\w)"
+    r"|‘[^’\n]*’"
+    r"|(?:,\s*|\s+—\s*|\s+)because\b[^\n]*"
+    r"|(?:^|\s)Reason:\s*[^\n]*"
 )
 #: Words that already name who deals with an error.
 _HANDLER = re.compile(
@@ -135,8 +150,13 @@ def strip_legacy_prefix(text: str) -> Tuple[Optional[str], str]:
     return match.group("icon"), str(text or "")[match.end():]
 
 
+def _strip_foreign_text(text: str) -> str:
+    """Remove titles, topic names, quotes and bot-written reasons before word-guessing."""
+    return _FOREIGN_TEXT_RE.sub(" ", str(text or "")).strip()
+
+
 def _is_failure(text: str) -> bool:
-    body = str(text or "").strip()
+    body = _strip_foreign_text(text)
     return bool(_FAILURE.search(body) or body.lower().startswith("usage:"))
 
 
@@ -155,15 +175,16 @@ def classify(text: str, *, severity: Optional[str] = None) -> str:
         if hint == WARNING and _is_failure(rest):
             return ERROR
         return hint
-    if re.match(r"(?i)^Order for\b", body):
+    prose = _strip_foreign_text(body)
+    if re.match(r"(?i)^Order for\b", prose):
         return ORDER
-    if _is_failure(body) or body.lower().startswith("usage:"):
+    if _is_failure(prose) or prose.lower().startswith("usage:"):
         return ERROR
-    if _DECISION_RE.search(body):
+    if _DECISION_RE.search(prose):
         return DECISION
-    if _ORDER_RE.search(body):
+    if _ORDER_RE.search(prose):
         return ORDER
-    if _WARNING_RE.search(body):
+    if _WARNING_RE.search(prose):
         return WARNING
     return INFO
 

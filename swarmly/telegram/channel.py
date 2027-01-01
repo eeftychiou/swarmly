@@ -31296,7 +31296,8 @@ class AgentChannel:
         rec = self._inbox_links.get(str(action or "").strip())
         return rec if isinstance(rec, dict) else None
 
-    async def post_admin_inbox_notice(self, project_key: str, text: str) -> Optional[int]:
+    async def post_admin_inbox_notice(self, project_key: str, text: str, *,
+                                      severity: Optional[str] = None) -> Optional[int]:
         """Post one transport notice in the Admin inbox naming its project (#1097)."""
         place = self._admin_inbox_place()
         if place is None:
@@ -31307,9 +31308,10 @@ class AgentChannel:
         key = str(project_key or "").strip()
         if key:
             body = f"{key}: {body}"
-        return await self._send_inbox_message(body)
+        return await self._send_inbox_message(body, severity=severity)
 
-    async def _send_inbox_message(self, text: str) -> Optional[int]:
+    async def _send_inbox_message(self, text: str, *,
+                                  severity: Optional[str] = None) -> Optional[int]:
         """Post one persistent message in the Admin inbox; None when unbound or refused."""
         home = int(self.config.identity.home_channel_id or 0)
         inbox_tid = self._admin_inbox_topic()
@@ -31320,7 +31322,8 @@ class AgentChannel:
             kwargs: Dict[str, Any] = {
                 "chat_id": home, "message_thread_id": int(inbox_tid),
                 "text": self.format_outgoing(
-                    text, chat_id=home, thread_id=int(inbox_tid)),
+                    text, chat_id=home, thread_id=int(inbox_tid),
+                    severity=severity),
                 "disable_web_page_preview": True,
             }
             try:
@@ -31334,7 +31337,7 @@ class AgentChannel:
         try:
             sent = await self.send(str(text), chat_id=home, thread_id=int(inbox_tid),
                                    notice=False, address_peers=False,
-                                   return_message_id=True)
+                                   return_message_id=True, severity=severity)
         except Exception:                          # noqa: BLE001
             return None
         mid = sent if isinstance(sent, int) else getattr(self, "last_sent_message_id", None)
@@ -31384,7 +31387,8 @@ class AgentChannel:
     async def _put_inbox_link(self, action: str, body: str, *,
                               target_chat: int,
                               target_thread: Optional[int] = None,
-                              target_message: Optional[int] = None) -> Optional[int]:
+                              target_message: Optional[int] = None,
+                              severity: Optional[str] = None) -> Optional[int]:
         """Post or update the one Admin-inbox link for *action*; returns its message id."""
         inbox_tid = self._admin_inbox_topic()
         home = int(self.config.identity.home_channel_id or 0)
@@ -31403,12 +31407,12 @@ class AgentChannel:
                 self._save_inbox_links()
                 rec = None
         if rec is None:
-            mid = await self._send_inbox_message(body)
+            mid = await self._send_inbox_message(body, severity=severity)
             if mid is None:
                 return None
             self._inbox_links[action] = {
                 "inbox_chat_id": home, "inbox_thread_id": int(inbox_tid),
-                "message_id": int(mid), "text": body,
+                "message_id": int(mid), "text": body, "severity": severity,
                 "target_chat_id": int(target_chat or 0),
                 "target_thread_id": (int(target_thread)
                                      if target_thread is not None else None),
@@ -31425,9 +31429,10 @@ class AgentChannel:
             self._inbox_links.pop(action, None)
             return await self._put_inbox_link(
                 action, body, target_chat=target_chat, target_thread=target_thread,
-                target_message=target_message)
-        if str(rec.get("text") or "") != body:
+                target_message=target_message, severity=severity)
+        if str(rec.get("text") or "") != body or rec.get("severity") != severity:
             rec["text"] = body
+            rec["severity"] = severity
             rec["target_chat_id"] = int(target_chat or 0)
             rec["target_thread_id"] = (int(target_thread)
                                        if target_thread is not None else None)
@@ -31443,7 +31448,8 @@ class AgentChannel:
                         message_id=int(rec["message_id"]),
                         text=self.format_outgoing(
                             body, chat_id=int(rec["inbox_chat_id"]),
-                            thread_id=rec.get("inbox_thread_id")),
+                            thread_id=rec.get("inbox_thread_id"),
+                            severity=severity),
                         disable_web_page_preview=True)
                 except Exception as exc:           # noqa: BLE001 - deleted link is re-posted
                     low = str(exc).lower()
@@ -31452,7 +31458,8 @@ class AgentChannel:
                         self._save_inbox_links()
                         return await self._put_inbox_link(
                             action, body, target_chat=target_chat,
-                            target_thread=target_thread, target_message=target_message)
+                            target_thread=target_thread, target_message=target_message,
+                            severity=severity)
             self._save_inbox_links()
         return rec.get("message_id")
 
@@ -31670,7 +31677,8 @@ class AgentChannel:
             return
         await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
                                    target_thread=card.thread_id,
-                                   target_message=card.message_id)
+                                   target_message=card.message_id,
+                                   severity="decision")
 
     async def _inbox_link_alive(self, rec: Mapping[str, Any]) -> bool:
         """Whether an inbox link message still exists (detects an admin's manual deletion)."""
@@ -31685,7 +31693,8 @@ class AgentChannel:
                 text=self.format_outgoing(
                     str(rec.get("text") or ""),
                     chat_id=int(rec.get("inbox_chat_id") or 0),
-                    thread_id=rec.get("inbox_thread_id")),
+                    thread_id=rec.get("inbox_thread_id"),
+                    severity=rec.get("severity")),
                 disable_web_page_preview=True)
             return True
         except Exception as exc:                   # noqa: BLE001 - probe result below
@@ -31757,7 +31766,8 @@ class AgentChannel:
                     self._save_inbox_links()
         await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
                                    target_thread=card.thread_id,
-                                   target_message=card.message_id)
+                                   target_message=card.message_id,
+                                   severity="decision")
     async def _retire_inbox_message(
         self, chat_id: int, message_id: Optional[int], collapsed_text: str, *,
         pointer_chat_id: Optional[int] = None,
@@ -32035,7 +32045,8 @@ class AgentChannel:
             await self._put_inbox_link(
                 action, body,
                 target_chat=(int(target_chat) if target_chat else 0),
-                target_thread=target_thread)
+                target_thread=target_thread,
+                severity="decision")
 
     def _legacy_card_place(self, card: cards_mod.Card
                            ) -> Optional[Tuple[int, Optional[int]]]:
@@ -32544,7 +32555,8 @@ class AgentChannel:
                 sent = await self.send(
                     text + "\n\n" + tail,
                     chat_id=card.chat_id, thread_id=card.thread_id, notice=True,
-                    address_peers=False, return_message_id=True)
+                    address_peers=False, return_message_id=True,
+                    severity="decision")
             except Exception:                       # noqa: BLE001 - the card still waits
                 logger.warning("topic cards: the text-only fallback for card %s failed",
                                card.id, exc_info=True)
@@ -36052,11 +36064,12 @@ class AgentChannel:
             return None
         return value
 
-    async def _notice_topic(self, chat_id: Any, thread_id: Any, text: str) -> None:
+    async def _notice_topic(self, chat_id: Any, thread_id: Any, text: str, *,
+                            severity: Optional[str] = None) -> None:
         try:
             await self.send(str(text), chat_id=int(chat_id), thread_id=int(thread_id),
                             silent=True, notice=True, allow_when_frozen=True,
-                            address_peers=False, reroute=False)
+                            address_peers=False, reroute=False, severity=severity)
         except Exception:                          # noqa: BLE001 - link/notice best effort
             logger.warning("tracking: could not post a topic notice", exc_info=True)
 
@@ -40673,7 +40686,7 @@ class AgentChannel:
                 await self._clear_route_state(store, repo, number)
                 await self._send_message_notice(
                     f"#{number} is now worked in «{target_title}», because {reason}.",
-                    None, chat_id=home_chat, thread_id=home_thread)
+                    None, chat_id=home_chat, thread_id=home_thread, severity="info")
                 return "applied"
             if existing is not None and placement_on:
                 # #1095: home moves an item that is already in a topic with the same
@@ -40702,7 +40715,7 @@ class AgentChannel:
                     int(home_chat), int(existing), int(target), link_title)
                 await self._send_message_notice(
                     f"#{number} is now worked in «{target_title}», because {reason}.",
-                    None, chat_id=home_chat, thread_id=home_thread)
+                    None, chat_id=home_chat, thread_id=home_thread, severity="info")
                 return "applied"
             deps = await self._prepare_dependencies(repo, number, store)
             waiting_dep = bool(deps.get("error") or deps.get("depends"))
@@ -40773,7 +40786,7 @@ class AgentChannel:
                             int(home_chat), int(existing), int(thread_id), link_title)
                     await self._send_message_notice(
                         f"#{number} is now worked in «{name}», because {reason}.",
-                        None, chat_id=home_chat, thread_id=home_thread)
+                        None, chat_id=home_chat, thread_id=home_thread, severity="info")
                     return "applied"
                 if not approvals_mod.is_approved(store, repo, number):
                     await approvals_mod.clear_waiting(store, repo, number)
@@ -40809,7 +40822,7 @@ class AgentChannel:
                 await self._refresh_approval_cards()
                 await self._send_message_notice(
                     f"#{number} is now worked in «{name}», because {reason}.",
-                    None, chat_id=home_chat, thread_id=home_thread)
+                    None, chat_id=home_chat, thread_id=home_thread, severity="info")
                 return "applied"
             if not approvals_mod.is_approved(store, repo, number):
                 await approvals_mod.clear_waiting(store, repo, number)
@@ -41250,14 +41263,16 @@ class AgentChannel:
 
     async def _send_message_notice(self, text: str, event: Any = None, *,
                                    chat_id: Optional[int] = None,
-                                   thread_id: Optional[int] = None) -> None:
+                                   thread_id: Optional[int] = None,
+                                   severity: Optional[str] = None) -> None:
         if chat_id is None and event is not None:
             chat_id, thread_id = event.chat_id, event.thread_id
         if chat_id is None:
             chat_id = int(self.config.identity.home_channel_id or 0)
         try:
             await self.send(text, chat_id=int(chat_id), thread_id=thread_id,
-                            notice=True, allow_when_frozen=True, address_peers=False)
+                            notice=True, allow_when_frozen=True, address_peers=False,
+                            severity=severity)
         except Exception:                          # noqa: BLE001 - a notice is best effort
             logger.warning("message: could not post notice %r", text[:80], exc_info=True)
 

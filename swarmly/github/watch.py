@@ -3519,7 +3519,8 @@ class GitHubWatcher:
                     sent = await poster(
                         str(getattr(project, "key", "") or ""),
                         f"CI result for {watch['repo']}#{checks.number}: {checks.summary()}."
-                        + (f"\n{checks.url}" if checks.url else ""))
+                        + (f"\n{checks.url}" if checks.url else ""),
+                        severity=("error" if checks.state == "failure" else "info"))
                 except Exception as exc:               # noqa: BLE001 - report, never crash poll
                     outcome.errors.append(
                         f"CI result for {watch['repo']}#{checks.number}: {exc}")
