@@ -19,12 +19,13 @@ REPO = "org/app"
 
 
 class RecordingBot:
-    def __init__(self, *, fail_topic: bool = False):
+    def __init__(self, *, fail_topic: bool = False, fail_edit: str = ""):
         self.sent = []
         self.edits = []
         self.deleted = []
         self.failed_topics = []
         self.fail_topic = fail_topic
+        self.fail_edit = fail_edit
         self.next_id = 500
 
     async def send_message(self, **kwargs):
@@ -36,6 +37,8 @@ class RecordingBot:
         return SimpleNamespace(message_id=self.next_id)
 
     async def edit_message_text(self, **kwargs):
+        if self.fail_edit:
+            raise RuntimeError(self.fail_edit)
         self.edits.append(kwargs)
         return SimpleNamespace(message_id=kwargs.get("message_id"))
 
@@ -122,6 +125,48 @@ class EscapedEditFitTests(unittest.TestCase):
         self.assertGreater(len(edit_rows), len(post_rows),
                            "the plain-text edit path did not keep more rows than the "
                            "HTML-escaped post path")
+
+
+    def test_failed_edit_falls_back_to_one_escaped_message_that_parses(self):
+        bot = RecordingBot(fail_edit="Bad Request: message to edit not found")
+        channel = _channel(bot=bot, topic_id=42, style="edit", existing=True)
+        _add_escaped_cards(channel, 40)
+        run(channel._heartbeat_tick(now=NOW))
+        self.assertEqual(len(bot.sent), 1,
+                         f"edit fallback sent {len(bot.sent)} messages")
+        text = bot.sent[0]["text"]
+        self.assertLessEqual(utf16_length(text), 4096,
+                             "the edit-fallback post exceeded one message after escaping")
+        try:
+            payload = _parse_pulse(text)
+        except Exception as exc:             # noqa: BLE001 - the parse is the assertion
+            self.fail(f"edit-fallback post did not parse as a status line: {exc}: "
+                      f"{text[:240]!r}")
+        rows = (payload.status or {}).get("pending_approvals") or []
+        self.assertGreater(len(rows), 0)
+
+    def test_edit_fit_reapplied_when_pulse_moves_to_a_new_topic(self):
+        class TopicBot(RecordingBot):
+            async def create_forum_topic(self, chat_id, name):
+                return SimpleNamespace(message_thread_id=777)
+
+        bot = TopicBot()
+        channel = _channel(bot=bot, topic_id=0, style="edit", existing=True)
+        channel.is_coordinator = lambda *args, **kwargs: True
+        channel.is_named_coordinator = lambda *args, **kwargs: True
+        _add_escaped_cards(channel, 40)
+        run(channel._heartbeat_tick(now=NOW))
+        self.assertEqual(len(bot.sent), 1, bot.sent)
+        self.assertEqual(bot.sent[0].get("message_thread_id"), 777)
+        text = bot.sent[0]["text"]
+        self.assertLessEqual(utf16_length(text), 4096,
+                             "the new-topic post exceeded one message after escaping")
+        try:
+            payload = _parse_pulse(text)
+        except Exception as exc:             # noqa: BLE001 - the parse is the assertion
+            self.fail(f"new-topic post did not parse as a status line: {exc}: "
+                      f"{text[:240]!r}")
+        self.assertGreater(len((payload.status or {}).get("pending_approvals") or []), 0)
 
 
 class GeneralFallbackTests(unittest.TestCase):

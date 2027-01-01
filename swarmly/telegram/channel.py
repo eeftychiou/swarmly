@@ -7238,7 +7238,8 @@ class AgentChannel:
             return False
         return int(ref[0]) == home and ref[1] == topic
 
-    def _fit_pulse_to_message(self, pulse: Pulse) -> Pulse:
+    def _fit_pulse_to_message(self, pulse: Pulse, *,
+                              edit_plain: Optional[bool] = None) -> Pulse:
         """Hold *pulse*'s wire to one Telegram message, dropping oldest pending cards (#1060)."""
         limit = PULSE_LINE_MAX_CHARS
         safe = max(256, limit - PULSE_WIRE_HEADROOM)
@@ -7250,7 +7251,8 @@ class AgentChannel:
                 term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
                 status=st, held=pulse.held, released_at=pulse.released_at))
 
-        edit_plain = self._pulse_edits_plain()
+        if edit_plain is None:
+            edit_plain = self._pulse_edits_plain()
         def widest(st: Optional[Dict[str, Any]]) -> int:
             """The largest single-message measure of *st* across the send paths (#1143).
 
@@ -11006,7 +11008,7 @@ class AgentChannel:
             said = f"pulse ref rev={pulse.rev or '?'} busy_since={pulse.busy_since} peers={counted}"
         else:
             line = self._pulse_wire(pulse)
-            how = await self._publish_pulse_line(line)
+            how = await self._publish_pulse_line(line, pulse=pulse)
             said = f"pulse {how} rev={pulse.rev or '?'} busy_since={pulse.busy_since}"
         await self.check_peer_liveness(now=moment)
         if self.state_link.enabled:
@@ -11232,7 +11234,8 @@ class AgentChannel:
         logger.info("heartbeat: opened the %s topic (%s)", PULSE_TOPIC_NAME, thread_id)
         return thread_id
 
-    async def _publish_pulse_line(self, line: str) -> str:
+    async def _publish_pulse_line(self, line: str,
+                                  *, pulse: Optional[Pulse] = None) -> str:
         """Put the pulse on Telegram, as one current line per bot.
 
         ``limits.heartbeat_style`` "edit" (the default) edits the one status message in place
@@ -11274,8 +11277,14 @@ class AgentChannel:
                 else:
                     logger.info("heartbeat: status message %s cannot be edited (%s); "
                                 "posting anew", ref[2], exc)
+        # #1143: a post/repost goes through the HTML-escaping send path, which may differ
+        # from the plain-text edit fit; re-fit before posting (edit fallback, topic move).
+        send_line = line
+        if pulse is not None:
+            send_line = self._pulse_wire(
+                self._fit_pulse_to_message(pulse, edit_plain=False))
         with _api_kind("pulse"):
-            sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
+            sent = await self.send(send_line, chat_id=chat, thread_id=topic, silent=True,
                                    return_message_id=True, allow_when_frozen=True,
                                    max_chars=PULSE_LINE_MAX_CHARS, allow_split=False)
         if topic is not None and (chat, topic) in self._gone_topics:
