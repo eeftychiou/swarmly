@@ -108,16 +108,25 @@ _ISSUE_REF = re.compile(r"#(\d+)")
 #: An item marked moved to its own issue (#910): ``moved to #639 (own issue)``. It is no
 #: longer this parent's slice, so it stops counting in both readings of the item list.
 _MOVED_ITEM = re.compile(r"\bmoved\s+to\s+(?:its\s+own\s+issue\s+)?#(\d+)\b", re.I)
-#: A trailing reference parenthesis that names an item's slice (#1119): ``(#65)``,
-#: ``(#65, #68)``, ``(issue #65)``. Prose in parentheses ("notes from #65") does not match.
-_TRAILING_REFS = re.compile(
-    r"^\s*(?:(?:issue|pr|slice|work)\s*)?#\d+(?:\s*(?:,|/|&|\band\b)\s*#\d+)*\s*$",
-    re.I)
-_TRAILING_PAREN = re.compile(r"\(([^()]*)\)\s*[.!]?\s*$")
-_LEAD_REF = re.compile(r"#(\d+)\b")
-_SEP_BETWEEN_REFS = re.compile(r"\s*(?:[,;/&+]|\band\b)?\s*", re.I)
+#: A reference token in a listing or a reference parenthesis (#1119): ``#65`` or
+#: ``PR #1126``. Every ref in a list may carry the prefix.
+_REF_TOKEN = re.compile(
+    r"(?:(?:issue|pr|pull\s+request|slice|work)\s*)?#(\d+)\b", re.I)
+#: One separator between slice refs in a list: comma, semicolon, slash, ``&``, ``+``, or
+#: ``and`` (``, and`` is two separators applied in sequence).
+_LIST_SEP_TOKEN = re.compile(r"[,;/&+]|\band\b", re.I)
 _EMPHASIS = re.compile(r"[*_~`]+")
-_LABEL_REF = re.compile(r"^[A-Za-z][\w.-]*\s*:\s*[*_~`]*#(\d+)\b")
+#: Label forms before a slice ref: ``S1: #A``, ``**S1**: #A``, ``Slice 1 — fence …: #A``.
+_LABEL_PREFIX = re.compile(
+    r"^\s*(?:\*\*|__)?(?:[A-Za-z][\w.-]*(?:\s+[\w-]+)?)[^:\n#]{0,80}?"
+    r"(?:\*\*|__)?\s*:\s*(?:\*\*|__)?", re.I)
+#: The compact slice label: ``Slice 1, #900`` / ``Slice 1 — #900``.
+_LABEL_SLICE_PREFIX = re.compile(
+    r"^\s*(?:\*\*|__)?(?:slice|step)\s+[\w-]+\s*[,:—–-]+\s*(?:\*\*|__)?", re.I)
+#: A reference parenthesis: its leading refs are slices (#1119) — ``(#A)``,
+#: ``(issue #A)``, ``(#A, PR #B @sha)``. Prose in parentheses ("notes from #A") has no
+#: leading ref and names no slice.
+_PAREN_GROUP = re.compile(r"\(([^()]*)\)")
 
 
 def moved_item_refs(body: str, own: int) -> List[int]:
@@ -163,13 +172,83 @@ def _active_refs(chunk: str, own: int) -> List[int]:
     return refs
 
 
-def _slice_ref_positions(content: str, own: int) -> List[Tuple[int, int]]:
-    """``(position, number)`` for the refs a checklist line states as its slice (#1119).
+def _matching_paren(text: str, start: int) -> Optional[int]:
+    """The index of the ``)`` closing the ``(`` at *start*, or None when unclosed."""
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
 
-    A number stands for the item when it leads the item text (``#A title``, ``#A, #B``),
-    follows the item label (``S1: #A title``), or closes it in a reference parenthesis
-    (``S1: title (#A)``). A number inside a sentence ("notes from #A") is a mention and
-    names no slice.
+
+def _next_separator(text: str, pos: int) -> Optional[Tuple[int, int]]:
+    """The next list separator at or after *pos*, skipping parenthetical annotations.
+
+    Returns ``(start, end)`` of the separator, or None. Parentheses are skipped whole so a
+    comma or the word "and" inside an annotation does not split the ref list.
+    """
+    index = pos
+    while index < len(text):
+        if text[index] == "(":
+            close = _matching_paren(text, index)
+            if close is None:
+                return None
+            index = close + 1
+            continue
+        match = _LIST_SEP_TOKEN.match(text, index)
+        if match:
+            return match.start(), match.end()
+        index += 1
+    return None
+
+
+def _skip_separators(text: str, pos: int) -> Optional[int]:
+    """Skip whitespace and one or more list separators (``, and`` counts as two)."""
+    seen = False
+    index = pos
+    while index < len(text):
+        while index < len(text) and text[index].isspace():
+            index += 1
+        match = _LIST_SEP_TOKEN.match(text, index)
+        if not match:
+            break
+        index = match.end()
+        seen = True
+    return index if seen else None
+
+
+def _skip_annotations(text: str, pos: int) -> int:
+    """Skip whitespace, emphasis and balanced parenthetical annotations from *pos*."""
+    index = pos
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        emphasis = _EMPHASIS.match(text, index)
+        if emphasis:
+            index = emphasis.end()
+            continue
+        if text[index] == "(":
+            close = _matching_paren(text, index)
+            if close is None:
+                break
+            index = close + 1
+            continue
+        break
+    return index
+
+
+def _leading_refs(text: str, own: int) -> List[Tuple[int, int]]:
+    """``(position, number)`` for a leading reference list (#1119).
+
+    Reads refs separated by ``,``, ``;``, ``/``, ``&``, ``+`` or ``and`` (``, and`` allowed),
+    with annotations between them (``#65 (docs) and #68 (tests)``, ``#65 docs, #68 tests``),
+    and stops at the first text that is not a separator or a ref -- so a sentence after the
+    refs ("#65 — follow-up of #593") keeps its mention out of the slices.
     """
     own = int(own)
     found: List[Tuple[int, int]] = []
@@ -178,38 +257,66 @@ def _slice_ref_positions(content: str, own: int) -> List[Tuple[int, int]]:
         if number != own and number not in [n for _, n in found]:
             found.append((pos, number))
 
-    # Leading refs (with optional markdown emphasis around the first one).
-    pos = len(content) - len(content.lstrip())
-    emphasis = _EMPHASIS.match(content, pos)
-    if emphasis:
-        pos = emphasis.end()
+    pos = _skip_annotations(text, 0)
+    match = _REF_TOKEN.match(text, pos)
+    if not match:
+        return found
     while True:
-        match = _LEAD_REF.match(content, pos)
+        add(match.start(), int(match.group(1)))
+        pos = _skip_annotations(text, match.end())
+        nxt: Optional[int] = None
+        if _REF_TOKEN.match(text, pos):
+            nxt = pos                           # bare space-separated refs: "#65 #68"
+        else:
+            separator = _next_separator(text, pos)
+            if separator is not None:
+                after = _skip_separators(text, separator[0])
+                if after is not None:
+                    after = _skip_annotations(text, after)
+                    if _REF_TOKEN.match(text, after):
+                        nxt = after
+        if nxt is None:
+            break
+        match = _REF_TOKEN.match(text, nxt)
         if not match:
             break
-        add(match.start(), int(match.group(1)))
-        pos = match.end()
-        emphasis = _EMPHASIS.match(content, pos)
-        if emphasis:
-            pos = emphasis.end()
-        sep = _SEP_BETWEEN_REFS.match(content, pos)
-        nxt = sep.end() if sep else pos
-        emphasis = _EMPHASIS.match(content, nxt)
-        if emphasis:
-            nxt = emphasis.end()
-        if not _LEAD_REF.match(content, nxt):
-            break
-        pos = nxt
-    # A ref right after the item label: "S1: #A title".
-    label = _LABEL_REF.match(content)
-    if label:
-        add(label.start(1), int(label.group(1)))
-    # A trailing reference parenthesis: "S1: title (#A)".
-    trail = _TRAILING_PAREN.search(content)
-    if trail and _TRAILING_REFS.match(trail.group(1)):
-        base = trail.start(1)
-        for ref in _ISSUE_REF.finditer(trail.group(1)):
-            add(base + ref.start(), int(ref.group(1)))
+    return found
+
+
+def _slice_ref_positions(content: str, own: int) -> List[Tuple[int, int]]:
+    """``(position, number)`` for the refs a checklist line states as its slice (#1119).
+
+    A number stands for the item when it leads the item text (``#A title``, ``#A, #B``),
+    follows the item label (``S1: #A title``, ``Slice 1 — …: #A``), or opens a reference
+    parenthesis anywhere after it (``S1: title (#A, PR #B @sha) — notes``). A number inside
+    a sentence ("notes from #A") is a mention and names no slice.
+    """
+    own = int(own)
+    found: List[Tuple[int, int]] = []
+
+    def add(pos: int, number: int) -> None:
+        if number != own and number not in [n for _, n in found]:
+            found.append((pos, number))
+
+    # Leading refs.
+    for pos, number in _leading_refs(content, own):
+        add(pos, number)
+    # Refs right after an item label: "S1: #A title", "Slice 1 — fence …: #A".
+    for prefix in (_LABEL_PREFIX, _LABEL_SLICE_PREFIX):
+        match = prefix.match(content)
+        if not match:
+            continue
+        rest = content[match.end():]
+        if not _REF_TOKEN.match(rest, _skip_annotations(rest, 0)):
+            continue
+        base = match.end()
+        for pos, number in _leading_refs(rest, own):
+            add(base + pos, number)
+    # Reference parentheses anywhere on the line: "(#A, PR #B @sha)".
+    for group in _PAREN_GROUP.finditer(content):
+        base = group.start(1)
+        for pos, number in _leading_refs(group.group(1), own):
+            add(base + pos, number)
     return found
 
 
@@ -217,30 +324,37 @@ def _line_slice_refs(content: str, own: int) -> Tuple[List[int], List[int]]:
     """``(active, stated)`` slice refs on one checklist line, moved items excluded.
 
     ``stated`` still names the slice before moved-away items are dropped, so a moved-only
-    line still counts as one that states its slice (#910, #1119).
+    line still counts as one that states its slice (#910, #1119) -- including a line whose
+    only slice is ``moved to #N``.
     """
     positions = _slice_ref_positions(content, own)
     active = list(positions)
-    for moved in _MOVED_ITEM.finditer(content):
-        destination = int(moved.group(1))
+    moved = list(_MOVED_ITEM.finditer(content))
+    for moved_item in moved:
+        destination = int(moved_item.group(1))
         active = [(pos, number) for pos, number in active if number != destination]
-        before = [pair for pair in active if pair[0] < moved.start()]
+        before = [pair for pair in active if pair[0] < moved_item.start()]
         if before:
             active.remove(before[-1])
-    return [number for _, number in active], [number for _, number in positions]
+    stated = [number for _, number in positions]
+    if not stated and moved:
+        stated = [int(item.group(1)) for item in moved]
+    return [number for _, number in active], stated
 
 
 def unticked_unlisted_lines(body: str, own: int) -> List[str]:
     """Unticked checklist lines that name no slice as their item (#1119).
 
     Such a line is work the body still states as open, but GitHub knows no slice number to
-    check for it, so a parent with one stays open.
+    check for it, so a parent with one stays open. A line marked ``moved to #N`` names its
+    slice (#910) and does not block.
     """
     lines: List[str] = []
     for mark, content in _CHECKBOX_LINE.findall(body or ""):
         if mark.strip():
             continue
-        if _slice_ref_positions(content, int(own)):
+        _active, stated = _line_slice_refs(content, int(own))
+        if stated:
             continue
         text = content.strip() or "(empty item)"
         if text not in lines:

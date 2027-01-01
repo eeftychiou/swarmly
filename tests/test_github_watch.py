@@ -2760,7 +2760,8 @@ class TestTrackingItemRefs(unittest.TestCase):
         self.assertEqual(tracking_item_refs("- [ ] #69\n- [ ] #68\n", own=69), [68])
 
     def test_a_number_in_a_sentence_is_a_mention_not_a_slice(self):
-        body = "## Plan\n- [ ] R2: docs fix for the notes from #593\n"
+        body = ("## Plan\n- [ ] R2: docs fix for the notes from #593\n"
+                "- [ ] R3: docs fix (notes from #593)\n")
         self.assertEqual(listed_item_refs(body, own=618), ([], False))
 
     def test_a_trailing_parenthesised_ref_stands_for_its_item(self):
@@ -2783,6 +2784,10 @@ class TestTrackingItemRefs(unittest.TestCase):
                          ([65, 68], True))
         self.assertEqual(listed_item_refs("- [ ] #65, #68, and #69", own=34),
                          ([65, 68, 69], True))
+        self.assertEqual(listed_item_refs("split into #65 docs (a, b) and #68", own=34),
+                         ([65, 68], True))
+        self.assertEqual(listed_item_refs("- [ ] #65 (docs) #68", own=34),
+                         ([65, 68], True))
 
     def test_the_1119_plan_line_shapes_stand_for_their_slices(self):
         body = ("- [ ] S1: fix close rule + tests (#1122, PR #1126 @492e184) — developer "
