@@ -2493,6 +2493,61 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
             await self.watcher(tmp, client, ch).poll_once()
         client.close_issue.assert_not_called()
 
+    async def test_a_split_listing_keeps_an_open_slice_after_the_oxford_comma(self):
+        """#1126 review blocker 1: "split into #65, #68, and #69" counts all three slices."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED"), 69: ("issue", "OPEN")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body="Split into #65, #68, and #69.\n")
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+
+    async def test_a_checklist_leading_list_keeps_an_open_slice_after_the_oxford_comma(self):
+        """#1126 review blocker 1: a leading ref list keeps every separated ref."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED"), 69: ("issue", "OPEN")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body="- [ ] #65, #68, and #69\n")
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+
+    async def test_the_1119_plan_line_states_its_slice_and_closes_when_it_lands(self):
+        """#1126 review blocker 2: the swarm's own plan-line format names its slices."""
+        body = ("## Plan\n"
+                "- [ ] S1: fix close rule + tests (#1122, PR #1126 @492e184) — developer "
+                "Reasonix; review Claude subagent; QA Antigravity\n")
+        items = {1122: ("issue", "CLOSED"), 1126: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+
+    async def test_an_unticked_moved_line_without_its_own_number_does_not_block(self):
+        """#1126 review should-fix 1: a line moved to another issue still names its slice."""
+        body = "- [ ] #65 done\n- [ ] S3: polish — moved to #639 (own issue)\n"
+        items = {65: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+
+    async def test_the_auto_closed_prune_keeps_the_newest_entries(self):
+        """#1126 review nit: auto_closed_parents is bounded and keeps the new entry."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
+        with TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "s.json"
+            prior = {f"example-org/other#{n}": f"{n}|" for n in range(500)}
+            NotificationState(auto_closed_parents=prior).save(state_path)
+            client = self.client(["OPEN"], items)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(state_path)
+        self.assertIn("example-org/webapp#34", state.auto_closed_parents)
+        self.assertEqual(len(state.auto_closed_parents), 250)
+        self.assertNotIn("example-org/other#0", state.auto_closed_parents)
+
     async def test_a_reopened_parent_is_not_closed_again_and_its_owed_rows_stay_open(self):
         """#1119 S1 item 3: after the transport closes a parent and it is reopened, the same
         landed slices must not close it again -- so the owed rows on the parent stay open."""
@@ -2718,6 +2773,28 @@ class TestTrackingItemRefs(unittest.TestCase):
     def test_a_mention_after_a_listed_line_is_not_a_slice(self):
         body = "Split into #65, #68 and a follow-up of #593.\n"
         self.assertEqual(listed_item_refs(body, own=34), ([65, 68], True))
+
+    def test_listing_and_leading_refs_keep_oxford_comma_and_annotations(self):
+        self.assertEqual(listed_item_refs("split into #65, #68, and #69", own=34),
+                         ([65, 68, 69], True))
+        self.assertEqual(listed_item_refs("split into #65 (docs) and #68 (tests)", own=34),
+                         ([65, 68], True))
+        self.assertEqual(listed_item_refs("Slices: #65 docs, #68 tests", own=34),
+                         ([65, 68], True))
+        self.assertEqual(listed_item_refs("- [ ] #65, #68, and #69", own=34),
+                         ([65, 68, 69], True))
+
+    def test_the_1119_plan_line_shapes_stand_for_their_slices(self):
+        body = ("- [ ] S1: fix close rule + tests (#1122, PR #1126 @492e184) — developer "
+                "Reasonix; review Claude subagent; QA Antigravity\n"
+                "- [ ] S1: build (#1122, PR #1126)\n"
+                "- [ ] Slice 1 — fence …: #942 — dev …\n"
+                "- [ ] **Slice 1, #900 (…)**\n")
+        self.assertEqual(listed_item_refs(body, own=1119), ([1122, 1126, 942, 900], True))
+
+    def test_a_moved_line_without_a_leading_number_still_states_its_slice(self):
+        body = "- [ ] S3: polish — moved to #639 (own issue)\n"
+        self.assertEqual(listed_item_refs(body, own=34), ([], True))
 
     def test_a_moved_item_stops_counting_in_both_readings(self):
         body = "- [ ] #65\n- [ ] #68 — moved to #69 (own issue)\n"
