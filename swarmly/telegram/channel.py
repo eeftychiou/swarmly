@@ -28912,6 +28912,11 @@ class AgentChannel:
                 continue
             if store is not None and repo and self._approval_item_decided(store, repo, label):
                 continue
+            if repo:
+                parsed = inbox_links.parse_item(label)
+                if parsed is not None and self._card_item_github_state(
+                        repo, f"#{parsed['number']}") in ("closed", "merged"):
+                    continue
             out.append(label)
         return out
 
@@ -29013,6 +29018,10 @@ class AgentChannel:
 
     async def _sync_home_cards(self, *, now: Optional[float] = None) -> int:
         """The current home coordinator posts its own cards for undecided items (#983)."""
+        async with self._topic_card_lock:
+            return await self._sync_home_cards_locked(now=now)
+
+    async def _sync_home_cards_locked(self, *, now: Optional[float] = None) -> int:
         store = self._message_store()
         if store is None:
             return 0
@@ -29101,6 +29110,12 @@ class AgentChannel:
                         logger.warning("home cards: ignored unverified card record %s", cid)
                 continue
             if rec_state != "open":
+                if str(rec.get("recovered_into") or "").strip():
+                    continue
+                prior_marker = store.read(K.home_card_superseded(me, cid))
+                if isinstance(prior_marker, dict) and str(
+                        prior_marker.get("superseded_by") or "").strip():
+                    continue
                 repo = str(getattr(project, "repo", "") or "")
                 undecided = self._home_card_undecided_items(store, repo, rec)
                 if not undecided:
@@ -29268,19 +29283,21 @@ class AgentChannel:
             covered_cards.append((
                 {self._home_card_item_key(x) for x in missing}, new_id, pkey))
             for dead_key, dead_cid, dead_rec in group["dead"]:
-                try:
-                    await store.write(K.home_card_superseded(me, dead_cid), {
-                        "card_id": dead_cid, "by": me, "at": moment,
-                        "superseded_by": new_id,
-                    })
-                except Exception:                      # noqa: BLE001
-                    pass
                 if K.norm(dead_rec.get("owner") or "") == me_norm:
                     updated = dict(dead_rec)
                     updated["superseded_by"] = new_id
+                    updated["recovered_into"] = new_id
                     updated["updated_at"] = moment
                     try:
                         await store.write(dead_key, updated)
+                    except Exception:                  # noqa: BLE001
+                        pass
+                else:
+                    try:
+                        await store.write(K.home_card_superseded(me, dead_cid), {
+                            "card_id": dead_cid, "by": me, "at": moment,
+                            "superseded_by": new_id,
+                        })
                     except Exception:                  # noqa: BLE001
                         pass
             changed += 1
@@ -32997,6 +33014,17 @@ class AgentChannel:
         project = self.effective_projects().get(pkey) if pkey else None
         repo = str((card.repo if card is not None else source.get("repo"))
                    or (getattr(project, "repo", "") if project is not None else "") or "").strip()
+        if card is None and card_record is not None and project is not None \
+                and project_home_coordination(project) \
+                and project_home_topic(project) is not None:
+            home_thread = int(project_home_topic(project))
+            home_chat = int(self.config.identity.home_channel_id
+                            or card_record.get("chat_id") or 0)
+            if store is None or not home_chat or not self._valid_home_card_record(
+                    store, K.home_card(card_id), card_record, project,
+                    home_chat, home_thread):
+                return fallback
+        pressed_items: Optional[List[str]] = None
         if card is not None and action in ("approve", "dismiss", "choose"):
             items = self._approval_card_items(card)
             try:
@@ -33010,6 +33038,7 @@ class AgentChannel:
                         store is not None and repo
                         and self._approval_item_decided(store, repo, item["label"])):
                     return "That item was already handled."
+                pressed_items = [item["label"]]
         undecided = self._home_card_undecided_items(store, repo, source)
         if not undecided:
             return fallback
@@ -33018,7 +33047,7 @@ class AgentChannel:
         thread_id = (card.thread_id if card is not None else source.get("thread_id"))
         live = self._live_home_card_for(
             project=project, repo=repo, chat_id=chat_id, thread_id=thread_id,
-            items=undecided, exclude_id=card_id)
+            items=pressed_items or undecided, exclude_id=card_id)
         if live is not None:
             return self._format_replaced_card_answer(live)
         enforced = self._home_card_enforced(project, card)

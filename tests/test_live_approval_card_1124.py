@@ -201,6 +201,111 @@ class LiveApprovalCardTests(HomeHandbackCase):
 
         run(go())
 
+    def test_github_closed_item_on_dead_card_is_not_recovered_repeatedly(self):
+        home, succ, other, members, topic_members = self._env()
+        home.config.limits.admin_inbox_topic_id = 50
+        gh_states = {"#1055": "open", "#1056": "closed"}
+        home.owed_item_reader = lambda _repo, ref: gh_states.get(str(ref), "open")
+
+        async def go():
+            _old_approve, old_id = await self._seed(
+                home, succ, other, members, topic_members,
+                numbers=(1055, 1056))
+            old_card = home._topic_cards[old_id]
+            old_card.state = cards_mod.HANDLED
+            home._save_topic_cards()
+            rec = dict(home.state_link.store.read(K.home_card(old_id)))
+            rec["state"] = "handled"
+            await home.state_link.store.write(K.home_card(old_id), rec)
+
+            sent_before = len(home.bot.sent)
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            new_cards = [m for m in home.bot.sent[sent_before:]
+                         if m.get("reply_markup") is not None]
+            self.assertEqual(len(new_cards), 1, new_cards)
+            open_cards = self._open_cards(home)
+            self.assertEqual(len(open_cards), 1, open_cards)
+            self.assertEqual(len(open_cards[0]["items"]), 1)
+            self.assertIn("#1055", open_cards[0]["items"][0])
+
+            # Close #1055 on GitHub without an admin decision, run inbox sweep and two beats.
+            gh_states["#1055"] = "closed"
+            await home._sync_admin_inbox(now=self.clock() + 2, check_github=True)
+            after_sweep = len(home.bot.sent)
+            for offset in (3, 4):
+                await home.state_link.beat(now=self.clock() + offset)
+                await self.drain(home)
+            self.assertEqual(
+                [m for m in home.bot.sent[after_sweep:]
+                 if m.get("reply_markup") is not None],
+                [],
+                home.bot.sent[after_sweep:])
+
+        run(go())
+
+    def test_restart_on_same_state_dir_posts_no_duplicate_card(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            _old_approve, old_id = await self._seed(
+                home, succ, other, members, topic_members,
+                numbers=(1055, 1056))
+            old_card = home._topic_cards[old_id]
+            old_card.state = cards_mod.HANDLED
+            home._save_topic_cards()
+            rec = dict(home.state_link.store.read(K.home_card(old_id)))
+            rec["state"] = "handled"
+            await home.state_link.store.write(K.home_card(old_id), rec)
+
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            self.assertEqual(len(self._open_cards(home)), 1)
+
+            restarted = self.make_channel(
+                "Hermes", members=members, topic_members=topic_members,
+                role="coordinator")
+            restarted.state_link.start()
+            await restarted.state_link.store.refresh()
+            restarted._rebuild_router()
+            await restarted.state_link.beat(now=self.clock() + 2)
+            await self.drain(restarted)
+            self.assertEqual(restarted.bot.sent, [], restarted.bot.sent)
+
+        run(go())
+
+    def test_dead_card_recovery_while_stand_in_is_in_charge(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            _old_approve, old_id = await self._seed(
+                home, succ, other, members, topic_members,
+                numbers=(1055, 1056))
+            old_card = home._topic_cards[old_id]
+            old_card.state = cards_mod.HANDLED
+            home._save_topic_cards()
+            rec = dict(home.state_link.store.read(K.home_card(old_id)))
+            rec["state"] = "handled"
+            await home.state_link.store.write(K.home_card(old_id), rec)
+
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity",
+                "at": self.clock()})
+            await succ.state_link.store.refresh()
+            await succ.state_link.beat(now=self.clock() + 1)
+            await self.drain(succ)
+            self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+            open_cards = self._open_cards(home)
+            self.assertEqual(len(open_cards), 1, open_cards)
+            self.assertEqual(K.norm(open_cards[0]["owner"]), "antigravity")
+
+            await succ.state_link.beat(now=self.clock() + 2)
+            await self.drain(succ)
+            self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+
+        run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
