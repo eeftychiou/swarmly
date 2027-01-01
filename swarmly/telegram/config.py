@@ -1769,7 +1769,8 @@ class AgentConfig:
         adapter_type = str(adapter_raw.get("type") or "echo").strip().lower()
         raw_stall = adapter_raw.get("stall_seconds")
         if raw_stall is None:
-            stall_seconds = 300.0 if adapter_type in ("dsh", "reasonix") else 0.0
+            # #1063: above the longest tool wait (300 s) for adapters that cannot see open tool calls.
+            stall_seconds = 360.0 if adapter_type in ("dsh", "reasonix") else 0.0
         else:
             stall_problem = stall_seconds_problem(raw_stall)
             if stall_problem:

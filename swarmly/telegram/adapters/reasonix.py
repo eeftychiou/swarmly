@@ -116,7 +116,7 @@ class ReasonixAdapter(SubprocessAdapter):
         root = Path(home).expanduser()
         return [root / "projects", root / "sessions"]
 
-    default_stall_seconds: float = 300.0
+    default_stall_seconds: float = 360.0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
