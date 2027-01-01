@@ -1202,9 +1202,10 @@ def sync_turns(channel: Any) -> int:
 
 async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optional[int],
                       lines: List[Any], done: List[Any], topic: Any, *,
-                      by: str = "") -> None:
-    """Apply build-record changes for accepted ASSIGN/PHASE lines (#1067)."""
-    from swarmly.state.links import AssignLine, PhaseLine
+                      by: str = "", repo_default: str = "",
+                      before_rows: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Apply build-record changes for accepted registry lines (#1067/#1138)."""
+    from swarmly.state.links import (AssignLine, PhaseLine, UnassignLine, UnlinkLine)
     links = list(getattr(topic, "links", None) or ())
     if not links and isinstance(topic, dict):
         links = list(topic.get("links") or ())
@@ -1214,9 +1215,9 @@ async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
             rows.append(link)
         elif hasattr(link, "to_dict"):
             rows.append(link.to_dict())
-    repo_default = ""
+    repo_default = str(repo_default or "")
     for row in rows:
-        if str(row.get("provider") or "") == "github":
+        if not repo_default and str(row.get("provider") or "") == "github":
             found = _link_item(row)
             if found:
                 repo_default = found[0]
@@ -1261,6 +1262,34 @@ async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
             except Exception:                      # noqa: BLE001
                 logger.warning("build: could not move the record for %s#%s",
                                item[0], item[1], exc_info=True)
+        elif isinstance(line, UnassignLine) and str(line.role or "").lower() in (
+                "", "developer"):
+            item = _resolve_ref(line.ref, rows, repo_default)
+            if item is None:
+                continue
+            rec = store.read(K.build(*item))
+            if not isinstance(rec, dict):
+                continue
+            if not _same(channel, rec.get("agent"), _alias_for(channel, str(line.agent or ""))):
+                continue
+            await end_record(channel, store, item[0], item[1],
+                             reason="unassigned " + str(line.agent or "developer"))
+            await _notice(channel, chat_id, thread_id,
+                          f"Order for {_label(*item)}: stop building — "
+                          f"{line.agent} was unassigned.")
+        elif isinstance(line, UnlinkLine):
+            item = _resolve_ref(line.ref, list(before_rows or rows), repo_default)
+            if item is None:
+                continue
+            rec = store.read(K.build(*item))
+            if await end_record(channel, store, item[0], item[1], reason="unlinked"):
+                await _notice(channel, chat_id, thread_id,
+                              f"Order for {_label(*item)}: stop building — "
+                              "the item was unlinked from this topic.")
+            elif isinstance(rec, dict):
+                await _notice(channel, chat_id, thread_id,
+                              f"Order for {_label(*item)}: stop building — "
+                              "the item was unlinked from this topic.")
     sync_turns(channel)
 
 

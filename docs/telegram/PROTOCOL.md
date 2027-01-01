@@ -677,11 +677,34 @@ replaces ref-learning. The coordinator writes it with lines in its reply, the tr
 them in the registry and does not post them:
 
 ```
-LINK: <ref> [as work|reference|tracking] [— title]
-ASSIGN: @bot <ref|L1> as <role>
-PHASE: <ref|L1> <phase> [— <reason>]   # reason only with blocked; stored as blocked_on
+LINK: <ref> [as work|reference|tracking] [in <topic id>] [— title]
+ASSIGN: @bot <ref|L1> as <role> [effort <level>] [in <topic id>]
+UNASSIGN: @bot <ref|L1> [as <role>] [in <topic id>]
+PHASE: <ref|L1> <phase> [in <topic id>] [— <reason>]   # reason only with blocked
+UNLINK: <ref|L1> [in <topic id>]
 SUBJECT: <one short sentence>          # topic coordinator or admin: the topic's main subject
 ```
+
+**Home control over work topics (#1138).** The home coordinator can assign, unassign,
+block/stop, link, unlink and relink work in any open work topic of its own project from home.
+Every line above accepts an optional `in <topic id>` naming a work topic (never the home topic
+and never another project's topic). In home an untargeted `ASSIGN:`, `UNASSIGN:`, `PHASE:` or
+`UNLINK:` follows the item's unique work topic; an item linked in more than one topic or not
+linked in any work topic is refused with the reason. `LINK: <ref> as work` in home names its
+target with `in <topic id>`. Home itself still holds no work. `LINK: <ref> as work in <topic
+id>` moves an existing open work link with its phase, assignees, its issue's PRs, build record
+and owed rows to the target in one step, leaving a reference in the old topic and posting a
+move notice in both; `LINK: <ref> as tracking in <topic id>` moves a tracking link and its
+reviewers the same way. `UNLINK:` removes the link from the target topic and ends any build
+record for it. The lines are applied to the target work topic record, so reassignment moves the
+build record and stops the old developer, and `PHASE: <ref> blocked` stops a running build, as
+a line written in that topic does. Home-targeted lines keep the admin approval check but skip
+the topic placement request and plan-assignment refusal (home is the placement and plan
+authority). Only the home coordinator may name another topic; a work-topic coordinator naming
+a different topic is refused. A targeted line changes the target topic's record; when its
+coordinator should act on it now, home also sends `INSTRUCT: #N ...`, which wakes that topic's
+coordinator for one turn. Topic coordinators respect home's lines in the shared record and
+home's `INSTRUCT:` messages and do not undo them.
 
 The admin does the same with `/topic #N`, `/link`, `/unlink` and `/phase`; `/topics` and the
 dashboard show each item and its phase ([COMMANDS.md](COMMANDS.md)). **One issue, one open work
@@ -1182,12 +1205,20 @@ cross-role rules so every turn's prompt stays compact:
   red step.
 - **Control lines (stripped by the transport before posting):**
   - `NEW_TOPIC: #<n> <title>` — suggest a topic for a tracking issue (a card the admin taps Open to open; no topic opens by itself).
-  - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
-  - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent; a developer
-    assignment may add `effort <low|medium|high|xhigh|max>` (#1070).
-  - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
-    `review`, `qa`, `done`, `blocked`). With `blocked`, an optional `— <reason>` is recorded
-    on the work item as `blocked_on`.
+  - `LINK: <ref> [as work|reference|tracking] [in <topic id>] [— title]` — register a topic
+    link (§11.3); from home, `in <topic id>` names the work topic (and moves an existing link
+    there, #1138).
+  - `ASSIGN: @<bot> <ref|L1> as <role> [in <topic id>]` — assign a linked item to an agent; a
+    developer assignment may add `effort <low|medium|high|xhigh|max>` (#1070); from home the
+    untargeted line follows the item's work topic or `in <topic id>` names it (#1138).
+  - `UNASSIGN: @<bot> <ref|L1> [as <role>] [in <topic id>]` — remove that agent's assignment
+    (all roles when `as` is omitted); home coordinator only across topics (#1138).
+  - `PHASE: <ref|L1> <phase> [in <topic id>]` — update item phase (`research`, `design`,
+    `development`, `review`, `qa`, `done`, `blocked`). With `blocked`, an optional `— <reason>`
+    is recorded on the work item as `blocked_on`; `in <topic id>` targets a work topic from home
+    or stops its build (#1138).
+  - `UNLINK: <ref|L1> [in <topic id>]` — remove a link from the target topic (home coordinator
+    across topics or the topic itself) and end any build record for it (#1138).
   - `SUBJECT: <one short sentence>` — the topic coordinator (or the admin) sets the topic's
     main subject; kept as untrusted data unless the admin wrote it.
   - `DETAILS: <topic id>` — home coordinator only: return that topic's stored details in home

@@ -7,13 +7,17 @@ cloud, a local path, or nothing at all (``provider: topic``: the topic is its ow
 
 The coordinator changes a topic's links with lines in its replies, recorded by the transport:
 
-* ``LINK: <ref> [as work|reference|tracking] [— title]``
-* ``ASSIGN: @bot <ref|L1> as <role>``
-* ``PHASE: <ref|L1> <phase>``
+* ``LINK: <ref> [as work|reference|tracking] [in <topic id>] [— title]``
+* ``ASSIGN: @bot <ref|L1> as <role> [effort <level>] [in <topic id>]``
+* ``UNASSIGN: @bot <ref|L1> [as <role>] [in <topic id>]``
+* ``PHASE: <ref|L1> <phase> [in <topic id>] [— <reason>]``
+* ``UNLINK: <ref|L1> [in <topic id>]``
 * ``SUBJECT: <one short sentence>``
 
-and the admin does the same with ``/link @bot``, ``/unlink @bot``, ``/phase <ref> <phase>``
-and ``/topic subject <one short sentence>``.
+The optional ``in <topic id>`` names another work topic: the home coordinator (#1138) uses
+it to control any work topic of its project from home. Outside home only the current topic
+may be named. The admin does the same with ``/link @bot``, ``/unlink @bot``,
+``/phase <ref> <phase>`` and ``/topic subject <one short sentence>``.
 """
 
 from __future__ import annotations
@@ -85,6 +89,8 @@ class LinkLine:
     ref: str
     role: str = "work"
     title: str = ""
+    #: #1138: the work topic to act on from home (0 = the topic the line is written in).
+    target: int = 0
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,18 @@ class AssignLine:
     role: str
     #: #1070: an optional reasoning effort for a developer assignment (empty = none).
     effort: str = ""
+    #: #1138: the work topic to act on from home (0 = the current topic).
+    target: int = 0
+
+
+@dataclass(frozen=True)
+class UnassignLine:
+    """#1138: ``UNASSIGN: @bot <ref|L1> [as <role>] [in <topic id>]``."""
+
+    agent: str
+    ref: str
+    role: str = ""
+    target: int = 0
 
 
 @dataclass(frozen=True)
@@ -103,6 +121,16 @@ class PhaseLine:
     #: The one-line reason a ``blocked`` phase gives (stored on the work link as
     #: ``blocked_on``); ignored for other phases.
     reason: str = ""
+    #: #1138: the work topic to act on from home (0 = the current topic).
+    target: int = 0
+
+
+@dataclass(frozen=True)
+class UnlinkLine:
+    """#1138: ``UNLINK: <ref|L1> [in <topic id>]`` removes a link from the topic."""
+
+    ref: str
+    target: int = 0
 
 
 #: A topic's main subject is one short sentence (#1019).
@@ -125,13 +153,21 @@ def clean_subject(value: object, limit: int = SUBJECT_CAP) -> str:
 
 # Upper case only, one line each ([ \t], never \s, which would run into the next line): a
 # reply that says "Link: <url>" in passing, or a bullet after a LINK line, is prose.
+_TARGET = r"(?:[ \t]+in[ \t]+#?([1-9]\d*))?"
 _LINK_LINE = re.compile(r"^[ \t]*LINK:[ \t]*(\S+)(?:[ \t]+as[ \t]+(\w+))?"
+                        + _TARGET +
                         r"(?:[ \t]*[—–-]+[ \t]*([^\n]+?))?[ \t]*$", re.M)
 _ASSIGN_LINE = re.compile(
     r"^[ \t]*ASSIGN:[ \t]*@?([\w.-]+[^\s<>]*)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
-    r"(?:[ \t]+effort[ \t]+([\w-]+))?[ \t]*$", re.M)
+    r"(?:[ \t]+effort[ \t]+([\w-]+))?"
+    + _TARGET + r"[ \t]*$", re.M)
 _ASSIGN_EFFORTS = tuple(level for level in EFFORTS if level != "default")
-_PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)(?:[ \t]+(.*?))?[ \t]*$", re.M)
+_UNASSIGN_LINE = re.compile(
+    r"^[ \t]*UNASSIGN:[ \t]*@?([\w.-]+[^\s<>]*)[ \t]+(\S+)"
+    r"(?:[ \t]+as[ \t]+([\w-]+))?" + _TARGET + r"[ \t]*$", re.M)
+_PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)"
+                         + _TARGET + r"(?:[ \t]+(.*?))?[ \t]*$", re.M)
+_UNLINK_LINE = re.compile(r"^[ \t]*UNLINK:[ \t]*(\S+)" + _TARGET + r"[ \t]*$", re.M)
 _SUBJECT_LINE = re.compile(r"^[ \t]*SUBJECT:[ \t]*(.*?)[ \t]*$", re.M)
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
@@ -142,24 +178,44 @@ def describe_line(line: object) -> str:
         text = f"LINK: {line.ref}"
         if line.role != "work":
             text += f" as {line.role}"
+        if getattr(line, "target", 0):
+            text += f" in {line.target}"
         if line.title:
             text += f" — {line.title}"
         return text
     if isinstance(line, AssignLine):
         text = f"ASSIGN: @{str(line.agent).lstrip('@')} {line.ref} as {line.role}"
         effort = str(getattr(line, "effort", "") or "").strip().lower()
-        return f"{text} effort {effort}" if effort else text
+        if effort:
+            text += f" effort {effort}"
+        if getattr(line, "target", 0):
+            text += f" in {line.target}"
+        return text
+    if isinstance(line, UnassignLine):
+        text = f"UNASSIGN: @{str(line.agent).lstrip('@')} {line.ref}"
+        if line.role:
+            text += f" as {line.role}"
+        if getattr(line, "target", 0):
+            text += f" in {line.target}"
+        return text
     if isinstance(line, PhaseLine):
         text = f"PHASE: {line.ref} {line.phase}"
+        if getattr(line, "target", 0):
+            text += f" in {line.target}"
         return f"{text} — {line.reason}" if line.reason else text
+    if isinstance(line, UnlinkLine):
+        text = f"UNLINK: {line.ref}"
+        return f"{text} in {line.target}" if getattr(line, "target", 0) else text
     if isinstance(line, SubjectLine):
         return f"SUBJECT: {line.text}"
     return str(line)
 
 
-_LINK_SYNTAX = "LINK: <ref> [as work|tracking|reference] [— title]"
-_ASSIGN_SYNTAX = "ASSIGN: @<bot> <ref|L1> as <role> [effort <level>]"
-_PHASE_SYNTAX = "PHASE: <ref|L1> <phase>"
+_LINK_SYNTAX = ("LINK: <ref> [as work|tracking|reference] [in <topic id>] [— title]")
+_ASSIGN_SYNTAX = ("ASSIGN: @<bot> <ref|L1> as <role> [effort <level>] [in <topic id>]")
+_UNASSIGN_SYNTAX = "UNASSIGN: @<bot> <ref|L1> [as <role>] [in <topic id>]"
+_PHASE_SYNTAX = "PHASE: <ref|L1> <phase> [in <topic id>]"
+_UNLINK_SYNTAX = "UNLINK: <ref|L1> [in <topic id>]"
 _SUBJECT_SYNTAX = "SUBJECT: <one short sentence>"
 
 
@@ -187,7 +243,8 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
                 refused.append((line, f"unknown link role {role!r}; expected one of: "
                                       f"{', '.join(LINK_ROLES)}"))
                 continue
-            lines.append(LinkLine(match.group(1), role, (match.group(3) or "").strip()))
+            lines.append(LinkLine(match.group(1), role, (match.group(4) or "").strip(),
+                                  int(match.group(3) or 0)))
         elif line.startswith("ASSIGN:"):
             match = _ASSIGN_LINE.match(line)
             if match is None or match.end() != len(line):
@@ -202,7 +259,16 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
             if effort and role != "developer":
                 refused.append((line, "effort applies only to a developer assignment"))
                 continue
-            lines.append(AssignLine(match.group(1), match.group(2), role, effort))
+            lines.append(AssignLine(match.group(1), match.group(2), role, effort,
+                                    int(match.group(5) or 0)))
+        elif line.startswith("UNASSIGN:"):
+            match = _UNASSIGN_LINE.match(line)
+            if match is None or match.end() != len(line):
+                refused.append((line, f"malformed {_UNASSIGN_SYNTAX}"))
+                continue
+            role = (match.group(3) or "").strip().lower()
+            lines.append(UnassignLine(match.group(1), match.group(2), role,
+                                      int(match.group(4) or 0)))
         elif line.startswith("PHASE:"):
             match = _PHASE_LINE.match(line)
             if match is None or match.end() != len(line):
@@ -213,14 +279,24 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
                 refused.append((line, f"unknown phase {phase!r}; expected one of: "
                                       f"{', '.join(PHASES)}"))
                 continue
-            rest = (match.group(3) or "").strip()
+            rest = (match.group(4) or "").strip()
+            target = int(match.group(3) or 0)
+            if not target and re.match(r"^in(?:\s|$)", rest, re.I):
+                refused.append((line, f"malformed {_PHASE_SYNTAX}"))
+                continue
             reason = ""
             if rest:
                 if phase != "blocked":
                     refused.append((line, f"malformed {_PHASE_SYNTAX}"))
                     continue
                 reason = clean_reason(re.sub(r"^[\u2014\u2013:-]+\s*", "", rest))
-            lines.append(PhaseLine(match.group(1), phase, reason))
+            lines.append(PhaseLine(match.group(1), phase, reason, target))
+        elif line.startswith("UNLINK:"):
+            match = _UNLINK_LINE.match(line)
+            if match is None or match.end() != len(line):
+                refused.append((line, f"malformed {_UNLINK_SYNTAX}"))
+                continue
+            lines.append(UnlinkLine(match.group(1), int(match.group(2) or 0)))
         elif line.startswith("SUBJECT:"):
             match = _SUBJECT_LINE.match(line)
             if match is None or match.end() != len(line):

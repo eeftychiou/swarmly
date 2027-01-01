@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from swarmly.state import keys as K
 from swarmly.state.approvals import is_approved, parse_github_item
 from swarmly.state.links import (SUBJECT_CAP, AssignLine, LinkLine, PhaseLine,
-                                 SubjectLine, clean_subject, parse_ref)
+                                 SubjectLine, UnassignLine, UnlinkLine, clean_subject,
+                                 parse_ref)
 from swarmly.state.records import (PHASES, Assignment, Binding, Change, Link, RecordError,
                                    Topic, clean_reason, now_iso)
 
@@ -110,14 +111,23 @@ class RegistryOps:
         done: List[str] = []
         for line in lines:
             try:
+                target = int(getattr(line, "target", 0) or 0)
+                if target and target != int(topic.topic_id):
+                    raise ValueError(
+                        f"this line names topic {target}, not topic {topic.topic_id}; "
+                        "only the home coordinator changes another topic")
                 if isinstance(line, LinkLine):
                     done.append(self._link(topic, line, by,
                                            enforce_approval=enforce_approval))
                 elif isinstance(line, AssignLine):
                     done.append(self._assign(topic, line, by))
+                elif isinstance(line, UnassignLine):
+                    done.append(self._unassign(topic, line, by))
                 elif isinstance(line, PhaseLine):
                     done.append(self._phase(topic, line.ref, line.phase, by,
                                             getattr(line, "reason", "")))
+                elif isinstance(line, UnlinkLine):
+                    done.append(self._unlink(topic, line, by))
                 elif isinstance(line, SubjectLine):
                     done.append(self._subject(topic, line, by))
             except (RecordError, ValueError) as exc:
@@ -183,7 +193,8 @@ class RegistryOps:
               enforce_approval: bool = True) -> str:
         if line.role == "work" and self.is_home(topic.topic_id):
             raise ValueError(
-                "work cannot be linked in the home topic; route the issue to a work topic")
+                "work cannot be linked in the home topic; name the work topic with "
+                "`in <topic id>`")
         parsed = parse_ref(line.ref, repo=self.repo_for(topic))
         if parsed is None:
             if line.ref.lstrip().startswith("#"):
@@ -389,7 +400,8 @@ class RegistryOps:
             raise ValueError("the coordinator role follows the lease; it is not assigned")
         if self.is_home(topic.topic_id):
             raise ValueError(
-                "assignments are refused in the home topic; route the issue to a work topic")
+                "assignments are refused in the home topic; name the work topic with "
+                "`in <topic id>`")
         if str(line.role).lower() == "reviewer":
             link = self._review_link(topic, line.ref)
             self._require_review_approval(link)
@@ -448,6 +460,47 @@ class RegistryOps:
         if note:
             done += f" — {note}"
         return done
+
+    def _unassign(self, topic: Topic, line: UnassignLine, by: str) -> str:
+        if self.is_home(topic.topic_id):
+            raise ValueError(
+                "assignments are refused in the home topic; name the work topic with "
+                "`in <topic id>`")
+        if line.role == "coordinator":
+            raise ValueError("the coordinator role follows the lease; it is not assigned")
+        link = self._review_link(topic, line.ref)
+        if link.role == "work" and line.role != "reviewer":
+            self._require_link_approval(link)
+        else:
+            self._require_review_approval(link)
+        agent = self._resolve_agent(line.agent, self._project())
+        rows = link.assignees if link.role == "work" else link.reviewers
+        before = [a.agent for a in rows]
+        kept = [a for a in rows
+                if not (self._same_agent(a.agent, agent)
+                        and (not line.role or a.role == line.role))]
+        if len(kept) == len(rows):
+            role_text = f" as {line.role}" if line.role else ""
+            raise ValueError(f"{agent} is not assigned to {link.id}{role_text}")
+        if link.role == "work":
+            link.assignees = kept
+        else:
+            link.reviewers = kept
+        stamp = self._stamp()
+        topic.history.append(Change(at=stamp, field="assignees", old=before,
+                                    to=[a.agent for a in kept], by=by, link=link.id))
+        link.updated_by, link.updated_at = by, stamp
+        role_text = f" as {line.role}" if line.role else ""
+        return f"{agent} unassigned from {link.id}{role_text}"
+
+    def _unlink(self, topic: Topic, line: UnlinkLine, by: str) -> str:
+        link = self.find(topic, line.ref)
+        if link is None:
+            raise ValueError(f"{line.ref} is not linked to this topic")
+        topic.links = [item for item in topic.links if item.id != link.id]
+        topic.history.append(Change(at=self._stamp(), field="status", old=link.role,
+                                    to="unlinked", by=by, link=link.id))
+        return f"{link.id} {link.title or link.ref} unlinked"
 
     def _phase(self, topic: Topic, ref: str, phase: str, by: str, reason: str = "") -> str:
         if phase not in PHASES:
