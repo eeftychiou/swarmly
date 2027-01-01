@@ -1365,6 +1365,7 @@ def inbox_view(
     from swarmly.github.monitor_text import safe_title
     cards: List[Dict[str, Any]] = []
     bot_statuses: Dict[str, Any] = {}
+    bot_hidden: Dict[str, int] = {}
     for snap in snapshots:
         alias = str(getattr(snap, "alias", "") or "").strip()
         if not alias:
@@ -1381,7 +1382,13 @@ def inbox_view(
         if pending is None or is_stale:
             bot_statuses[alias] = "unknown"
             continue
-        bot_statuses[alias] = len(pending)
+        raw_total = getattr(snap, "pending_approvals_total", None)
+        total = (max(int(raw_total), len(pending))
+                 if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+                 and raw_total >= 0 else len(pending))
+        bot_statuses[alias] = total
+        if total > len(pending):
+            bot_hidden[alias] = total - len(pending)
         for row in pending:
             if not isinstance(row, Mapping):
                 continue
@@ -1443,6 +1450,8 @@ def inbox_view(
     return {
         "cards": cards,
         "bot_statuses": bot_statuses,
+        "bot_hidden": bot_hidden,
+        "hidden": sum(bot_hidden.values()),
         "quarantined": quarantined,
         "admin_owed": admin_owed,
     }

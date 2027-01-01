@@ -457,6 +457,10 @@ USAGE_ASKED = re.compile(r"(?i)\b(?:usage|cost|costs|spend|spent|spending|tokens
                          r"bill|billing|quota|/usage)\b|\$\d")
 #: How long a failed attempt to open the pulse topic waits before the next one.
 PULSE_TOPIC_RETRY_SECONDS = 3600.0
+#: #1060: headroom for the pulse envelope/HTML rendering, and room kept for the rest of the
+#: snapshot when sizing how many pending cards fit in one status line.
+PULSE_WIRE_HEADROOM = 64
+PULSE_PENDING_RESERVE_CHARS = 2800
 
 #: How often the transport sweeps its own expired notices out of General (#64). A notice is
 #: deleted on the first tick after ``limits.ephemeral_notices_minutes``, so it lingers at
@@ -7208,6 +7212,43 @@ class AgentChannel:
                      ref=self._alias_ref(), rev=self._running_revision),
             json.dumps(pulse.to_dict(), sort_keys=True, separators=(",", ":")))
 
+    def _fit_pulse_to_message(self, pulse: Pulse) -> Pulse:
+        """Hold *pulse*'s wire to one Telegram message, dropping oldest pending cards (#1060)."""
+        limit = int(getattr(getattr(self.config, "limits", None),
+                            "max_message_chars", 4096) or 4096)
+        safe = max(256, limit - PULSE_WIRE_HEADROOM)
+        status = dict(pulse.status) if isinstance(pulse.status, dict) else None
+
+        def wire(st: Optional[Dict[str, Any]]) -> str:
+            return self._pulse_wire(Pulse(
+                alias=pulse.alias, at=pulse.at, rev=pulse.rev, role=pulse.role,
+                term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
+                status=st, held=pulse.held, released_at=pulse.released_at))
+
+        if status is not None and utf16_length(wire(status)) > safe:
+            spool = status.get("spool")
+            if isinstance(spool, dict) and isinstance(spool.get("rows"), list):
+                spool = dict(spool)
+                rows_s = list(spool.get("rows") or ())
+                spool["rows"] = rows_s
+                status["spool"] = spool
+                while rows_s and utf16_length(wire(status)) > safe:
+                    rows_s.pop()
+            rows = status.get("pending_approvals")
+            if isinstance(rows, list):
+                rows = list(rows)
+                status["pending_approvals"] = rows
+                while rows and utf16_length(wire(status)) > safe:
+                    rows.pop()
+            if utf16_length(wire(status)) > limit:
+                logger.warning("heartbeat: pulse is %d chars over max_message_chars=%s",
+                               utf16_length(wire(status)) - limit, limit)
+        if status is None:
+            return pulse
+        return Pulse(alias=pulse.alias, at=pulse.at, rev=pulse.rev, role=pulse.role,
+                     term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
+                     status=status, held=pulse.held, released_at=pulse.released_at)
+
     def _remember_desk_acks(self, status: Any) -> None:
         """Keep a desk's authenticated ``spool_acks`` map; ignore a malformed one (#701)."""
         if not isinstance(status, dict) or "spool_acks" not in status:
@@ -7298,7 +7339,7 @@ class AgentChannel:
                       frozen=bool(self._frozen or self._pause_pending), status=status, held=held,
                       released_at=None if self._hold else (self._hold_released_at or None))
         self._attach_spool(pulse, status)
-        return pulse
+        return self._fit_pulse_to_message(pulse)
 
     def _pulse_usage(self, now: float, *, advance: bool = True) -> Dict[str, Any]:
         """What this bot spent, from its own turn ledger: since the last beat and today (UTC).
@@ -7471,6 +7512,7 @@ class AgentChannel:
                 drift_age = max(0.0, moment - at) if at else None
         except Exception:
             logger.debug("snapshot: no drift ledger this beat", exc_info=True)
+        pending_approvals, pending_total = self._pending_approvals()
         return snapshot_mod.Snapshot(
             alias=self.config.identity.alias, state=state, since=since, at=moment,
             every=every, topic=str(topic), turn_elapsed=elapsed, turn_timeout=turn_timeout,
@@ -7499,7 +7541,8 @@ class AgentChannel:
             drift_resets_today=drift_resets_today, drift_standing=drift_standing,
             drift_kind=drift_kind, drift_age=drift_age,
             can_sign_release=self._can_publish_signed_release(),
-            pending_approvals=self.pending_approvals_summary(),
+            pending_approvals=pending_approvals,
+            pending_approvals_total=pending_total,
             quarantined=self._quarantine_vouches())
 
     def _quarantine_vouches(self) -> Tuple[str, ...]:
@@ -7527,8 +7570,8 @@ class AgentChannel:
                 evidence, reason="honeytoken"))
         return tuple(sorted(digests)[:snapshot_mod.MAX_QUARANTINE_VOUCHES])
 
-    def pending_approvals_summary(self) -> List[Dict[str, Any]]:
-        """Whitelisted summary of live Admin inbox / approval cards for this bot (#951)."""
+    def _pending_approvals(self) -> Tuple[List[Dict[str, Any]], int]:
+        """Newest pending card entries that fit one status line, and the total (#1060)."""
         import hashlib
         from swarmly.github.monitor_text import safe_title
         alias = str(getattr(self.config.identity, "alias", "") or "").strip()
@@ -7584,6 +7627,9 @@ class AgentChannel:
                 continue
             if getattr(tcard, "kind", "") == cards_mod.OWED:
                 continue
+            if getattr(tcard, "kind", "") == cards_mod.ARCHIVED \
+                    and not self._archive_card_undoable(tcard):
+                continue
             mid = getattr(tcard, "message_id", None)
             token = hashlib.sha256(f"{alias}:tc:{cid}:{mid}".encode("utf-8")).hexdigest()[:12]
             out.append({
@@ -7596,7 +7642,25 @@ class AgentChannel:
                 "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
                 "summary": safe_title(str(getattr(tcard, "title", "") or getattr(tcard, "text", "") or getattr(tcard, "kind", ""))),
             })
-        return out
+        out.sort(key=lambda row: (-float(row.get("posted_at") or 0.0),
+                                  str(row.get("card_token") or "")))
+        total = len(out)
+        limit = int(getattr(getattr(self.config, "limits", None),
+                            "max_message_chars", 4096) or 4096)
+        budget = max(256, limit - PULSE_PENDING_RESERVE_CHARS)
+        kept: List[Dict[str, Any]] = []
+        used = 0
+        for row in out:
+            cost = len(json.dumps(row, sort_keys=True, separators=(",", ":"))) + 1
+            if kept and used + cost > budget:
+                break
+            kept.append(row)
+            used += cost
+        return kept, total
+
+    def pending_approvals_summary(self) -> List[Dict[str, Any]]:
+        """Whitelisted summary of live Admin inbox / approval cards for this bot (#951)."""
+        return self._pending_approvals()[0]
 
     def _silent_seconds(self, key: Any, elapsed: float) -> float:
         """How long the CLI behind a running turn has been silent (#161).
@@ -8146,11 +8210,13 @@ class AgentChannel:
         try:
             snaps = self.control_snapshots(now)
             moment = self.presence_clock() if now is None else float(now)
-            n_cards = sum(
-                len(getattr(s, "pending_approvals", None) or ())
-                for s in snaps
-                if not s.is_stale(moment)
-            )
+            def pending_of(snap: Any) -> int:
+                counter = getattr(snap, "pending_count", None)
+                if callable(counter):
+                    return int(counter() or 0)
+                return len(getattr(snap, "pending_approvals", None) or ())
+
+            n_cards = sum(pending_of(s) for s in snaps if not s.is_stale(moment))
         except Exception:                          # noqa: BLE001
             n_cards = 0
         try:
@@ -10927,6 +10993,12 @@ class AgentChannel:
             await self._sync_admin_inbox(now=moment, check_github=sweep_gh)
         except Exception:                          # noqa: BLE001 - a beat must not fail
             logger.warning("admin inbox: the beat could not sync links", exc_info=True)
+        # #1060: old monitor/backlog cards for closed/merged items close once, on the existing
+        # beat, with no new timer and no model turn; each card is closed in place, not reposted.
+        try:
+            await self._sweep_stale_monitoring_cards(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("monitoring: stale card sweep failed this beat", exc_info=True)
         # Close rows for disabled/removed projects and expire stale rows before GitHub checks.
         try:
             self.owed_settle_stale(now=moment)
@@ -11147,10 +11219,19 @@ class AgentChannel:
                         disable_web_page_preview=True)
                 return "edited"
             except Exception as exc:                   # noqa: BLE001 - replaced below
-                if "not modified" in str(exc).lower():
+                low = str(exc).lower()
+                if "not modified" in low:
                     return "edited"
-                logger.info("heartbeat: status message %s cannot be edited (%s); posting anew",
-                            ref[2], exc)
+                too_long = ("message_too_long" in low or "message is too long" in low
+                            or "too long" in low
+                            or utf16_length(line) > int(getattr(
+                                self.config.limits, "max_message_chars", 4096)))
+                if too_long:
+                    logger.warning("heartbeat: status message %s cannot be edited because "
+                                   "it is too long (%s); posting anew", ref[2], exc)
+                else:
+                    logger.info("heartbeat: status message %s cannot be edited (%s); "
+                                "posting anew", ref[2], exc)
         with _api_kind("pulse"):
             sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
                                    return_message_id=True, allow_when_frozen=True)
@@ -32675,6 +32756,51 @@ class AgentChannel:
                     await self._finish_topic_pick(
                         card, f"❌ #{number} is not approved any more.")
 
+    def _card_repo(self, card: cards_mod.Card) -> str:
+        """The repo a card's GitHub items belong to, from the card or its project."""
+        repo = str(getattr(card, "repo", "") or "").strip()
+        if repo:
+            return repo
+        project = (self.effective_projects().get(str(getattr(card, "project", "") or ""))
+                   if getattr(card, "project", "") else None)
+        return str(getattr(project, "repo", "") or "").strip() if project is not None else ""
+
+    def _monitoring_card_all_merged_or_closed(self, card: cards_mod.Card) -> bool:
+        """Whether every item on a monitor/backlog card is closed or merged on GitHub."""
+        if getattr(card, "kind", "") not in (cards_mod.MONITOR, cards_mod.BACKLOG):
+            return False
+        repo = self._card_repo(card)
+        labels = [str(raw or "").strip() for raw in (card.items or ())
+                  if str(raw or "").strip()]
+        if not repo or not labels:
+            return False
+        for label in labels:
+            parsed = inbox_links.parse_item(label)
+            if parsed is None:
+                return False
+            state = self._card_item_github_state(repo, f"#{parsed['number']}")
+            if state not in ("closed", "merged"):
+                return False
+        return True
+
+    async def _sweep_stale_monitoring_cards(self, *, now: Optional[float] = None) -> int:
+        """Close open monitor/backlog cards whose items are all closed or merged (#1060)."""
+        closed = 0
+        for card in list((getattr(self, "_topic_cards", None) or {}).values()):
+            if not getattr(card, "is_open", False) \
+                    or getattr(card, "kind", "") not in (cards_mod.MONITOR,
+                                                         cards_mod.BACKLOG):
+                continue
+            if not self._monitoring_card_all_merged_or_closed(card):
+                continue
+            card.state = cards_mod.HANDLED
+            self._save_topic_cards()
+            await self._edit_topic_card(
+                card, self._topic_card_text(card)
+                + "\n\n✅ Closed: every item is closed or merged.")
+            closed += 1
+        return closed
+
     async def _retire_superseded_local_cards(self) -> None:
         """A home card's shared record says handled/superseded: drop its local link too."""
         for card in list(self._topic_cards.values()):
@@ -32766,6 +32892,26 @@ class AgentChannel:
             os.replace(tmp, path)
         except OSError:
             logger.warning("topic cards: could not save %s", path, exc_info=True)
+
+    @staticmethod
+    def _archive_card_undoable(card: cards_mod.Card, *,
+                               states: Optional[Dict[str, str]] = None,
+                               results: Optional[Dict[str, Any]] = None) -> bool:
+        """Whether an archive card still has a topic whose Undo can work (#1060)."""
+        items = list(getattr(card, "items", None) or ())
+        if not items:
+            return False
+        item_states = states if states is not None else (card.item_states or {})
+        item_results = results if results is not None else (card.item_results or {})
+        for index in range(len(items)):
+            key = str(index)
+            if str(item_states.get(key) or "archived") == "restored":
+                continue
+            info = item_results.get(key)
+            if not isinstance(info, dict) or info.get("topic_id") is None:
+                continue
+            return True
+        return False
 
     def _topic_card_text(self, card: cards_mod.Card) -> str:
         if card.kind == cards_mod.OWED:
@@ -35651,12 +35797,13 @@ class AgentChannel:
                 if str(states.get(key) or "archived") != now_state:
                     states[key] = now_state
                     dirty = True
+            if not self._archive_card_undoable(card, states=states, results=results) \
+                    and card.is_open:
+                card.state = cards_mod.HANDLED
+                dirty = True
             if not dirty:
                 continue
             card.item_states = states
-            if all(str(states.get(str(i)) or "") == "restored"
-                   for i in range(len(card.items or ()))):
-                card.state = cards_mod.HANDLED
             self._save_topic_cards()
             await self._edit_topic_card(card, self._topic_card_text(card))
             changed += 1

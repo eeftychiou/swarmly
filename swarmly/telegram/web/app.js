@@ -950,13 +950,22 @@ function inboxBoard(inbox) {
   const quar = inbox.quarantined || [];
   const owed = inbox.admin_owed || [];
   const bots = inbox.bot_statuses || {};
+  const hidden = Number(inbox.hidden || 0);
   const unknownBots = Object.keys(bots).filter((b) => bots[b] === "unknown");
-  if (!cards.length && !quar.length && !owed.length && !unknownBots.length) {
+  if (!cards.length && !quar.length && !owed.length && !unknownBots.length && !hidden) {
     box.append(el("p", "note", "no pending admin inbox items"));
     return;
   }
   if (unknownBots.length) {
     box.append(el("p", "note", "summary unknown: " + unknownBots.join(", ")));
+  }
+  const knownBots = Object.keys(bots).filter((b) => typeof bots[b] === "number");
+  if (knownBots.length) {
+    box.append(el("p", "note", "pending cards: " +
+      knownBots.map((b) => b + " " + bots[b]).join(" · ")));
+  }
+  if (hidden > 0) {
+    box.append(el("p", "note", hidden + " more pending card(s) not listed in the pulse"));
   }
   cards.forEach((c) => {
     const row = el("div", "row");
