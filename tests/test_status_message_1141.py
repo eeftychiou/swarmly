@@ -34,6 +34,7 @@ class RecordingBot:
     def __init__(self):
         self.sent = []
         self.edits = []
+        self.deleted = []
         self.next_id = 500
 
     async def send_message(self, **kwargs):
@@ -46,17 +47,21 @@ class RecordingBot:
         return SimpleNamespace(message_id=kwargs.get("message_id"))
 
     async def delete_message(self, **kwargs):
+        self.deleted.append(kwargs)
         return None
 
 
-def _fit_channel(max_message_chars=4096):
-    channel = live_channel(max_message_chars=max_message_chars)
+def _fit_channel(max_message_chars=4096, *, style=None, existing=True):
+    kwargs = {"max_message_chars": max_message_chars}
+    if style is not None:
+        kwargs["heartbeat_style"] = style
+    channel = live_channel(**kwargs)
     channel.presence_clock = lambda: NOW
     channel._wall = lambda: NOW
     channel._clock = lambda: NOW
     channel.bot = RecordingBot()
     channel._sender = None
-    channel._pulse_message = lambda: (GROUP, None, 55)
+    channel._pulse_message = (lambda: (GROUP, None, 55)) if existing else (lambda: None)
     channel._save_topic_cards = lambda: None
     return channel
 
@@ -128,6 +133,38 @@ class FitLimitTests(unittest.TestCase):
                             for line in logs.output), logs.output)
         self.assertEqual((fitted.status or {}).get("pending_approvals"), [])
         self.assertEqual((fitted.status or {}).get("pending_approvals_total"), 1)
+
+
+class PulsePostTests(unittest.TestCase):
+    def test_pulse_post_and_repost_send_one_message_whatever_max_message_chars(self):
+        for limit in (500, 1500):
+            for label, style, existing in (
+                    ("repost", "repost", False),
+                    ("repost-replace", "repost", True),
+                    ("first-post", "edit", False)):
+                with self.subTest(max_message_chars=limit, path=label):
+                    channel = _fit_channel(max_message_chars=limit, style=style,
+                                           existing=existing)
+                    channel.owed_item_reader = lambda _repo, _label: "open"
+                    _add_cards(channel, 40)
+                    run(channel._heartbeat_tick(now=NOW))
+                    self.assertEqual(len(channel.bot.sent), 1,
+                                     f"{label} at {limit} sent "
+                                     f"{len(channel.bot.sent)} messages")
+                    self.assertEqual(channel.bot.edits, [])
+                    text = channel.bot.sent[0]["text"]
+                    self.assertLessEqual(utf16_length(text), 4096)
+                    self.assertIn("STATUS to=* intent=PULSE", text)
+                    payload = Pulse.from_dict(json.loads(text.split("\n\n", 1)[1]))
+                    rows = (payload.status or {}).get("pending_approvals") or []
+                    self.assertGreater(len(rows), 0,
+                                       f"{label} at {limit} kept no pending rows")
+                    self.assertEqual((payload.status or {}).get(
+                        "pending_approvals_total"), 40)
+                    if existing:
+                        self.assertEqual(len(channel.bot.deleted), 1,
+                                         "repost did not delete exactly the old message")
+                        self.assertEqual(channel.bot.deleted[0].get("message_id"), 55)
 
 
 class SingleSweepTests(unittest.TestCase):

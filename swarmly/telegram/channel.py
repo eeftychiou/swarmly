@@ -465,7 +465,9 @@ PULSE_PENDING_RESERVE_CHARS = 2800
 #: ``limits.max_message_chars`` (the reply-split setting, which hosts may raise or lower).
 PULSE_LINE_MAX_CHARS = control_mod.MAX_CHARS
 #: #1141: pending cards that need an admin action are listed before informational cards.
-_PENDING_ACTIONABLE_KINDS = ("approval", "quarantine_release", "release")
+#: ``approval_card.RELEASE_KIND`` is ``quarantine_release``; protected-path approvals carry
+#: ``approval`` (the request kind is blank and normalised to it).
+_PENDING_ACTIONABLE_KINDS = ("approval", "quarantine_release")
 
 #: How often the transport sweeps its own expired notices out of General (#64). A notice is
 #: deleted on the first tick after ``limits.ephemeral_notices_minutes``, so it lingers at
@@ -11230,7 +11232,7 @@ class AgentChannel:
                 low = str(exc).lower()
                 if "not modified" in low:
                     return "edited"
-                if ("too long" in low
+                if ("too long" in low or "message_too_long" in low
                         or utf16_length(edit_text) > PULSE_LINE_MAX_CHARS):
                     logger.warning("heartbeat: status message %s cannot be edited because "
                                    "it is too long (%s); posting anew", ref[2], exc)
@@ -11239,7 +11241,8 @@ class AgentChannel:
                                 "posting anew", ref[2], exc)
         with _api_kind("pulse"):
             sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
-                                   return_message_id=True, allow_when_frozen=True)
+                                   return_message_id=True, allow_when_frozen=True,
+                                   max_chars=PULSE_LINE_MAX_CHARS, allow_split=False)
         if topic is not None and (chat, topic) in self._gone_topics:
             # The pulse topic was deleted (the line went to General instead): forget it, so the
             # coordinator opens a new one.
@@ -43603,19 +43606,22 @@ class AgentChannel:
     def format_outgoing(self, text: str, *, chat_id: Any = None,
                         thread_id: Any = None, severity: Optional[str] = None,
                         project_key: Optional[str] = None, token: bool = False,
-                        decorate: bool = True) -> str:
+                        decorate: bool = True,
+                        max_chars: Optional[int] = None) -> str:
         """Escape everything except the alias banner, then clamp to Telegram's 4096 limit.
 
         Transport messages carry the fixed speaker/severity icons (#1098) unless the
         project switch is off; ``token=True`` and ``decorate=False`` leave the text alone
         (``send`` has already marked a model reply or decorated a transport message).
+        ``max_chars`` overrides ``limits.max_message_chars`` for this send (#1141).
         """
         if decorate and not token:
             text = self._decorate_transport_text(
                 text, chat_id=chat_id, thread_id=thread_id, severity=severity,
                 project_key=project_key)
         body = html.escape(text, quote=False)
-        limit = self.config.limits.max_message_chars
+        limit = (self.config.limits.max_message_chars
+                 if max_chars is None else int(max_chars))
         if len(body) > limit:
             body = body[: limit - 32].rstrip() + "\n… [message truncated]"
         return markdown_html(body)
@@ -43716,7 +43722,8 @@ class AgentChannel:
             if state["last"] < horizon:
                 del self._topic_paces[key]
 
-    def addressed_payload(self, text: str) -> Tuple[str, List[Dict[str, Any]]]:
+    def addressed_payload(self, text: str, *,
+                          max_chars: Optional[int] = None) -> Tuple[str, List[Dict[str, Any]]]:
         """Render *text* for the channel, with mention entities for any peer it addresses.
 
         Peer-facing messages need Telegram's own mention metadata or the peer's bot never
@@ -43728,7 +43735,8 @@ class AgentChannel:
         text is clamped from the tail *before* the handles are appended, so a clamped message
         never loses its addressing, and no entity is ever sent over characters that were cut.
         """
-        limit = self.config.limits.max_message_chars
+        limit = (self.config.limits.max_message_chars
+                 if max_chars is None else int(max_chars))
         rendered, entities = self._render_addressed(text)
         if utf16_length(rendered) <= limit:
             return rendered, entities
@@ -43775,7 +43783,8 @@ class AgentChannel:
                                    for entity in found]
 
     def split_outgoing(self, text: str, mark: bool = False,
-                       lead: Optional[str] = None) -> List[str]:
+                       lead: Optional[str] = None, *,
+                       max_chars: Optional[int] = None) -> List[str]:
         """Split *text* into at most ``limits.max_reply_parts`` messages that each fit.
 
         Ported from ductor's ``split_html_message``: cut at a paragraph break, else a line
@@ -43797,7 +43806,7 @@ class AgentChannel:
             lead = f"{MODEL_MARK} " if mark else ""
         max_parts = min(max(int(getattr(self.config.limits, "max_reply_parts", 1) or 1), 1),
                         MAX_SPLIT_PARTS)
-        if max_parts == 1 or self._fits(text):
+        if max_parts == 1 or self._fits(text, max_chars=max_chars):
             return [text]
         # One token per reply: it is what the receiver joins the parts on, so two replies by one
         # sender can never be joined into one mixed message (#29 review, #29 QA). It rides inside
@@ -43809,10 +43818,12 @@ class AgentChannel:
         rest = text
         while rest and len(pieces) < max_parts - 1:
             first = not pieces
-            if self._fits((tail_room + rest) if not first else rest + head_room):
+            if self._fits((tail_room + rest) if not first else rest + head_room,
+                          max_chars=max_chars):
                 break
             cut = self._split_point(rest, lambda p: self._fits(
-                (p + head_room) if first else (tail_room + p)))
+                (p + head_room) if first else (tail_room + p),
+                max_chars=max_chars))
             pieces.append(rest[:cut])
             rest = rest[cut:]
         if rest.strip():
@@ -43825,8 +43836,9 @@ class AgentChannel:
                   for index, piece in enumerate(pieces[1:], 2)]
         return parts
 
-    def _fits(self, text: str) -> bool:
-        limit = self.config.limits.max_message_chars
+    def _fits(self, text: str, *, max_chars: Optional[int] = None) -> bool:
+        limit = (self.config.limits.max_message_chars
+                 if max_chars is None else int(max_chars))
         banner = f"[{self.config.identity.alias}] "
         return (len(html.escape(text, quote=False)) <= limit
                 and utf16_length(banner + text) <= limit
@@ -44124,7 +44136,8 @@ class AgentChannel:
                    allow_when_frozen: bool = False, silent: bool = False,
                    notice: bool = False, address_peers: bool = True, token: bool = False,
                    reroute: bool = True, item_repo: Optional[str] = None,
-                   item_number: Any = None, severity: Optional[str] = None):
+                   item_number: Any = None, severity: Optional[str] = None,
+                   max_chars: Optional[int] = None, allow_split: bool = True):
         """Post to the home channel, paced, escaped, and split when it is too long.
 
         A split message goes out as consecutive parts under one hold of the send lock, so
@@ -44146,6 +44159,10 @@ class AgentChannel:
         ``token=True`` marks text from token space: a model's reply or brief, a peer's answer
         from the bus. Where :meth:`token_barred` says the place is transport-only (General,
         Swarm pulse), it is not posted, whatever route it took to get here.
+
+        ``max_chars`` overrides ``limits.max_message_chars`` for this send (the split budget
+        and clamping), and ``allow_split=False`` sends the text as one message without
+        splitting it (#1141; used by the pulse status line).
         """
         destination = self.config.identity.home_channel_id if chat_id is None else chat_id
         barred = self.token_barred(destination, thread_id) if token else None
@@ -44188,9 +44205,11 @@ class AgentChannel:
         self._watch_ci(text, destination, thread_id)
         topic = (destination, thread_id)
         async with self._send_lock_for(topic):
-            parts = self.split_outgoing(
-                strip_autolinks(str(text)),
-                mark=bool(token and self.config.limits.model_mark), lead=split_lead)
+            body = strip_autolinks(str(text))
+            parts = (self.split_outgoing(
+                body, mark=bool(token and self.config.limits.model_mark),
+                lead=split_lead, max_chars=max_chars)
+                if allow_split else [body])
             first = None
             self._gone_topics.discard(topic)
             for index, part in enumerate(parts):
@@ -44199,7 +44218,8 @@ class AgentChannel:
                     await self._send_rest_in_general(parts[index:], index, destination,
                                                      return_message_id, allow_when_frozen,
                                                      silent, notice=notice,
-                                                     address_peers=address_peers)
+                                                     address_peers=address_peers,
+                                                     max_chars=max_chars)
                     break
                 try:
                     result = await self._send_locked(
@@ -44210,6 +44230,7 @@ class AgentChannel:
                         allow_when_frozen, address_peers=address_peers and index == 0,
                         thread_id=thread_id,
                         silent=silent, notice=notice,
+                        max_chars=max_chars,
                     )
                 except TopicGone:
                     if self._drop_gone_topic_posts():
@@ -44229,7 +44250,7 @@ class AgentChannel:
                     result = await self._send_rest_in_general(
                         parts[index:], index, destination, return_message_id,
                         allow_when_frozen, silent, gone_from=thread_id, notice=notice,
-                        address_peers=address_peers)
+                        address_peers=address_peers, max_chars=max_chars)
                     if index == 0:
                         first = result
                     break
@@ -44251,7 +44272,8 @@ class AgentChannel:
                                     chat_id: Optional[int], return_message_id: bool,
                                     allow_when_frozen: bool, silent: bool,
                                     gone_from: Optional[int] = None,
-                                    notice: bool = False, address_peers: bool = True) -> Any:
+                                    notice: bool = False, address_peers: bool = True,
+                                    max_chars: Optional[int] = None) -> Any:
         """Post ``parts`` (from index ``start`` of a reply) in General; ``gone_from`` names
         the topic for the note on the first of them."""
         destination = self.config.identity.home_channel_id if chat_id is None else chat_id
@@ -44263,7 +44285,8 @@ class AgentChannel:
                     part, None, chat_id, None, return_message_id, allow_when_frozen,
                     address_peers=address_peers and start + offset == 0, thread_id=None,
                     silent=silent,
-                    note_for=gone_from if offset == 0 else None, notice=notice)
+                    note_for=gone_from if offset == 0 else None, notice=notice,
+                    max_chars=max_chars)
                 if offset == 0:
                     first = result
                 if result is _SEND_SUPPRESSED:
@@ -44279,14 +44302,16 @@ class AgentChannel:
                            return_message_id: bool = False,
                            allow_when_frozen: bool = False, *, address_peers: bool = True,
                            thread_id: Optional[int] = None, silent: bool = False,
-                           note_for: Optional[int] = None, notice: bool = False):
+                           note_for: Optional[int] = None, notice: bool = False,
+                           max_chars: Optional[int] = None):
         if self._frozen and not allow_when_frozen:
             logger.info("outbound automation suppressed while transport is frozen")
             return _SEND_SUPPRESSED if return_message_id else None
         self.last_sent_message_id = None
         destination = self.config.identity.home_channel_id if chat_id is None else chat_id
-        payload = self.format_outgoing(text, decorate=False)
-        rendered, entities = self.addressed_payload(text) if address_peers else (text, [])
+        payload = self.format_outgoing(text, decorate=False, max_chars=max_chars)
+        rendered, entities = (self.addressed_payload(text, max_chars=max_chars)
+                              if address_peers else (text, []))
         logger.info("outbound to chat %s: %r", destination, payload[:120])
         await self._pace((destination, thread_id))
         if self._frozen and not allow_when_frozen:
