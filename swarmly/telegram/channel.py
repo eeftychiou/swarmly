@@ -26809,7 +26809,11 @@ class AgentChannel:
                 await self._sync_card_inbox_link(open_card)
 
     async def _is_pull_request_ref(self, repo: str, number: int) -> bool:
-        """Whether *repo*#*number* is known to be a pull request rather than an issue (#1124)."""
+        """Whether *repo*#*number* is known to be a pull request rather than an issue (#1124).
+
+        Returns ``False`` when no local marker identifies it as a PR and GitHub metadata
+        is unreadable, matching the ``Approve #N`` message path.
+        """
         from swarmly.state import keys as K
         from swarmly.telegram import governance as gov
         repo_norm = K.norm(repo)
@@ -26826,8 +26830,9 @@ class AgentChannel:
                 continue
             for item in card.items or ():
                 parsed = inbox_links.parse_item(item)
-                if parsed is not None and int(parsed["number"]) == num:
-                    return parsed["kind"] == "pr"
+                if parsed is not None and int(parsed["number"]) == num \
+                        and parsed["kind"] == "pr":
+                    return True
         store = self._message_store()
         if store is not None:
             try:
@@ -26837,8 +26842,9 @@ class AgentChannel:
                         continue
                     for item in rec.get("items") or ():
                         parsed = inbox_links.parse_item(item)
-                        if parsed is not None and int(parsed["number"]) == num:
-                            return parsed["kind"] == "pr"
+                        if parsed is not None and int(parsed["number"]) == num \
+                                and parsed["kind"] == "pr":
+                            return True
             except Exception:                              # noqa: BLE001
                 pass
             try:

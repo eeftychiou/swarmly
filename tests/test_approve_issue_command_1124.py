@@ -74,9 +74,10 @@ class ApproveIssueCommandTests(HomeHandbackCase):
 
         async def go():
             await self._seed(home, succ, other, members, topic_members, numbers=(1055,))
+            home.config.is_member = lambda *_a, **_kw: True
             reply = await home._handle_approve(
                 self._event("/approve #1055", author_id=ADMIN_ID + 1))
-            self.assertEqual(reply, "")
+            self.assertIn("only the admin", reply)
             self.assertFalse(approvals_mod.is_approved(
                 home.state_link.store, REPO, 1055))
 

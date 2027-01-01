@@ -200,7 +200,7 @@ project with no eligible member is auto-paused. `/project order` sets that order
 
 ## Merge gate, review verdicts and approvals
 - Keywords: merge gate, merge, verdict, review, qa, security, approve, unapprove, admin request, tracking issue, inheritance, protected paths, approval, admin inbox
-- Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`, `/unapprove <ref>`
+- Commands: `/approve #N`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`, `/unapprove <ref>`
 - Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox). The
   full cards stay in their own topics (project home topic for new GitHub items, the PR's
   topic for protected-path approvals, the requesting topic for move cards, the source topic
@@ -222,7 +222,7 @@ or `QA: fail` (on its own line at the head); the security reviewer posts `Securi
 `Security: block` where required; each ends with `— <alias>` alone on the last line. The coordinator merges only when the gates
 pass at the real head and CI is green. A PR touching protected paths also needs the
 admin's approval of the exact head: tap Approve on the approval card once, or use the
-fallback `/approve owner/repo#N <head-sha>`; `/approve list` shows waiting cards and
+fallback `/approve owner/repo#N <head-sha>` (for an issue, `/approve #N` approves it without a head SHA); `/approve list` shows waiting cards and
 recorded approvals, and `/approve revoke owner/repo#N` removes an approval. One tap on
 Approve changes the card in place to "Approved. Takes effect in 15 seconds" with one Undo
 button: nothing is recorded, signed or woken while the window is open, and Undo returns the
