@@ -461,6 +461,11 @@ PULSE_TOPIC_RETRY_SECONDS = 3600.0
 #: snapshot when sizing how many pending cards fit in one status line.
 PULSE_WIRE_HEADROOM = 64
 PULSE_PENDING_RESERVE_CHARS = 2800
+#: #1141: Telegram's fixed one-message limit is what the pulse line is fitted to, never
+#: ``limits.max_message_chars`` (the reply-split setting, which hosts may raise or lower).
+PULSE_LINE_MAX_CHARS = control_mod.MAX_CHARS
+#: #1141: pending cards that need an admin action are listed before informational cards.
+_PENDING_ACTIONABLE_KINDS = ("approval", "quarantine_release", "release")
 
 #: How often the transport sweeps its own expired notices out of General (#64). A notice is
 #: deleted on the first tick after ``limits.ephemeral_notices_minutes``, so it lingers at
@@ -7214,8 +7219,7 @@ class AgentChannel:
 
     def _fit_pulse_to_message(self, pulse: Pulse) -> Pulse:
         """Hold *pulse*'s wire to one Telegram message, dropping oldest pending cards (#1060)."""
-        limit = int(getattr(getattr(self.config, "limits", None),
-                            "max_message_chars", 4096) or 4096)
+        limit = PULSE_LINE_MAX_CHARS
         safe = max(256, limit - PULSE_WIRE_HEADROOM)
         status = dict(pulse.status) if isinstance(pulse.status, dict) else None
 
@@ -7240,14 +7244,13 @@ class AgentChannel:
                 status["pending_approvals"] = rows
                 while rows and utf16_length(wire(status)) > safe:
                     rows.pop()
-            if utf16_length(wire(status)) > limit:
-                logger.warning("heartbeat: pulse is %d chars over max_message_chars=%s",
-                               utf16_length(wire(status)) - limit, limit)
+            over = utf16_length(wire(status)) - limit
+            if over > 0:
+                logger.warning("heartbeat: pulse is %d chars over the %d-char status limit",
+                               over, limit)
         if status is None:
             return pulse
-        return Pulse(alias=pulse.alias, at=pulse.at, rev=pulse.rev, role=pulse.role,
-                     term=pulse.term, busy_since=pulse.busy_since, frozen=pulse.frozen,
-                     status=status, held=pulse.held, released_at=pulse.released_at)
+        return dataclasses.replace(pulse, status=status)
 
     def _remember_desk_acks(self, status: Any) -> None:
         """Keep a desk's authenticated ``spool_acks`` map; ignore a malformed one (#701)."""
@@ -7642,12 +7645,15 @@ class AgentChannel:
                 "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
                 "summary": safe_title(str(getattr(tcard, "title", "") or getattr(tcard, "text", "") or getattr(tcard, "kind", ""))),
             })
-        out.sort(key=lambda row: (-float(row.get("posted_at") or 0.0),
+        def action_rank(row: Dict[str, Any]) -> int:
+            kind = str(row.get("kind") or "").strip().lower()
+            return 0 if kind in _PENDING_ACTIONABLE_KINDS else 1
+
+        out.sort(key=lambda row: (action_rank(row),
+                                  -float(row.get("posted_at") or 0.0),
                                   str(row.get("card_token") or "")))
         total = len(out)
-        limit = int(getattr(getattr(self.config, "limits", None),
-                            "max_message_chars", 4096) or 4096)
-        budget = max(256, limit - PULSE_PENDING_RESERVE_CHARS)
+        budget = max(256, PULSE_LINE_MAX_CHARS - PULSE_PENDING_RESERVE_CHARS)
         kept: List[Dict[str, Any]] = []
         used = 0
         for row in out:
@@ -11211,10 +11217,12 @@ class AgentChannel:
         if style.strip().lower() != "edit":
             edit = None                                # repost: a new line, the old one deleted
         if ref is not None and edit is not None:
+            edit_text = line
             try:
+                edit_text = Redactor.from_config(self.config).text(line)
                 with _api_kind("pulse"):
                     await self._paced_bot_call(
-                        edit, text=Redactor.from_config(self.config).text(line), chat_id=chat,
+                        edit, text=edit_text, chat_id=chat,
                         message_id=ref[2], parse_mode=None,
                         disable_web_page_preview=True)
                 return "edited"
@@ -11222,11 +11230,8 @@ class AgentChannel:
                 low = str(exc).lower()
                 if "not modified" in low:
                     return "edited"
-                too_long = ("message_too_long" in low or "message is too long" in low
-                            or "too long" in low
-                            or utf16_length(line) > int(getattr(
-                                self.config.limits, "max_message_chars", 4096)))
-                if too_long:
+                if ("too long" in low
+                        or utf16_length(edit_text) > PULSE_LINE_MAX_CHARS):
                     logger.warning("heartbeat: status message %s cannot be edited because "
                                    "it is too long (%s); posting anew", ref[2], exc)
                 else:
