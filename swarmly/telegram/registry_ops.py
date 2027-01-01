@@ -502,6 +502,20 @@ class RegistryOps:
                                     to="unlinked", by=by, link=link.id))
         return f"{link.id} {link.title or link.ref} unlinked"
 
+    def _designer(self, reason: str) -> str:
+        """The canonical designer alias from ``PHASE ... design — designer @<alias>``."""
+        from swarmly.telegram.bot_names import resolve_bot
+        raw = str(reason or "").strip()
+        if not raw:
+            return ""
+        raw = re.sub(r"^designer\s+", "", raw, flags=re.I).strip()
+        if not raw or any(ch.isspace() for ch in raw):
+            raise ValueError("PHASE design needs `designer @<alias>`")
+        known = resolve_bot(raw, store=self.store, config=self.config)
+        if not known.ok:
+            raise ValueError(known.reason or f"unknown designer {raw!r}")
+        return K.norm(known.alias)
+
     def _phase(self, topic: Topic, ref: str, phase: str, by: str, reason: str = "") -> str:
         if phase not in PHASES:
             raise ValueError(f"unknown phase {phase!r}; expected one of: "
@@ -509,11 +523,16 @@ class RegistryOps:
         link = self._work(topic, ref)
         self._require_link_approval(link)
         text = clean_reason(reason) if phase == "blocked" and str(reason or "").strip() else ""
+        designer = self._designer(reason) if phase == "design" else ""
         if link.phase == phase:
-            if text and link.blocked_on != text:
+            if phase == "blocked" and text and link.blocked_on != text:
                 link.blocked_on = text
                 link.updated_by, link.updated_at = by, self._stamp()
                 return f"{link.id} {phase} — {text}"
+            if phase == "design" and designer and link.designer != designer:
+                link.designer = designer
+                link.updated_by, link.updated_at = by, self._stamp()
+                return f"{link.id} {phase} — {designer}"
             return f"{link.id} already {phase}"
         stamp = self._stamp()
         topic.history.append(Change(at=stamp, field="phase", old=link.phase, to=phase, by=by,
@@ -524,6 +543,10 @@ class RegistryOps:
                 link.blocked_on = text
         else:
             link.blocked_on = None
+        if phase == "design":
+            link.designer = designer
+        else:
+            link.designer = ""
         if phase == "done" and link.status == "open":
             topic.history.append(Change(at=stamp, field="status", old="open", to="closed",
                                         by=by, link=link.id))

@@ -680,7 +680,7 @@ them in the registry and does not post them:
 LINK: <ref> [as work|reference|tracking] [in <topic id>] [— title]
 ASSIGN: @bot <ref|L1> as <role> [effort <level>] [in <topic id>]
 UNASSIGN: @bot <ref|L1> [as <role>] [in <topic id>]
-PHASE: <ref|L1> <phase> [in <topic id>] [— <reason>]   # reason only with blocked
+PHASE: <ref|L1> <phase> [in <topic id>] [— <reason>]   # reason: blocked or design designer
 UNLINK: <ref|L1> [in <topic id>]
 SUBJECT: <one short sentence>          # topic coordinator or admin: the topic's main subject
 ```
@@ -1199,13 +1199,23 @@ cross-role rules so every turn's prompt stays compact:
   holds a developer `ASSIGN` on a linked issue while its phase is `design` until the
   required cross-check findings are on the issue. Claude's design needs Antigravity's
   findings; Antigravity's needs Claude's; everyone else's needs both. The designer never
-  counts as its own checker. Findings authors come from the GitHub issue-comment author
-  matched through the merge gate's alias map (#1088); a signature or alias typed in the
-  comment text never counts. A missing or unmatched author (or unreadable issue or
-  comments) keeps the gate shut. The designer is the issue author matched through the same
-  map. Design proposals are not detected from comment text; the coordinator dispatches the
-  review through the existing review-request path. With the setting off, or a coordinator
-  that is not a Claude adapter, nothing changes — the design gate included.
+  counts as its own checker; when both are required, both must comment. The coordinator
+  records the designer explicitly on the phase line: `PHASE: #<n> design — designer
+  @<alias>`; a missing or unknown designer keeps the gate shut (the issue author is never
+  used). Findings count only when the GitHub comment author is one of the swarm's
+  configured GitHub logins (`github.login`/`github.logins`) **and** the comment's last
+  line is the standard `— <alias>` signature resolving through the merge gate's alias map
+  (#1088) to a required checker; an outsider or missing author, a bare signature from
+  nobody, or an unmatched alias does not count. Only comments created at or after the
+  link's `phase_at` count; a missing comment timestamp or unreadable issue fails closed.
+  The gate follows the **requesting coordinator** (state travels in a non-holder request's
+  payload), not the lease holder; a non-Claude holder must not gate a non-Claude
+  coordinator, and a Claude holder must not skip a Claude coordinator. A `PHASE` move out
+  of `design` is the coordinator's explicit override and opens the gate. GitHub is read
+  before the topic lock. Design proposals are not detected from comment text; the
+  coordinator dispatches the review through the existing review-request path. With the
+  setting off, or a coordinator that is not a Claude adapter, nothing changes — the
+  design gate included.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
   line — not an import, collection, or fixture error) plus `Verified:` (exact commands using
@@ -1226,8 +1236,9 @@ cross-role rules so every turn's prompt stays compact:
     (all roles when `as` is omitted); home coordinator only across topics (#1138).
   - `PHASE: <ref|L1> <phase> [in <topic id>]` — update item phase (`research`, `design`,
     `development`, `review`, `qa`, `done`, `blocked`). With `blocked`, an optional `— <reason>`
-    is recorded on the work item as `blocked_on`; `in <topic id>` targets a work topic from home
-    or stops its build (#1138).
+    is recorded on the work item as `blocked_on`; with `design`, `— designer @<alias>` records
+    the designer for the design-review gate (#1083); `in <topic id>` targets a work topic from
+    home or stops its build (#1138).
   - `UNLINK: <ref|L1> [in <topic id>]` — remove a link from the target topic (home coordinator
     across topics or the topic itself) and end any build record for it (#1138).
   - `SUBJECT: <one short sentence>` — the topic coordinator (or the admin) sets the topic's
