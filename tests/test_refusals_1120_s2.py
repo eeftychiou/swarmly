@@ -28,7 +28,9 @@ from tests.test_refused_handoff_1057 import RefusedHandoffCase
 
 
 class PrLinkParentRoleTests(PrPlacementCase):
-    def test_pr_referencing_issue_linked_only_as_reference_is_not_placed(self):
+    def test_pr_referencing_issue_linked_as_reference_is_in_scope_and_placed(self):
+        # #1132 rule 2: a reference link is still an item already in the topic, so a
+        # swarm PR referencing it is in scope and placed here without asking home.
         self.channels_for()
 
         async def go():
@@ -55,11 +57,15 @@ class PrLinkParentRoleTests(PrPlacementCase):
                 f"LINK: {PR_URL} as work\nPHASE: {PR_URL} review",
                 thread_id=TOPIC, message_id=960)
             posted = "\n".join(self.sent_texts("Codex"))
-            self.assertIn("not placed", posted)
-            self.assertEqual(self.topic_links(store, TOPIC, PR_URL), [],
-                             "the PR was linked although its parent is a reference link")
-            self.assertIsInstance(store.read(K.waiting(REPO, PR)), dict)
-            self.assertIsInstance(store.read(K.route(REPO, PR)), dict)
+            self.assertNotIn("not placed", posted)
+            self.assertNotIn("refused", posted.lower())
+            links = [lk for lk in self.topic_links(store, TOPIC, PR_URL)
+                     if str(lk.get("role") or "") == "work"]
+            self.assertEqual(len(links), 1,
+                             f"the PR was not linked: {posted}\n{links}")
+            self.assertEqual(str(links[0].get("phase") or ""), "review")
+            self.assertIsNone(store.read(K.waiting(REPO, PR)))
+            self.assertIsNone(store.read(K.route(REPO, PR)))
 
         run(go())
 

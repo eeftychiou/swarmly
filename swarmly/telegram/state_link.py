@@ -1243,6 +1243,19 @@ class StateLink:
         swarm = self._swarm_config_logins()
         if not swarm:
             return []
+        from swarmly.state.links import LinkLine as _LinkLine, parse_ref as _parse_ref
+        linked_keys: Set[Tuple[str, int]] = set()
+        for line in lines or ():
+            if not isinstance(line, _LinkLine) \
+                    or str(line.role or "").lower() not in ("work", "tracking"):
+                continue
+            parsed_item = _parse_ref(str(line.ref or "").strip(),
+                                     repo=default_repo or None)
+            if parsed_item is None or parsed_item.provider != "github":
+                continue
+            found = approvals_mod.parse_github_item(parsed_item.ref)
+            if found is not None:
+                linked_keys.add((str(found[0]).lower(), int(found[1])))
         requests: List[Dict[str, Any]] = []
         pairs: List[Tuple[str, int]] = []
         for repo, number in items:
@@ -1258,7 +1271,8 @@ class StateLink:
                 continue
             anchor = approvals_mod.binds_in_topic_scope(
                 store, topic, repo, number, body=meta.get("body") or "",
-                author=author, swarm_logins=swarm, default_repo=repo)
+                author=author, swarm_logins=swarm, default_repo=repo,
+                linked=(str(repo).lower(), int(number)) in linked_keys)
             if anchor is not None:
                 pairs.append((repo, number))
                 requests.append({

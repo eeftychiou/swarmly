@@ -201,6 +201,7 @@ class RegistryOps:
         stamp = self._stamp()
         if existing is not None:
             if existing.role != line.role:
+                old_role = existing.role
                 topic.history.append(Change(at=stamp, field="status", old=existing.role,
                                             to=line.role, by=by, link=existing.id))
                 existing.role = line.role
@@ -208,13 +209,19 @@ class RegistryOps:
                     existing.status = existing.status or "open"
                     existing.phase = existing.phase or DEFAULT_PHASE
                     existing.phase_at = existing.phase_at or stamp
-                    # A work link carries role assignments in ``assignees`` (#1120).
+                    # A work link carries role assignments in ``assignees`` (#1120);
+                    # tracking/reference reviewers move there instead of being dropped.
                     existing.assignees.extend(existing.reviewers)
                     existing.reviewers = []
                 else:
                     existing.status = existing.phase = existing.phase_at = None
-                    existing.reviewers = [a for a in existing.assignees
-                                          if a.role == "reviewer"]
+                    # #1132: a non-work link keeps its reviewers across tracking<->reference
+                    # switches; a reviewer on a work link moves from assignees to reviewers.
+                    moved = [a for a in existing.assignees if a.role == "reviewer"]
+                    kept = list(existing.reviewers)
+                    if old_role == "work":
+                        kept.extend(moved)
+                    existing.reviewers = kept
                     existing.assignees = []
                 existing.updated_by, existing.updated_at = by, stamp
             if line.title:

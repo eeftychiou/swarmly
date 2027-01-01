@@ -464,7 +464,9 @@ class ReviewFixTests(PrPlacementCase):
 
         run(go())
 
-    def test_swarm_issue_does_not_inherit_placement_from_its_text(self):
+    def test_in_scope_swarm_issue_is_placed_and_starts_without_home(self):
+        # #1132 rules 2-3 supersede #1095's old no-placement check for an in-scope swarm
+        # issue already linked in an approved topic: it starts without asking home.
         self.channels_for()
         issue2 = 1300
         issue2_url = f"https://github.com/{REPO}/issues/{issue2}"
@@ -483,10 +485,13 @@ class ReviewFixTests(PrPlacementCase):
                 author="efty-swarm-bot", body=f"Part of #{ISSUE}",
                 number=issue2, is_pr=False))
             started = await self.dev_start(issue2, thread_id=TOPIC)
-            self.assertFalse(started, "a swarm issue inherited its parent's placement")
-            self.assertTrue(any("not placed" in text
-                                for text in self.sent_texts("Antigravity")),
-                            self.sent_texts("Antigravity"))
+            self.assertTrue(started,
+                            f"the in-scope swarm issue did not start: "
+                            f"{self.sent_texts('Antigravity')}")
+            self.assertFalse(any("not placed" in text
+                                 for text in self.sent_texts("Antigravity")),
+                             self.sent_texts("Antigravity"))
+            self.assertIsNotNone(store.read(K.build(REPO, issue2)))
 
         run(go())
 
