@@ -2453,6 +2453,169 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
             await self.watcher(tmp, client, ch).poll_once()
         client.close_issue.assert_not_called()
 
+    async def test_the_1119_repro_body_stays_open_with_593_merged(self):
+        """#1119 S1: an unticked line without a slice, and a mention in prose, block the close."""
+        body = (
+            "## Plan\n"
+            "- [ ] R1: reviews\n"
+            "- [ ] R2: docs fix for the notes from #593\n"
+            "- [ ] S1: build (issue TBD)\n")
+        items = {593: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+        self.assertEqual(outcome.turns_queued, 0)
+
+    async def test_all_numbered_slices_merged_with_no_other_unticked_line_closes(self):
+        """#1119 S1: leading and trailing-paren slice refs still close when all have landed.
+
+        A ticked line that names no issue is done, so it does not block the close.
+        """
+        body = ("- [x] R1: reviews\n"
+                "- [ ] #65 first slice\n"
+                "- [ ] S2: second slice (#68)\n")
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+
+    async def test_all_numbered_slices_merged_plus_an_unticked_line_without_a_number_stays_open(self):
+        """#1119 S1: one unticked checklist line that names no slice blocks the close."""
+        body = "- [ ] #65 first slice\n- [ ] S2: build (issue TBD)\n"
+        items = {65: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+
+    async def test_a_split_listing_keeps_an_open_slice_after_the_oxford_comma(self):
+        """#1126 review blocker 1: "split into #65, #68, and #69" counts all three slices."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED"), 69: ("issue", "OPEN")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body="Split into #65, #68, and #69.\n")
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+
+    async def test_a_checklist_leading_list_keeps_an_open_slice_after_the_oxford_comma(self):
+        """#1126 review blocker 1: a leading ref list keeps every separated ref."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED"), 69: ("issue", "OPEN")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body="- [ ] #65, #68, and #69\n")
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_not_called()
+
+    async def test_the_1119_plan_line_states_its_slice_and_closes_when_it_lands(self):
+        """#1126 review blocker 2: the swarm's own plan-line format names its slices."""
+        body = ("## Plan\n"
+                "- [ ] S1: fix close rule + tests (#1122, PR #1126 @492e184) — developer "
+                "Reasonix; review Claude subagent; QA Antigravity\n")
+        items = {1122: ("issue", "CLOSED"), 1126: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+
+    async def test_an_unticked_moved_line_without_its_own_number_does_not_block(self):
+        """#1126 review should-fix 1: a line moved to another issue still names its slice."""
+        body = "- [ ] #65 done\n- [ ] S3: polish — moved to #639 (own issue)\n"
+        items = {65: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items, body=body)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+
+    async def test_the_auto_closed_prune_keeps_the_newest_entries(self):
+        """#1126 review nit: auto_closed_parents is bounded and keeps the new entry."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
+        with TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "s.json"
+            prior = {f"example-org/other#{n}": f"{n}|" for n in range(500)}
+            NotificationState(auto_closed_parents=prior).save(state_path)
+            client = self.client(["OPEN"], items)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(state_path)
+        self.assertIn("example-org/webapp#34", state.auto_closed_parents)
+        self.assertEqual(len(state.auto_closed_parents), 250)
+        self.assertNotIn("example-org/other#0", state.auto_closed_parents)
+
+    async def test_a_reopened_parent_is_not_closed_again_and_its_owed_rows_stay_open(self):
+        """#1119 S1 item 3: after the transport closes a parent and it is reopened, the same
+        landed slices must not close it again -- so the owed rows on the parent stay open."""
+        from swarmly.telegram.channel import OWED_GITHUB_RECHECK_SECONDS
+        from tests.test_owed_github_settle import NOW as OWED_NOW, channel_with, progress
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
+        row = progress("#34")
+        owed_channel, store = channel_with([row], {}, repos=("example-org/webapp",))
+        states = owed_channel.owed_item_reader.states
+        states["#34"] = "open"
+        gh = {"state": "OPEN"}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items)
+            client.issues_with_label.side_effect = (
+                lambda repo, label: [_tracking(state=gh["state"], body=self.BODY)])
+
+            def close_issue(repo, number, comment=""):
+                gh["state"] = "CLOSED"
+                states["#34"] = "closed"
+                return True
+
+            client.close_issue.side_effect = close_issue
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            self.assertEqual(client.close_issue.call_count, 1)
+            # GitHub reads the parent closed, so its owed row closes.
+            await owed_channel.owed_settle_from_github(now=OWED_NOW)
+            self.assertEqual([r.id for r in store.open_rows(now=OWED_NOW)], [])
+            # The admin reopens the parent: its owed row is owed again (#622).
+            gh["state"] = "OPEN"
+            states["#34"] = "open"
+            reopened_at = OWED_NOW + 2 * OWED_GITHUB_RECHECK_SECONDS
+            await owed_channel.owed_settle_from_github(now=reopened_at)
+            self.assertEqual([r.id for r in store.open_rows(now=reopened_at)], [row.id])
+            # The watcher sees the reopened parent over two fresh polls: it must not close it
+            # again for the same landed slices (the first poll still carries the report key
+            # that the reopen clears).
+            await self.watcher(tmp, client, ch).poll_once()
+            await self.watcher(tmp, client, ch).poll_once()
+            self.assertEqual(client.close_issue.call_count, 1)
+            later = reopened_at + 2 * OWED_GITHUB_RECHECK_SECONDS
+            await owed_channel.owed_settle_from_github(now=later)
+            self.assertEqual([r.id for r in store.open_rows(now=later)], [row.id])
+
+    async def test_a_reopened_parent_closes_again_when_a_new_slice_lands(self):
+        """#1119 S1 item 3 says "the same landed items": a new landed slice is not suppressed."""
+        items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED"), 71: ("pr", "MERGED")}
+        gh = {"state": "OPEN", "body": "- [ ] #65\n- [ ] #68\n"}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items)
+            client.issues_with_label.side_effect = (
+                lambda repo, label: [_tracking(state=gh["state"], body=gh["body"])])
+
+            def close_issue(repo, number, comment=""):
+                gh["state"] = "CLOSED"
+                return True
+
+            client.close_issue.side_effect = close_issue
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            self.assertEqual(client.close_issue.call_count, 1)
+            gh["state"] = "OPEN"
+            gh["body"] = "- [ ] #65\n- [ ] #68\n- [ ] #71\n"
+            await self.watcher(tmp, client, ch).poll_once()
+            await self.watcher(tmp, client, ch).poll_once()
+            self.assertEqual(client.close_issue.call_count, 2)
+        self.assertIn("#71", client.close_issue.call_args.args[2])
+
     async def test_a_prose_body_that_merely_mentions_issues_does_not_close(self):
         """#227 review blocker: #189's own shape.
 
@@ -2595,6 +2758,48 @@ class TestTrackingItemRefs(unittest.TestCase):
 
     def test_the_tracking_issue_itself_is_never_an_item(self):
         self.assertEqual(tracking_item_refs("- [ ] #69\n- [ ] #68\n", own=69), [68])
+
+    def test_a_number_in_a_sentence_is_a_mention_not_a_slice(self):
+        body = ("## Plan\n- [ ] R2: docs fix for the notes from #593\n"
+                "- [ ] R3: docs fix (notes from #593)\n")
+        self.assertEqual(listed_item_refs(body, own=618), ([], False))
+
+    def test_a_trailing_parenthesised_ref_stands_for_its_item(self):
+        body = "## Plan\n- [ ] R2: docs fix from #593\n- [ ] S1: build (#600)\n"
+        self.assertEqual(listed_item_refs(body, own=618), ([600], True))
+
+    def test_a_ref_after_the_item_label_stands_for_its_item(self):
+        self.assertEqual(listed_item_refs("- [ ] S1: #600 build\n", own=618), ([600], True))
+
+    def test_a_mention_after_a_listed_line_is_not_a_slice(self):
+        body = "Split into #65, #68 and a follow-up of #593.\n"
+        self.assertEqual(listed_item_refs(body, own=34), ([65, 68], True))
+
+    def test_listing_and_leading_refs_keep_oxford_comma_and_annotations(self):
+        self.assertEqual(listed_item_refs("split into #65, #68, and #69", own=34),
+                         ([65, 68, 69], True))
+        self.assertEqual(listed_item_refs("split into #65 (docs) and #68 (tests)", own=34),
+                         ([65, 68], True))
+        self.assertEqual(listed_item_refs("Slices: #65 docs, #68 tests", own=34),
+                         ([65, 68], True))
+        self.assertEqual(listed_item_refs("- [ ] #65, #68, and #69", own=34),
+                         ([65, 68, 69], True))
+        self.assertEqual(listed_item_refs("split into #65 docs (a, b) and #68", own=34),
+                         ([65, 68], True))
+        self.assertEqual(listed_item_refs("- [ ] #65 (docs) #68", own=34),
+                         ([65, 68], True))
+
+    def test_the_1119_plan_line_shapes_stand_for_their_slices(self):
+        body = ("- [ ] S1: fix close rule + tests (#1122, PR #1126 @492e184) — developer "
+                "Reasonix; review Claude subagent; QA Antigravity\n"
+                "- [ ] S1: build (#1122, PR #1126)\n"
+                "- [ ] Slice 1 — fence …: #942 — dev …\n"
+                "- [ ] **Slice 1, #900 (…)**\n")
+        self.assertEqual(listed_item_refs(body, own=1119), ([1122, 1126, 942, 900], True))
+
+    def test_a_moved_line_without_a_leading_number_still_states_its_slice(self):
+        body = "- [ ] S3: polish — moved to #639 (own issue)\n"
+        self.assertEqual(listed_item_refs(body, own=34), ([], True))
 
     def test_a_moved_item_stops_counting_in_both_readings(self):
         body = "- [ ] #65\n- [ ] #68 — moved to #69 (own issue)\n"

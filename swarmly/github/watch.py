@@ -99,14 +99,34 @@ def _utc(now: Optional[float] = None) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-#: A task-list line in a tracking issue body: ``- [ ] #65`` / ``- [x] #68``.
-_CHECKBOX_LINE = re.compile(r"^\s*[-*]\s*\[[ xX]\]\s*(.*)$", re.M)
+#: A task-list line in a tracking issue body: ``- [ ] #65`` / ``- [x] #68``. Group 1 is the
+#: mark (blank = unticked), group 2 the item text.
+_CHECKBOX_LINE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.*)$", re.M)
 #: "no close details supplied": _item_states reads them for a closed parent (#910 item 4).
 _NO_CLOSE = object()
 _ISSUE_REF = re.compile(r"#(\d+)")
 #: An item marked moved to its own issue (#910): ``moved to #639 (own issue)``. It is no
 #: longer this parent's slice, so it stops counting in both readings of the item list.
 _MOVED_ITEM = re.compile(r"\bmoved\s+to\s+(?:its\s+own\s+issue\s+)?#(\d+)\b", re.I)
+#: A reference token in a listing or a reference parenthesis (#1119): ``#65`` or
+#: ``PR #1126``. Every ref in a list may carry the prefix.
+_REF_TOKEN = re.compile(
+    r"(?:(?:issue|pr|pull\s+request|slice|work)\s*)?#(\d+)\b", re.I)
+#: One separator between slice refs in a list: comma, semicolon, slash, ``&``, ``+``, or
+#: ``and`` (``, and`` is two separators applied in sequence).
+_LIST_SEP_TOKEN = re.compile(r"[,;/&+]|\band\b", re.I)
+_EMPHASIS = re.compile(r"[*_~`]+")
+#: Label forms before a slice ref: ``S1: #A``, ``**S1**: #A``, ``Slice 1 — fence …: #A``.
+_LABEL_PREFIX = re.compile(
+    r"^\s*(?:\*\*|__)?(?:[A-Za-z][\w.-]*(?:\s+[\w-]+)?)[^:\n#]{0,80}?"
+    r"(?:\*\*|__)?\s*:\s*(?:\*\*|__)?", re.I)
+#: The compact slice label: ``Slice 1, #900`` / ``Slice 1 — #900``.
+_LABEL_SLICE_PREFIX = re.compile(
+    r"^\s*(?:\*\*|__)?(?:slice|step)\s+[\w-]+\s*[,:—–-]+\s*(?:\*\*|__)?", re.I)
+#: A reference parenthesis: its leading refs are slices (#1119) — ``(#A)``,
+#: ``(issue #A)``, ``(#A, PR #B @sha)``. Prose in parentheses ("notes from #A") has no
+#: leading ref and names no slice.
+_PAREN_GROUP = re.compile(r"\(([^()]*)\)")
 
 
 def moved_item_refs(body: str, own: int) -> List[int]:
@@ -152,6 +172,196 @@ def _active_refs(chunk: str, own: int) -> List[int]:
     return refs
 
 
+def _matching_paren(text: str, start: int) -> Optional[int]:
+    """The index of the ``)`` closing the ``(`` at *start*, or None when unclosed."""
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _next_separator(text: str, pos: int) -> Optional[Tuple[int, int]]:
+    """The next list separator at or after *pos*, skipping parenthetical annotations.
+
+    Returns ``(start, end)`` of the separator, or None. Parentheses are skipped whole so a
+    comma or the word "and" inside an annotation does not split the ref list.
+    """
+    index = pos
+    while index < len(text):
+        if text[index] == "(":
+            close = _matching_paren(text, index)
+            if close is None:
+                return None
+            index = close + 1
+            continue
+        match = _LIST_SEP_TOKEN.match(text, index)
+        if match:
+            return match.start(), match.end()
+        index += 1
+    return None
+
+
+def _skip_separators(text: str, pos: int) -> Optional[int]:
+    """Skip whitespace and one or more list separators (``, and`` counts as two)."""
+    seen = False
+    index = pos
+    while index < len(text):
+        while index < len(text) and text[index].isspace():
+            index += 1
+        match = _LIST_SEP_TOKEN.match(text, index)
+        if not match:
+            break
+        index = match.end()
+        seen = True
+    return index if seen else None
+
+
+def _skip_annotations(text: str, pos: int) -> int:
+    """Skip whitespace, emphasis and balanced parenthetical annotations from *pos*."""
+    index = pos
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        emphasis = _EMPHASIS.match(text, index)
+        if emphasis:
+            index = emphasis.end()
+            continue
+        if text[index] == "(":
+            close = _matching_paren(text, index)
+            if close is None:
+                break
+            index = close + 1
+            continue
+        break
+    return index
+
+
+def _leading_refs(text: str, own: int) -> List[Tuple[int, int]]:
+    """``(position, number)`` for a leading reference list (#1119).
+
+    Reads refs separated by ``,``, ``;``, ``/``, ``&``, ``+`` or ``and`` (``, and`` allowed),
+    with annotations between them (``#65 (docs) and #68 (tests)``, ``#65 docs, #68 tests``),
+    and stops at the first text that is not a separator or a ref -- so a sentence after the
+    refs ("#65 — follow-up of #593") keeps its mention out of the slices.
+    """
+    own = int(own)
+    found: List[Tuple[int, int]] = []
+
+    def add(pos: int, number: int) -> None:
+        if number != own and number not in [n for _, n in found]:
+            found.append((pos, number))
+
+    pos = _skip_annotations(text, 0)
+    match = _REF_TOKEN.match(text, pos)
+    if not match:
+        return found
+    while True:
+        add(match.start(), int(match.group(1)))
+        pos = _skip_annotations(text, match.end())
+        nxt: Optional[int] = None
+        if _REF_TOKEN.match(text, pos):
+            nxt = pos                           # bare space-separated refs: "#65 #68"
+        else:
+            separator = _next_separator(text, pos)
+            if separator is not None:
+                after = _skip_separators(text, separator[0])
+                if after is not None:
+                    after = _skip_annotations(text, after)
+                    if _REF_TOKEN.match(text, after):
+                        nxt = after
+        if nxt is None:
+            break
+        match = _REF_TOKEN.match(text, nxt)
+        if not match:
+            break
+    return found
+
+
+def _slice_ref_positions(content: str, own: int) -> List[Tuple[int, int]]:
+    """``(position, number)`` for the refs a checklist line states as its slice (#1119).
+
+    A number stands for the item when it leads the item text (``#A title``, ``#A, #B``),
+    follows the item label (``S1: #A title``, ``Slice 1 — …: #A``), or opens a reference
+    parenthesis anywhere after it (``S1: title (#A, PR #B @sha) — notes``). A number inside
+    a sentence ("notes from #A") is a mention and names no slice.
+    """
+    own = int(own)
+    found: List[Tuple[int, int]] = []
+
+    def add(pos: int, number: int) -> None:
+        if number != own and number not in [n for _, n in found]:
+            found.append((pos, number))
+
+    # Leading refs.
+    for pos, number in _leading_refs(content, own):
+        add(pos, number)
+    # Refs right after an item label: "S1: #A title", "Slice 1 — fence …: #A".
+    for prefix in (_LABEL_PREFIX, _LABEL_SLICE_PREFIX):
+        match = prefix.match(content)
+        if not match:
+            continue
+        rest = content[match.end():]
+        if not _REF_TOKEN.match(rest, _skip_annotations(rest, 0)):
+            continue
+        base = match.end()
+        for pos, number in _leading_refs(rest, own):
+            add(base + pos, number)
+    # Reference parentheses anywhere on the line: "(#A, PR #B @sha)".
+    for group in _PAREN_GROUP.finditer(content):
+        base = group.start(1)
+        for pos, number in _leading_refs(group.group(1), own):
+            add(base + pos, number)
+    return found
+
+
+def _line_slice_refs(content: str, own: int) -> Tuple[List[int], List[int]]:
+    """``(active, stated)`` slice refs on one checklist line, moved items excluded.
+
+    ``stated`` still names the slice before moved-away items are dropped, so a moved-only
+    line still counts as one that states its slice (#910, #1119) -- including a line whose
+    only slice is ``moved to #N``.
+    """
+    positions = _slice_ref_positions(content, own)
+    active = list(positions)
+    moved = list(_MOVED_ITEM.finditer(content))
+    for moved_item in moved:
+        destination = int(moved_item.group(1))
+        active = [(pos, number) for pos, number in active if number != destination]
+        before = [pair for pair in active if pair[0] < moved_item.start()]
+        if before:
+            active.remove(before[-1])
+    stated = [number for _, number in positions]
+    if not stated and moved:
+        stated = [int(item.group(1)) for item in moved]
+    return [number for _, number in active], stated
+
+
+def unticked_unlisted_lines(body: str, own: int) -> List[str]:
+    """Unticked checklist lines that name no slice as their item (#1119).
+
+    Such a line is work the body still states as open, but GitHub knows no slice number to
+    check for it, so a parent with one stays open. A line marked ``moved to #N`` names its
+    slice (#910) and does not block.
+    """
+    lines: List[str] = []
+    for mark, content in _CHECKBOX_LINE.findall(body or ""):
+        if mark.strip():
+            continue
+        _active, stated = _line_slice_refs(content, int(own))
+        if stated:
+            continue
+        text = content.strip() or "(empty item)"
+        if text not in lines:
+            lines.append(text)
+    return lines
+
+
 def tracking_item_refs(body: str, own: int) -> List[int]:
     """The issues and PRs a tracking issue lists as its items (issue #65).
 
@@ -165,7 +375,7 @@ def tracking_item_refs(body: str, own: int) -> List[int]:
     it"); :func:`listed_item_refs` is the narrow one that closing needs.
     """
     text = body or ""
-    boxes = _CHECKBOX_LINE.findall(text)
+    boxes = [content for _mark, content in _CHECKBOX_LINE.findall(text)]
     chunks = boxes if boxes else text.splitlines()
     refs: List[int] = []
     for chunk in chunks:
@@ -194,31 +404,38 @@ def listed_item_refs(body: str, own: int) -> Tuple[List[int], bool]:
     (``split into #a, #b``, ``slices: #a``). A body that only mentions numbers in prose lists
     nothing — closing on that reading is how #189 would have closed with #228 and #226 still
     open, which is the failure #227 exists to prevent, inverted.
+
+    On a checklist line a number is a slice only where it stands for the item (``#A title``
+    or ``S1: title (#A)``); a number in a sentence ("notes from #A") is a mention (#1119).
+    Unticked lines with no slice are reported by :func:`unticked_unlisted_lines`, which the
+    close also refuses on.
     """
     text = body or ""
     own = int(own)
 
-    def refs_in(chunk: str) -> List[int]:
-        found: List[int] = []
-        for match in _ISSUE_REF.finditer(chunk):
-            number = int(match.group(1))
-            if number != own and number not in found:
-                found.append(number)
-        return found
-
     boxes = _CHECKBOX_LINE.findall(text)
     if boxes:
-        listed = any(refs_in(chunk) for chunk in boxes)
+        listed = False
         refs: List[int] = []
-        for chunk in boxes:
-            refs.extend(number for number in _active_refs(chunk, own)
-                        if number not in refs)
+        for _mark, chunk in boxes:
+            active, stated = _line_slice_refs(chunk, own)
+            if stated:
+                listed = True
+            for number in active:
+                if number not in refs:
+                    refs.append(number)
         return refs, listed
     lines = [line for line in text.splitlines() if _LISTED_LINE.match(line)]
-    listed = any(refs_in(line) for line in lines)
+    listed = False
     refs = []
     for line in lines:
-        refs.extend(number for number in _active_refs(line, own) if number not in refs)
+        match = _LISTED_LINE.match(line)
+        active, stated = _line_slice_refs(line[match.end():] if match else line, own)
+        if stated:
+            listed = True
+        for number in active:
+            if number not in refs:
+                refs.append(number)
     return refs, listed
 
 
@@ -278,6 +495,10 @@ class NotificationState:
     #: `issues: write`) must not re-post the same comment on every poll: the note goes once,
     #: the close is retried silently.
     parent_notes: Dict[str, str] = field(default_factory=dict)
+    #: "repo#number" -> the landed slice signature of a parent the transport closed itself
+    #: (#1119). Kept after the parent is reopened: the transport must not close it again for
+    #: the same landed slices, so its owed rows stay open.
+    auto_closed_parents: Dict[str, str] = field(default_factory=dict)
     #: #827 / #531: per-project monitoring baseline marker (presence = baseline taken), the
     #: item tokens already seen, events waiting for the next allowed turn, and the timestamps
     #: of monitoring turns in the last hour for the cap.
@@ -419,6 +640,7 @@ class NotificationState:
                        blocked_closes=blocked_closes, blocked_reported=blocked_reported,
                        deliberate_closes=deliberate_closes,
                        parent_notes=parent_notes,
+                       auto_closed_parents=_string_map("auto_closed_parents"),
                        monitor_baseline=monitor_baseline, monitor_seen=monitor_seen,
                        monitor_pending=monitor_pending, monitor_turns=monitor_turns,
                        comment_cursors=_string_map("comment_cursors"),
@@ -446,6 +668,7 @@ class NotificationState:
                 "blocked_reported": self.blocked_reported,
                 "deliberate_closes": self.deliberate_closes,
                 "parent_notes": self.parent_notes,
+                "auto_closed_parents": self.auto_closed_parents,
                 "monitor_baseline": self.monitor_baseline,
                 "monitor_seen": self.monitor_seen,
                 "monitor_pending": self.monitor_pending,
@@ -914,6 +1137,13 @@ class GitHubWatcher:
             logger.debug("parent %s#%s states no slices (a mention is not a listing); left open",
                          repo, number)
             return False
+        unlisted = unticked_unlisted_lines(body, number)
+        if unlisted:
+            # #1119: an unticked line without a slice is still open work GitHub cannot check
+            # by number, so it blocks the close.
+            logger.debug("parent %s#%s stays open: unticked line(s) name no slice: %s",
+                         repo, number, "; ".join(unlisted))
+            return False
         moved = moved_item_refs(body, number)
         states = await self._item_states(repo, issue, refs) if refs else []
         if refs and not states:
@@ -935,6 +1165,14 @@ class GitHubWatcher:
             detail = f"{moved_parts} moved elsewhere"
         else:
             landed = detail = "no remaining slices"
+        landing_key = ",".join(str(item) for item, _why in sorted(states)) \
+            + "|" + ",".join(str(item) for item in sorted(moved))
+        if self.state.auto_closed_parents.get(key) == landing_key:
+            # #1119 item 3: the transport closed this parent for these same landed slices and
+            # it was reopened since; the admin's or coordinator's reopen stands.
+            logger.debug("parent %s#%s stays open: reopened after landing the same slices (%s)",
+                         repo, number, landed)
+            return False
         # The note says "this landing was already announced", and it carries **which** landing
         # (#238): a note from an earlier poll whose slices have moved on must not silence the
         # close that finally works. Before this it was a bare timestamp, so the reason for a
@@ -955,6 +1193,10 @@ class GitHubWatcher:
             return False
         issue.state = "CLOSED"
         self.state.parent_notes.pop(key, None)
+        self.state.auto_closed_parents[key] = landing_key
+        if len(self.state.auto_closed_parents) > 500:
+            for old_key in list(self.state.auto_closed_parents)[:-250]:
+                self.state.auto_closed_parents.pop(old_key, None)
         logger.info("parent %s#%s closed: every listed item landed (%s)", repo, number, landed)
         return True
 

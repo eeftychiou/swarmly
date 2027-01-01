@@ -82,6 +82,17 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    close keeps the round-report flow. A `phase -> done` decision already recorded for the
    linked issue stops a later wake from asking to reopen it.
 
+   Any unticked checklist line that names no slice blocks a parent from closing itself
+   (#1119), including boxes under a `## Acceptance` heading, so coordinators tick completed
+   checklist lines. A number is a slice only when it stands for the item: leading
+   (`- [ ] #A title`, including lists like `#A, #B, and #C`), after a label
+   (`- [ ] S1: #A title`, `Slice 1 — …: #A`), or in a reference parenthesis anywhere on the
+   line (`- [ ] S1: title (#A, PR #B @sha) — notes`). A number inside a sentence ("notes from
+   #A") is only a mention; `split into`/`slices:` lines keep every listed ref except mentions
+   after the list. A moved item (`- [ ] S3: polish — moved to #639 (own issue)`) still names
+   its slice and does not block. A parent the transport closed itself and that was reopened
+   is not closed again for the same landed slices, and its owed rows stay open.
+
 ### Topic-to-project binding
 
 Instead of binding an entire agent process to a single checkout, project records in the state store (`project/<key>`) bind Telegram forum topics (by numeric topic ID) to specific GitHub repositories and working folders.
