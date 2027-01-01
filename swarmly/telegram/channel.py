@@ -18700,29 +18700,9 @@ class AgentChannel:
                             f"❌ Unapproved: {names}", chat_id=event.chat_id,
                             thread_id=event.thread_id, notice=True, silent=True,
                             address_peers=False)
-                # #979: an admin's clear request in a topic for work already open
-                # elsewhere moves that work here, with one-line notices in both topics.
-                mover = getattr(self.state_link, "move_admin_requested_items", None)
-                if approved and callable(mover) and event.thread_id is not None \
-                        and self._work_topic((int(event.chat_id), int(event.thread_id))):
-                    try:
-                        await mover(approved, event.chat_id, event.thread_id,
-                                    event.author_id)
-                    except Exception:                  # noqa: BLE001 - never fail routing
-                        logger.warning("registry: could not move admin-requested items",
-                                       exc_info=True)
-                # #1061: an admin approval typed in the home topic gets a route request,
-                # the same as one approved on its card.
+                # #979, #1061, #1006: post-approval move, home-topic route, and card/inbox sync.
                 if approved:
-                    try:
-                        await self._start_typed_home_routes(approved, event)
-                    except Exception:                  # noqa: BLE001 - never fail approval
-                        logger.warning("approvals: could not route typed home approval",
-                                       exc_info=True)
-                # #1006: a typed approval/unapproval closes or updates the card's inbox link.
-                for open_card in list(self._topic_cards.values()):
-                    if open_card.kind == cards_mod.APPROVAL and open_card.is_open:
-                        await self._sync_card_inbox_link(open_card)
+                    await self._finish_typed_approvals(approved, event)
             if is_unapprove_cmd or is_unapprove_msg:
                 # /unapprove (and a plain "unapprove ...") is a transport action; it never
                 # falls through to a model turn, even with no ref or in General.
@@ -26808,6 +26788,26 @@ class AgentChannel:
                          f"{self._age_seconds(age_now - stamp)} old{moved}){unknown}")
         return lines
 
+    async def _finish_typed_approvals(self, approved: list,
+                                      event: ChannelEvent) -> None:
+        """Run move, home-topic route, and card/inbox sync after typed approvals (#979/#1061/#1006)."""
+        mover = getattr(self.state_link, "move_admin_requested_items", None)
+        if callable(mover) and event.thread_id is not None \
+                and self._work_topic((int(event.chat_id), int(event.thread_id))):
+            try:
+                await mover(approved, event.chat_id, event.thread_id, event.author_id)
+            except Exception:                              # noqa: BLE001 - never fail routing
+                logger.warning("registry: could not move admin-requested items",
+                               exc_info=True)
+        try:
+            await self._start_typed_home_routes(approved, event)
+        except Exception:                                  # noqa: BLE001 - never fail approval
+            logger.warning("approvals: could not route typed home approval",
+                           exc_info=True)
+        for open_card in list(self._topic_cards.values()):
+            if open_card.kind == cards_mod.APPROVAL and open_card.is_open:
+                await self._sync_card_inbox_link(open_card)
+
     async def _is_pull_request_ref(self, repo: str, number: int) -> bool:
         """Whether *repo*#*number* is known to be a pull request rather than an issue (#1124)."""
         from swarmly.state import keys as K
@@ -26842,7 +26842,7 @@ class AgentChannel:
             except Exception:                              # noqa: BLE001
                 pass
             try:
-                for key in store.keys(K.TOPIC_PREFIX):
+                for key in store.keys("topic/"):
                     topic = store.read(key)
                     if not isinstance(topic, dict):
                         continue
@@ -26854,7 +26854,7 @@ class AgentChannel:
                         ref = str(link.get("ref") or "").lower()
                         if str(link.get("kind") or "").lower() == "pr" or "/pull/" in ref:
                             return True
-            except Exception:                              # noqa: BLE001
+            except (OSError, ValueError, TypeError):
                 pass
         meta_fn = getattr(self.state_link, "_github_item_meta", None)
         if callable(meta_fn):
@@ -27055,6 +27055,8 @@ class AgentChannel:
             approved = (await hook(f"Approve {repo}#{num}", event.chat_id,
                                    event.thread_id, event.author_id) or []
                         if callable(hook) else [])
+            if approved:
+                await self._finish_typed_approvals(approved, event)
             if not speaks:
                 return ""
             if approved:

@@ -82,6 +82,45 @@ class ApproveIssueCommandTests(HomeHandbackCase):
 
         run(go())
 
+    def test_slash_approve_pr_known_only_from_topic_link_is_refused(self):
+        home, succ, other, members, topic_members = self._env()
+
+        async def go():
+            await self._seed(home, succ, other, members, topic_members, numbers=(1055,))
+            topic_rec = dict(home.state_link.store.read(K.topic(81)) or {})
+            topic_rec["links"] = [{
+                "role": "work",
+                "ref": f"https://github.com/{REPO}/pull/42",
+                "kind": "pr",
+            }]
+            await home.state_link.store.write(K.topic(81), topic_rec)
+
+            reply = await home._handle_approve(self._event("/approve #42"))
+            await self.drain(home)
+            self.assertIn("head SHA", reply)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 42))
+
+        run(go())
+
+    def test_slash_approve_issue_updates_open_approval_card_and_inbox(self):
+        home, succ, other, members, topic_members = self._env()
+        for ch in (home, succ, other):
+            ch.config.limits.admin_inbox_topic_id = 50
+
+        async def go():
+            _approve, card_id = await self._seed(
+                home, succ, other, members, topic_members, numbers=(1055, 1056))
+            card = home._topic_cards[card_id]
+            self.assertEqual(card.item_states, {})
+
+            reply = await home._handle_approve(self._event("/approve #1055"))
+            await self.drain(home)
+            self.assertIn("Approved", reply)
+            self.assertEqual(card.item_states.get("0"), "approved")
+
+        run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
