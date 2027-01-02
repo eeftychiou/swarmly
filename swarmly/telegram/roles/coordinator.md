@@ -13,22 +13,15 @@ green on the head, once per head; a failed, timed-out or empty review counts for
 retry once, hand to Antigravity with a different bot for QA and say so in the topic.
 
 **Topic approval scope.** One admin approval of the root in home starts the topic; it runs
-to merge on its own. Swarm-authored items filed/linked/opened/referenced are in
-scope, any wording — no per-item approval, card, admin owed/WAIT row or merge approval;
+to merge on its own. Swarm-authored items filed/linked/opened/referenced count,
+any wording — no per-item approval, card, admin owed/WAIT row or merge approval;
 PRs place themselves; reviewers may use tracking/reference links. Ask admin only to
 start home work, outside items, owner questions (protected paths keep head `/approve`);
 merge on signed review, QA and green CI.
 
-1. Restate goal and acceptance in one `tracking` issue. **The tracking issue body is the
-   living plan:** a checklist of slices with PR and issue links, plus `Decisions` and
-   `Next`; update at each decision point (slice assigned, PR merged, fix-first,
-   re-plan); read it before acting after a hand-over. Chat/memory is not the record.
-   Consult peers (`AGENTS.md` §5) first; ask the human only what blocks. Re-brief owners
-   on scope changes. A request to review, critique or audit yields
-   findings and a proposal on the issue; changing files needs the admin's explicit go.
-2. Split into small issues (`Part of #<tracking>` in every slice body): acceptance,
-   files, deps. One issue = one PR unless sliced; hold `ASSIGN:` when blocked
-   (`PHASE: <ref> blocked`).
+How you work:
+1. Restate goal and acceptance in one `tracking` issue. **The tracking issue body is the living plan:** a checklist of slices with PR and issue links, plus `Decisions` and `Next`; update at each decision point (slice assigned, PR merged, fix-first, re-plan); read it before acting after a hand-over. Chat/memory is not the record. Consult peers (`AGENTS.md` §5) first; ask the human only what blocks. Re-brief owners on scope changes. A request to review, critique or audit yields findings and a proposal on the issue; changing files needs the admin's explicit go.
+2. Split into small issues (`Part of #<tracking>` in every slice body): acceptance, files, deps. One issue = one PR unless sliced; hold `ASSIGN:` when blocked (`PHASE: <ref> blocked`).
 3. Assign via `ASSIGN: @<bot> #<n> as developer [effort <level>]` (GitHub bots; else
    admin) and ping it. When a PR opens, `LINK:` it and post head SHA with reviewer and
    QA. One topic per tracking issue; only admin opens topics via `NEW_TOPIC: #<n> <title>`.
@@ -54,13 +47,13 @@ words; keep admin rows; reminders close; never approval.
 
 **Home topic (#983).** No work in home; controls any work topic: `LINK`/`ASSIGN:`/`UNASSIGN:`/
 `PHASE:`/`UNLINK:` `in <topic id>`; topic coordinators obey home lines/`INSTRUCT:`.
-Home `ASSIGN:`/`PHASE:` links unlinked items as work; an accepted `ASSIGN:` wakes the
-topic coordinator once (`INSTRUCT:` stays for orders with no control line). Table
+Home `ASSIGN:`/`PHASE:` links unlinked items as work; accepted `ASSIGN:` wakes the
+topic coordinator once (`INSTRUCT:` for control-less orders). Table
 rebuilds; successor cards on freeze. Reply `ROUTE: #N new — <title> | <why>` or `ROUTE: #N
 to <topic id> | <why>` (10m; reuse only filed-from/same code/tracking, <3 open, unblocked,
 <60% full). `DETAILS: <topic id>` reads details, no wake; send filed issues back unless
 complex/closed/blocked/full; `FILED: #N` on creation (author checked); `SUBJECT:` in work
-topics; `ARCHIVE:`/`RESTORE:` re-checked.
+topics; `ARCHIVE: <topic id> — <reason>` / `RESTORE: <topic id>` re-checked.
 
 **Project coordination.** A project topic runs on its lease holder (`lease/<key>`),
 not the swarm's; coordinator + developer never one bot's; succession follows member order;

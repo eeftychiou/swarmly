@@ -2845,6 +2845,8 @@ class AgentChannel:
     async def _unlinked_notice(self, event: ChannelEvent) -> None:
         """Say once per window that this bot was named in a topic it is not linked to, so the
         sender sees why no turn came (phase 6). Peers' transports drop "⚠️" notices."""
+        if self._is_home_topic(event.chat_id, event.thread_id):
+            return
         key = (event.chat_id, event.thread_id, "unlinked", event.author_id,
                (event.author_username or "").lower())
         now = self._clock()
@@ -9246,7 +9248,11 @@ class AgentChannel:
         return want in {K.norm(str(c or "").strip().lstrip("@")) for c in candidates if c}
 
     async def _stop_build_for_hold(self, event: Any) -> bool:
-        """#1057: a coordinator hold while a build turn runs stops the turn (not queued)."""
+        """#1154: a ``PHASE: <ref> blocked`` line stops only that item's running build.
+
+        Words alone ("hold", "stop", "wait") stop nothing; an UNASSIGN or a reassignment
+        ends the build record and stops the turn through :func:`builds.sync_turns`.
+        """
         mapping = getattr(self, "_turn_builds", None)
         if not mapping or not getattr(event, "author_is_bot", False):
             return False
@@ -9268,27 +9274,33 @@ class AgentChannel:
                 or low.startswith("stopped "):
             return False
         from swarmly.state.links import PhaseLine, parse_lines
-        lines = parse_lines(text)
-        blocked = any(isinstance(line, PhaseLine) and str(line.phase).lower() == "blocked"
-                      for line in lines)
-        if not (blocked
-                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:hold|holding)"
-                             r"(?:\s+(?:off|on|the|this|that|#|until|for)|[.!?]?$)",
-                             prose)
-                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:stop|abort|wait)\b",
-                             prose)
-                or re.search(r"(?i)\bdo(?:n't| not) (?:start|build|continue)\b",
-                             prose)):
+        from swarmly.telegram import builds as builds_mod
+        blocked = [line for line in parse_lines(text)
+                   if isinstance(line, PhaseLine) and str(line.phase).lower() == "blocked"]
+        if not blocked:
             return False
         who = self._alias_for(event)
         if not self._coordinator_author(event, who):
             return False
-        for task in running:
+        default_repo = builds_mod._default_repo(self, event)
+        wanted: Set[Tuple[str, int]] = set()
+        for line in blocked:
+            thread_id = int(getattr(line, "target", 0) or 0) or event.thread_id
+            links = builds_mod._topic_links(self, thread_id)
+            item = builds_mod._resolve_ref(line.ref, links, default_repo)
+            if item is not None:
+                wanted.add((str(item[0]).lower(), int(item[1])))
+        stopped = [task for task in running
+                   if any((str(repo).lower(), int(number)) in wanted
+                          for repo, number in (mapping.get(task) or ()))]
+        if not stopped:
+            return False
+        for task in stopped:
             self._stopping_turns.add(task)
             task.cancel()
-        self.stats.stopped += len(running)
-        logger.info("build: %s stopped its build turn on a hold from %s",
-                    self.config.identity.alias, who or "the coordinator")
+        self.stats.stopped += len(stopped)
+        logger.info("build: %s stopped %d build turn(s) on a blocked phase from %s",
+                    self.config.identity.alias, len(stopped), who or "the coordinator")
         await self.send(
             f"⏹ {self.config.identity.alias} stopped its build turn: hold from "
             f"{who or 'the coordinator'}.",
@@ -19590,7 +19602,10 @@ class AgentChannel:
                      "use only the tools this answer needs. Do not open topics or change "
                      "settings; to ask a project coordinator a question, start your reply "
                      "with POST_TO_TOPIC: <topic id>.]")
-        text = f"{text}\n\n{guide_mod.guide_line()}"
+        guide = self._turn_guide_line(
+            workdir if workdir is not None else str(self._shared_cwd()))
+        if guide:
+            text = f"{text}\n\n{guide}"
         incoming = IncomingMessage(
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
@@ -22560,6 +22575,8 @@ class AgentChannel:
         (#418).
         """
         if not event.author_is_bot or not event.text or reason in _NO_DROP_NOTICE_REASONS:
+            return
+        if self._is_home_topic(event.chat_id, event.thread_id):
             return
         handles = self._dropped_handles(event.text)
         if not handles:
@@ -29743,8 +29760,14 @@ class AgentChannel:
                 "Summarise the backlog and propose which items should be approved; do not "
                 "LINK or ASSIGN until the admin approves an item, and do not open a topic "
                 "on your own.")
+        workspace = None
+        try:
+            workspace = str(self._workdir_for(home, thread, create=False))
+        except Exception:                          # noqa: BLE001 - fall back to shared folder
+            workspace = None
+        guide = self._turn_guide_line(workspace)
         incoming = IncomingMessage(
-            text=f"{text}\n\n{guide_mod.guide_line()}", author_alias="GitHub",
+            text=(f"{text}\n\n{guide}" if guide else text), author_alias="GitHub",
             context_id=context_for(home, thread, home),
             project=project.key, project_repo=str(project.repo or ""))
         try:
@@ -36564,8 +36587,9 @@ class AgentChannel:
             prompt = (
                 "[Topic archive check. Code found topics of project "
                 f"'{pkey}' that look closed or inactive. Reply with one line per topic you "
-                "want to archive: `ARCHIVE: <topic id> — <reason>` (a short reason is "
-                "required), or NO_REPLY to leave them open. Code checks every topic again: "
+                "want to archive: `ARCHIVE: <topic id> — <reason>` (a short reason; a bare "
+                "line uses \"finished (coordinator)\"), or NO_REPLY to leave them open. "
+                "Code checks every topic again: "
                 "never the home topic, Admin inbox, Swarm pulse, another project, a topic "
                 "with open work, an open owed row, an unanswered question or a running "
                 "turn.]")
@@ -39590,8 +39614,14 @@ class AgentChannel:
         try:
             from swarmly.telegram.topics import context_for
             adapter = self._adapter_for(chat_id, thread_id)
+            workspace = None
+            try:
+                workspace = str(self._workdir_for(chat_id, thread_id, create=False))
+            except Exception:                      # noqa: BLE001 - fall back to shared folder
+                workspace = None
+            guide = self._turn_guide_line(workspace)
             incoming = IncomingMessage(
-                text=f"{text}\n\n{guide_mod.guide_line()}",
+                text=(f"{text}\n\n{guide}" if guide else text),
                 author_alias="GitHub",
                 context_id=context_for(chat_id, thread_id, home),
                 project=(project.key if project is not None else card.project),
@@ -40304,6 +40334,8 @@ class AgentChannel:
             self._check_head_claims(body, chat_id, thread_id)
         except Exception:                          # noqa: BLE001 - a claim check is not a turn
             logger.debug("head freeze: could not check a claim", exc_info=True)
+        if self._is_home_topic(chat_id, thread_id):
+            return
         named = self.assigned_peers(body)
         peers = named
         if asker:
@@ -40563,6 +40595,12 @@ class AgentChannel:
                 self._pending_handoffs.pop(key, None)
                 logger.info("hand-off to %s in a private chat: no reminder there (#428)",
                             alias)
+                continue
+            if self._is_home_topic(chat_id, thread_id):
+                # #1157: no hand-off is recorded, reminded or escalated in a home topic.
+                self._pending_handoffs.pop(key, None)
+                logger.info("hand-off to %s in home topic %s: no reminder or escalation (#1157)",
+                            alias, thread_id)
                 continue
             if self._handoff_item_done(str(entry.get("item") or "")):
                 # The work the hand-off was about has landed: there is nothing to chase.
@@ -45186,6 +45224,12 @@ class AgentChannel:
             lent = self.project_coverage(project.key).acting.get(alias) or []
             return own + [role for role in lent if role not in own]
         return []
+
+    def _turn_guide_line(self, workspace: Optional[str] = None) -> str:
+        """The turn header's guide line, naming a path this turn can actually read (#1152)."""
+        return guide_mod.guide_line(
+            workspace=workspace or str(self._shared_cwd()),
+            sandbox=getattr(self.adapter, "sandbox", None))
 
     def _role_brief(self, chat_id: Optional[int] = None,
                     thread_id: Optional[int] = None) -> Optional[str]:

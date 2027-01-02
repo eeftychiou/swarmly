@@ -261,7 +261,7 @@ class RefusedHandoffTests(RefusedHandoffCase):
 
             run(go())
 
-    def test_a_coordinator_hold_during_a_running_turn_stops_it(self):
+    def test_a_coordinator_blocked_phase_during_a_running_turn_stops_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.start_swarm(tmp)
             hermes = self.channels["Hermes"]
@@ -274,11 +274,12 @@ class RefusedHandoffTests(RefusedHandoffCase):
                     is_bot=True, thread_id=T1, message_id=720)))
                 await adapter.started.wait()
                 await hermes.handle_event(event(
-                    "hold until the admin approves it", author_id=303,
-                    username="Claude_obot", is_bot=True, thread_id=T1, message_id=721))
+                    "PHASE: #1067 blocked — held until the admin approves it",
+                    author_id=303, username="Claude_obot", is_bot=True,
+                    thread_id=T1, message_id=721))
                 await asyncio.sleep(0)
                 self.assertTrue(adapter.cancelled,
-                                "a coordinator hold did not stop the running turn")
+                                "a coordinator blocked phase did not stop the running turn")
                 adapter.gate.set()
                 try:
                     await running
