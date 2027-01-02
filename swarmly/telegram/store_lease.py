@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -34,6 +35,35 @@ logger = logging.getLogger("swarmly.telegram.store_lease")
 
 #: A store call from a worker thread waits at most this long for the event loop.
 CALL_SECONDS = 20.0
+
+
+def _on_running_loop(loop: Any) -> bool:
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False
+
+
+def _run_on_loop(loop: Any, make: Any) -> Any:
+    """Run a store coroutine (``make()`` builds it) from a worker thread, or directly in a
+    test with no running loop. On the loop itself a blocking call would deadlock: refused.
+
+    A call that waits past :data:`CALL_SECONDS` is cancelled before the timeout is raised
+    (#1064): left in the event loop it could land a lease write later, beside the next
+    renewal.
+    """
+    if loop is None:
+        raise LeaseError("the store lease has no event loop yet")
+    if _on_running_loop(loop):
+        raise LeaseError("a blocking store call on the event loop")
+    if not loop.is_running():
+        return loop.run_until_complete(make())
+    future = asyncio.run_coroutine_threadsafe(make(), loop)
+    try:
+        return future.result(CALL_SECONDS)
+    except FuturesTimeout:
+        future.cancel()
+        raise
 
 
 @dataclass
@@ -66,21 +96,10 @@ class StoreLease:
 
     # -- calls into the loop ---------------------------------------------------------------
     def _on_loop(self) -> bool:
-        try:
-            return asyncio.get_running_loop() is self.loop
-        except RuntimeError:
-            return False
+        return _on_running_loop(self.loop)
 
     def _run(self, make: Any) -> Any:
-        """Run a store coroutine (``make()`` builds it) from a worker thread, or directly in a
-        test with no running loop. On the loop itself a blocking call would deadlock: refused."""
-        if self.loop is None:
-            raise LeaseError("the store lease has no event loop yet")
-        if self._on_loop():
-            raise LeaseError("a blocking store call on the event loop")
-        if not self.loop.is_running():
-            return self.loop.run_until_complete(make())
-        return asyncio.run_coroutine_threadsafe(make(), self.loop).result(CALL_SECONDS)
+        return _run_on_loop(self.loop, make)
 
     def _offset(self) -> float:
         """Server time minus this bot's clock, as the store measures it."""
@@ -203,19 +222,10 @@ class ProjectLease:
 
     # -- calls into the loop (the same boundary as StoreLease) -----------------------------
     def _on_loop(self) -> bool:
-        try:
-            return asyncio.get_running_loop() is self.loop
-        except RuntimeError:
-            return False
+        return _on_running_loop(self.loop)
 
     def _run(self, make: Any) -> Any:
-        if self.loop is None:
-            raise LeaseError("the project lease has no event loop yet")
-        if self._on_loop():
-            raise LeaseError("a blocking store call on the event loop")
-        if not self.loop.is_running():
-            return self.loop.run_until_complete(make())
-        return asyncio.run_coroutine_threadsafe(make(), self.loop).result(CALL_SECONDS)
+        return _run_on_loop(self.loop, make)
 
     def _offset(self) -> float:
         """Server time minus this bot's clock, as the store measures it."""

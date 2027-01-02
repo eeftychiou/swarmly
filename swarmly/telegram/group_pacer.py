@@ -4,9 +4,10 @@ Telegram allows a bot about 20 messages a minute in one group. Replies, cards, e
 and the state store's posts all count against that one window, so they go through the same
 :class:`GroupPacer` instead of the reply path alone.
 
-Priority matters when many posts wait: cards, replies, edits, pins and lease writes go first
-(``PRIORITY_HIGH``), and bulk state writes wait behind them (``PRIORITY_BULK``). A flood wait
-from any call (``note_flood``) holds every waiter until it has passed.
+Priority matters when many posts wait: lease writes go first (``PRIORITY_LEASE``), then cards,
+replies, edits, pins and status posts (``PRIORITY_HIGH``), and bulk state writes wait behind
+them (``PRIORITY_BULK``). A flood wait from any call (``note_flood``) holds every waiter until
+it has passed.
 
 Waiting uses the caller's sleeper and clock (no timer or background task): the head waiter
 sleeps until the next slot is allowed, and higher-priority arrivals jump ahead of lower ones
@@ -19,10 +20,12 @@ import asyncio
 import time
 from typing import Any, Awaitable, Callable, List, Optional
 
-#: Cards, replies, edits, pins and lease writes.
-PRIORITY_HIGH = 0
+#: Lease writes, ahead of every other group post (#1064).
+PRIORITY_LEASE = 0
+#: Cards, replies, edits, pins and status posts.
+PRIORITY_HIGH = 1
 #: Bulk state-store writes (state lines/files, snapshots and their pins).
-PRIORITY_BULK = 1
+PRIORITY_BULK = 2
 
 #: Telegram's group window: about 20 messages a minute, kept at 18 with headroom.
 WINDOW_SECONDS = 60.0

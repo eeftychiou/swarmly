@@ -144,6 +144,39 @@ class GroupPacerTests(unittest.TestCase):
         self.assertEqual(sorted(after[:2]), ["card", "lease"], after)
         self.assertEqual(after[2:], ["bulk"], after)
 
+    def test_with_a_full_window_the_lease_write_goes_before_a_waiting_status_post(self):
+        clock, channel, bot, store = self._setup()
+
+        async def go():
+            await store.start()
+            await store.claim_lease(10 ** 6, confirm=False)   # one post in the window
+            for i in range(GROUP_MESSAGES_PER_MINUTE - 1):
+                await channel.send(f"fill {i}", chat_id=GROUP)
+            self.assertEqual(len(bot.calls), GROUP_MESSAGES_PER_MINUTE)
+
+            status = asyncio.ensure_future(channel.send("status update", chat_id=GROUP))
+            for _ in range(100):
+                if channel._group_pacer._waiters:
+                    break
+                await asyncio.sleep(0)
+            self.assertEqual(len(channel._group_pacer._waiters), 1,
+                             "the status post did not reach the pacer")
+            lease = asyncio.ensure_future(store.write(
+                K.lease("app"), {"holder": "Hermes", "term": 1, "ttl": 600.0,
+                                 "project": "app"}, confirm=False))
+            await asyncio.gather(status, lease)
+        run(clock.drive(go()))
+
+        def kind(call):
+            text = str(call["kwargs"].get("text") or "")
+            if "status update" in text:
+                return "status"
+            if "ref=lease/app" in text:
+                return "lease"
+            return "other"
+        after = [kind(call) for call in bot.calls[GROUP_MESSAGES_PER_MINUTE:]]
+        self.assertEqual(after[:2], ["lease", "status"], after)
+
     def test_a_flood_wait_from_a_state_post_holds_a_channel_reply(self):
         clock, channel, bot, store = self._setup()
 

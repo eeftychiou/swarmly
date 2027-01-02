@@ -447,6 +447,10 @@ OWED_GITHUB_RECHECK_SECONDS = 900.0
 OWED_GITHUB_ITEMS_PER_BEAT = 8
 #: The topic the swarm's heartbeat lives in, opened by the coordinator (limits.heartbeat_topic_id 0).
 PULSE_TOPIC_NAME = "\U0001f4e1 Swarm pulse"
+#: #1064: a worker-thread lease call's timeout crosses the asyncio boundary as
+#: asyncio.TimeoutError on Python 3.10, where it and concurrent.futures.TimeoutError are
+#: distinct classes (3.11 aliases both to the builtin).
+_LEASE_TIMEOUTS = (TimeoutError, FuturesTimeout, asyncio.TimeoutError)
 
 #: A resumed session is shown its unchanged lessons block at most once in this many turns.
 MEMORY_REFRESH_TURNS = 10
@@ -12540,6 +12544,30 @@ class AgentChannel:
                 continue
             try:
                 claim = self._project_lease_beat(key, project, moment, renew)
+            except _LEASE_TIMEOUTS:
+                # #1064: a renewal that timed out while the lease is still live is unknown,
+                # not a loss. Keep the hand-over note and the holder's rights until the TTL
+                # lapses; only a lease known not to be ours is dropped.
+                lease = self.project_lease(key)
+                try:
+                    state = lease.state(now=moment) if lease is not None else None
+                except Exception:              # noqa: BLE001 - no answer is unknown
+                    state = None
+                known_not_holder = (
+                    state is not None
+                    and getattr(state, "status", "") in ("ok", "absent")
+                    and not state.holds(self.config.identity.alias, moment))
+                if known_not_holder:
+                    logger.warning("lease: project %s lease renewal timed out; not holder",
+                                   key)
+                    self._handover_pending.pop(str(key), None)
+                    continue
+                logger.warning("lease: project %s lease renewal timed out; lease unknown",
+                               key)
+                current = getattr(state, "claim", None)
+                if current is not None and state.holds(self.config.identity.alias, moment):
+                    claimed.append(current)
+                continue
             except Exception:                  # noqa: BLE001 - a beat must not die here
                 logger.warning("lease: the project lease beat failed for %s", key,
                                exc_info=True)
@@ -17664,6 +17692,11 @@ class AgentChannel:
                     logger.info("lease: %s renewed lease for term %d (expires at %.1f)",
                                 self.config.identity.alias, claim.term, claim.expires_at)
                     return claim
+                except _LEASE_TIMEOUTS:
+                    # #1064: the holder's rights stay until the TTL lapses; the timed-out
+                    # write was cancelled by the lease call, not left to land later.
+                    logger.warning("lease: renewal of term %d timed out; lease unknown",
+                                   state.term)
                 except Exception:
                     logger.warning("lease: failed to renew lease at term %d", state.term, exc_info=True)
             return state.claim
