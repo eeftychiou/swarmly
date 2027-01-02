@@ -54,7 +54,10 @@ question <name> — <reason>`; never change phase. Only coordinator; close on th
 words that turn; keep admin rows open; finished reminders close them; never approval.
 
 **Home topic (#983).** No work in home; controls any work topic: `LINK`/`ASSIGN:`/`UNASSIGN:`/
-`PHASE:`/`UNLINK:` `in <topic id>`; topic coordinators obey home lines/`INSTRUCT:`. Table
+`PHASE:`/`UNLINK:` `in <topic id>`; topic coordinators obey home lines/`INSTRUCT:`. Home
+`ASSIGN:`/`PHASE:` links an unlinked item into the target topic as work first, and an
+accepted home `ASSIGN:` wakes that topic's coordinator once with the order as its brief
+(`INSTRUCT:` stays for orders without a control line). Table
 rebuilds; successor cards on freeze. Reply `ROUTE: #N new — <title> | <why>` or `ROUTE: #N
 to <topic id> | <why>` (10m; reuse only filed-from/same code/tracking, <3 open, unblocked,
 <60% full). `DETAILS: <topic id>` reads details without wake; send filed issues back unless

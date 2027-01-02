@@ -2709,6 +2709,43 @@ class StateLink:
                 f"{ref} is not linked to a work topic in this project; LINK it with "
                 "`in <topic id>` first")
 
+    def _home_needs_work_link(self, thread_id: int, ref: str) -> bool:
+        """Whether *ref* is not linked as work in *thread_id* yet (#1156)."""
+        store = self.store
+        if store is None:
+            return True
+        raw = store.read(K.topic(int(thread_id)))
+        if not isinstance(raw, dict):
+            return True
+        from swarmly.state.records import RecordError, Topic
+        try:
+            topic = Topic.from_dict(raw)
+        except RecordError:
+            return True
+        link = self._ops(int(thread_id)).find(topic, str(ref or ""))
+        return link is None or str(link.role or "").lower() != "work"
+
+    def _home_order_item(self, thread_id: int, line: Any) -> Optional[Tuple[str, int]]:
+        """The GitHub item named by an accepted home line in *thread_id* (#1156)."""
+        store = self.store
+        if store is None:
+            return None
+        raw = store.read(K.topic(int(thread_id)))
+        if not isinstance(raw, dict):
+            return None
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.records import RecordError, Topic
+        try:
+            topic = Topic.from_dict(raw)
+        except RecordError:
+            return None
+        link = self._ops(int(thread_id)).find(
+            topic, str(getattr(line, "ref", "") or ""))
+        if link is None:
+            return None
+        item = parse_github_item(link.ref)
+        return (item[0].lower(), int(item[1])) if item else None
+
     async def _dispatch_control_lines(self, chat_id: int, thread_id: int, lines: list,
                                       handles: list, by: str,
                                       malformed: List[Tuple[str, str]], *,
@@ -2717,7 +2754,8 @@ class StateLink:
                                       defer_report: bool = False,
                                       design_gate: Any = None) -> bool:
         """Apply lines that name (or follow) another topic, keeping their order (#1138)."""
-        from swarmly.state.links import describe_line
+        from swarmly.state.links import (AssignLine, LinkLine, PhaseLine, UnassignLine,
+                                         describe_line)
         store = self.store
         if store is None or not store.ready:
             return False
@@ -2735,6 +2773,7 @@ class StateLink:
         all_refusals: List[Tuple[str, str]] = []
         ok_all = True
         pending_handles = list(handles or ())
+        remote_orders: Dict[int, List[Tuple[Any, Any]]] = {}
         for line in lines:
             target = int(getattr(line, "target", 0) or 0)
             if home_entry:
@@ -2756,6 +2795,12 @@ class StateLink:
             if use_handles:
                 pending_handles = []
             batch = [line]
+            if mode == "remote" and isinstance(line, (AssignLine, PhaseLine)) \
+                    and self._home_needs_work_link(target_tid, line.ref):
+                # #1156: a home assign/phase for an item not linked in the target work
+                # topic links it there as work first (moving an existing work link in the
+                # one-step move).
+                batch.insert(0, LinkLine(line.ref, "work", "", int(target_tid)))
             sub_out: Dict[str, Any] = {}
             try:
                 ok = await self._apply_lines_here(
@@ -2777,9 +2822,38 @@ class StateLink:
                 sub_done += ["refused: not applied"] * (len(sub_lines) - len(sub_done))
             final_lines.extend(sub_lines)
             final_done.extend(sub_done[:len(sub_lines)])
+            if mode == "remote":
+                line_done = next((done for one, done in zip(sub_lines, sub_done)
+                                  if one is line), "refused: not applied")
+                if not (isinstance(line_done, str)
+                        and line_done.startswith("refused:")):
+                    remote_orders.setdefault(target_tid, []).append((line, line_done))
             for pair in sub_out.get("refusals") or ():
                 if tuple(pair) not in all_refusals:
                     all_refusals.append(tuple(pair))
+        if remote_orders:
+            wake_order = getattr(self.channel, "_queue_home_order_wake", None)
+            if callable(wake_order):
+                for target_tid, accepted in remote_orders.items():
+                    item = None
+                    for line, _done in accepted:
+                        if isinstance(line, AssignLine):
+                            item = self._home_order_item(target_tid, line)
+                            if item is not None:
+                                break
+                    if item is None:
+                        continue
+                    brief = "\n".join(describe_line(line) for line, _done in accepted)
+                    try:
+                        await wake_order(
+                            chat_id=int(chat_id), thread_id=int(target_tid),
+                            repo=item[0], number=item[1], brief=brief,
+                            source_chat=int(chat_id), source_thread=thread_id,
+                            project=str(getattr(project, "key", "") or ""))
+                    except Exception:              # noqa: BLE001 - the line stands
+                        logger.warning(
+                            "registry: could not wake the coordinator for a home order",
+                            exc_info=True)
         if pending_handles:
             extra: Dict[str, Any] = {}
             try:

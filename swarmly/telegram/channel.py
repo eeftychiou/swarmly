@@ -42790,6 +42790,49 @@ class AgentChannel:
         await self._close_handover_row(repo, number, "handover note stored")
         return True
 
+    async def _queue_home_order_wake(self, *, chat_id: int, thread_id: int,
+                                     repo: str, number: int, brief: str,
+                                     source_chat: int, source_thread: Optional[int],
+                                     project: str = "") -> bool:
+        """#1156: wake a work topic's coordinator once with an accepted home order.
+
+        Queued as a home INSTRUCT message so the target coordinator's beat delivers it
+        through the same turn path as an explicit ``INSTRUCT:`` line, including its receipt
+        and retry. Returns whether the wake was queued.
+        """
+        from swarmly.state import keys as K
+        store = self._message_store()
+        if store is None:
+            return False
+        target_alias = str(self.routing_coordinator(int(chat_id), int(thread_id)) or "").strip()
+        if not target_alias:
+            return False
+        sender = str(self.config.identity.alias or "").strip()
+        message_id = uuid.uuid4().hex[:16]
+        key = K.message(sender, message_id)
+        record = {
+            "id": message_id, "kind": hm.INSTRUCT, "from": sender, "to": target_alias,
+            "issue": f"{repo}#{int(number)}", "repo": str(repo).strip().lower(),
+            "number": int(number), "ref": f"#{int(number)}",
+            "text": str(brief or "").strip(), "status": "", "admin_text": "",
+            "project": str(project or ""),
+            "source_chat": int(source_chat), "source_thread": source_thread,
+            "target_chat": int(chat_id), "target_thread": int(thread_id),
+            "target_title": self.topics.name(int(chat_id), int(thread_id)) or "",
+            "created_at": self._clock(),
+        }
+        try:
+            result = await store.write(key, record)
+        except Exception:                          # noqa: BLE001 - the order stands
+            logger.warning("home order: could not queue wake for %s", target_alias,
+                           exc_info=True)
+            return False
+        if not getattr(result, "applied", result):
+            return False
+        if K.norm(target_alias) == K.norm(sender):
+            self._schedule_message_delivery()
+        return True
+
     async def _send_home_message(self, kind: str, token: str, text: str = "",
                                  status: str = "", *, event: Any = None,
                                  admin: bool = False, admin_text: str = "",
