@@ -1169,8 +1169,20 @@ def _bus_incoming(text: str, sender: str, cfg: Any, token: str,
     sender = plain(sender, limit=32) or "unknown"      # review P0-8: a bus-controlled name
     choices = getattr(channel, "bus_turn_choices", None)
     model, effort = choices(text) if callable(choices) else (None, None)
+    if channel is not None:
+        workspace = str(getattr(getattr(cfg, "adapter", None), "cwd", "") or ".")
+        helper = getattr(channel, "_turn_guide_line", None)
+        if callable(helper):
+            guide = helper(workspace)
+        else:
+            guide = guide_line(
+                workspace=workspace,
+                sandbox=getattr(getattr(channel, "adapter", None), "sandbox", None))
+    else:
+        guide = guide_line()
+    body = f"{text}\n\n{guide}" if guide else text
     return IncomingMessage(
-        text=f"{text}\n\n{guide_line()}", author_alias=f"{sender} (gitbus)",
+        text=body, author_alias=f"{sender} (gitbus)",
         mentions=dict(cfg.peers),
         maintainer_username=cfg.identity.maintainer_username,
         author_username=f"{sender} (gitbus)",
