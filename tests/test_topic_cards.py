@@ -528,15 +528,18 @@ class TopicChoiceCardTests(unittest.TestCase):
         ch1.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
         run(ch1.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
         buttons1 = flatten(bot1.sent[0]["reply_markup"])
-        cb_open, _ = callback(buttons1[1][1])
+        cb_open, ans_open = callback(buttons1[1][1])
         async def tap1():
             await ch1._on_aiogram_callback(cb_open)
             await drain(ch1)
         run(tap1())
-        self.assertEqual(bot1.created, [(GROUP, "Hermes: #945 review")])
+        # #1155: tapping Open new topic re-checks for an open work topic and retires the card.
+        self.assertEqual(bot1.created, [])
+        self.assertIn("already worked in", bot1.edits[-1]["text"].lower())
+        self.assertIn("Swarmly Theme 4", bot1.edits[-1]["text"])
         cb_open2, ans_open2 = callback(buttons1[1][1])
         run(ch1._on_aiogram_callback(cb_open2))
-        self.assertIn("already opened", ans_open2[0].lower())
+        self.assertIn("already handled", ans_open2[0].lower())
 
         # 2) Stay here
         adapter2 = Scripted("NEW_TOPIC: #945 review\nCheck #945 here.", "done")

@@ -33331,6 +33331,23 @@ class AgentChannel:
 
     async def _suggest_topic(self, event: ChannelEvent, title: str, brief: str) -> Any:
         """NEW_TOPIC: post a suggestion or topic-choice card; nothing posts or opens until tap."""
+        if event.thread_id is not None and self._is_home_topic(event.chat_id, event.thread_id):
+            # #1155: in a home topic, home opens topics only with ROUTE: — never a second card.
+            # Only the title's items count (#948); emit one ROUTE line per ref so multi-item
+            # titles group into one topic, and only send ROUTE advice when no ref was found.
+            refs = issue_refs(title)
+            if refs:
+                route_lines = "\n".join(f"ROUTE: {ref} new — {title}" for ref in refs)
+                await self._process_route_reply_text(event, route_lines)
+                return None
+            return await self.send(
+                "In a home topic, open topics only with `ROUTE: #N new — <title> | <why>` "
+                "or `ROUTE: #N to <topic id> | <why>` (never `NEW_TOPIC:`).",
+                reply_to_message_id=event.message_id,
+                chat_id=event.chat_id,
+                thread_id=event.thread_id,
+                notice=True,
+            )
         # #948: only the title's item counts as a match (not items merely mentioned in brief),
         # and a match posts a 3-button choice card rather than auto-continuing without a tap.
         known = self._topic_for_brief(title)
@@ -39466,6 +39483,15 @@ class AgentChannel:
                     deadline = float(req.get("deadline") or 0.0)
                 except (TypeError, ValueError):
                     deadline = 0.0
+                linked = existing if existing is not None else self._linked_topic(
+                    f"#{number}", repo=repo)
+                if linked is not None:
+                    # #1155: never let the deadline fallback move an item out of its open work topic.
+                    continue
+                if self._has_pending_topic_card(
+                        repo, number, str(getattr(project, "key", "") or "")):
+                    # #1155: hold the deadline fallback while the admin's topic card is open.
+                    continue
                 if deadline and now >= deadline:
                     builder = hc.active_build(self, project, repo, number)
                     dep_kw = await self._dependency_open_kwargs(repo, number)
@@ -39711,6 +39737,32 @@ class AgentChannel:
         project, refusal = self._card_project(card.project)
         if refusal:
             return refusal
+        # #1155: re-check on tap whether the item already has an open work topic.
+        known = self._topic_for_brief(card.title)
+        if known is not None and not self._topic_is_closed_or_gone(known[0], known[1]):
+            topic_title = self._topic_title(known[0], known[1]) or f"topic {known[1]}"
+            link = topic_link(known[0], known[1])
+            note = f"Already worked in «{safe_title(topic_title)}» ({link})."
+            card.state = cards_mod.HANDLED
+            card.opened_thread_id = int(known[1])
+            card.opened_name = topic_title
+            try:
+                card.opened_by = int(user_id)
+            except (TypeError, ValueError):
+                card.opened_by = None
+            self._save_topic_cards()
+            if self._is_admin_inbox(card.chat_id, card.thread_id):
+                await self._retire_inbox_message(
+                    card.chat_id, card.message_id, f"↪ {note}",
+                    pointer_chat_id=card.source_chat_id,
+                    pointer_message_id=card.pointer_message_id,
+                    pointer_text=f"↪ {note}",
+                    thread_id=card.thread_id, pointer_thread_id=card.source_thread_id)
+            else:
+                await self._edit_topic_card(
+                    card, self._topic_card_text(card) + f"\n\n↪ {note}")
+            await self._sync_card_inbox_link(card)
+            return note
         return await self._card_open(card, project, user_id)
 
     async def _continue_choice_card(self, card: cards_mod.Card, user_id: Any) -> str:
@@ -41412,6 +41464,32 @@ class AgentChannel:
             else f"topic {tid}{state}"
         return f"Origin hint: filed from {label}."
 
+    def _has_pending_topic_card(self, repo: str, number: int,
+                                project_key: str = "") -> bool:
+        """Whether *number* already has an open suggestion, choice, or topic-pick card (#1155)."""
+        target = f"#{int(number)}"
+        repo_norm = str(repo or "").strip().lower()
+        proj_norm = str(project_key or "").strip().lower()
+        for card in list((getattr(self, "_topic_cards", None) or {}).values()):
+            if not getattr(card, "is_open", False):
+                continue
+            if card.kind not in (cards_mod.SUGGESTION, cards_mod.CHOICE,
+                                 cards_mod.TOPIC_PICK):
+                continue
+            card_repo = str(getattr(card, "repo", "") or "").strip().lower()
+            if card_repo and repo_norm and card_repo != repo_norm:
+                continue
+            card_proj = str(getattr(card, "project", "") or "").strip().lower()
+            if card_proj and proj_norm and card_proj != proj_norm:
+                continue
+            if str(getattr(card, "ref", "") or "").strip() == target:
+                return True
+            if any(str(item or "").strip() == target for item in (card.items or ())):
+                return True
+            if target in issue_refs(getattr(card, "title", "") or ""):
+                return True
+        return False
+
     async def _route_requests_tick(self, *, now: Optional[float] = None) -> int:
         """Ask home for ROUTE lines, batching quiet waiting items into one turn (#983/#1071)."""
         store = self._message_store()
@@ -41490,6 +41568,12 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001
                 waiting = None
             if not isinstance(waiting, dict):
+                continue
+            existing = self._linked_topic(f"#{number}", repo=repo)
+            if existing is not None and not self._topic_is_closed_or_gone(
+                    existing[0], existing[1]):
+                continue
+            if self._has_pending_topic_card(repo, number, project_key):
                 continue
             groups.setdefault((project_key, home_chat, home_thread), []).append(
                 (repo, number, req, waiting))
