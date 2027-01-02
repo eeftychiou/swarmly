@@ -689,10 +689,13 @@ SUBJECT: <one short sentence>          # topic coordinator or admin: the topic's
 block/stop, link, unlink and relink work in any open work topic of its own project from home.
 Every line above accepts an optional `in <topic id>` naming a work topic (never the home topic
 and never another project's topic). In home an untargeted `ASSIGN:`, `UNASSIGN:`, `PHASE:` or
-`UNLINK:` follows the item's unique work topic; an item linked in more than one topic or not
-linked in any work topic is refused with the reason. `LINK: <ref> as work` in home names its
-target with `in <topic id>`. Home itself still holds no work. `LINK: <ref> as work in <topic
-id>` moves an existing open work link with its phase, assignees, its issue's PRs, build record
+`UNLINK:` follows the item's unique work topic; an untargeted line whose item is linked in
+more than one topic or not linked in any work topic is refused with the reason (name the topic
+with `in <topic id>`). `LINK: <ref> as work` in home names its target with `in <topic id>`.
+Home itself still holds no work. A home `ASSIGN:` or `PHASE:` for an item not linked in the
+target work topic links it there as work first; if the item is open work in another topic,
+the existing one-step move is used. `LINK: <ref> as work in <topic id>` moves an existing open
+work link with its phase, assignees, its issue's PRs, build record
 and owed rows to the target in one step, leaving a reference in the old topic and posting a
 move notice in both; `LINK: <ref> as tracking in <topic id>` moves a tracking link and its
 reviewers the same way. `UNLINK:` removes the link from the target topic and ends any build
@@ -701,9 +704,9 @@ build record and stops the old developer, and `PHASE: <ref> blocked` stops a run
 a line written in that topic does. Home-targeted lines keep the admin approval check but skip
 the topic placement request and plan-assignment refusal (home is the placement and plan
 authority). Only the home coordinator may name another topic; a work-topic coordinator naming
-a different topic is refused. A targeted line changes the target topic's record; when its
-coordinator should act on it now, home also sends `INSTRUCT: #N ...`, which wakes that topic's
-coordinator for one turn. Topic coordinators respect home's lines in the shared record and
+a different topic is refused. An accepted home `ASSIGN:` wakes that topic's coordinator once,
+with the order as its brief (what `INSTRUCT:` does today); `INSTRUCT: #N ...` stays for orders
+without a control line. Topic coordinators respect home's lines in the shared record and
 home's `INSTRUCT:` messages and do not undo them.
 
 The admin does the same with `/topic #N`, `/link`, `/unlink` and `/phase`; `/topics` and the
@@ -1240,14 +1243,16 @@ cross-role rules so every turn's prompt stays compact:
     there, #1138).
   - `ASSIGN: @<bot> <ref|L1> as <role> [in <topic id>]` — assign a linked item to an agent; a
     developer assignment may add `effort <low|medium|high|xhigh|max>` (#1070); from home the
-    untargeted line follows the item's work topic or `in <topic id>` names it (#1138).
+    untargeted line follows the item's work topic or `in <topic id>` names it (#1138); an
+    item not linked in the target work topic is linked there as work first, and an accepted
+    home assign wakes that topic's coordinator once with the order as its brief (#1156).
   - `UNASSIGN: @<bot> <ref|L1> [as <role>] [in <topic id>]` — remove that agent's assignment
     (all roles when `as` is omitted); home coordinator only across topics (#1138).
   - `PHASE: <ref|L1> <phase> [in <topic id>]` — update item phase (`research`, `design`,
     `development`, `review`, `qa`, `done`, `blocked`). With `blocked`, an optional `— <reason>`
     is recorded on the work item as `blocked_on`; with `design`, `— designer @<alias>` records
     the designer for the design-review gate (#1083); `in <topic id>` targets a work topic from
-    home or stops its build (#1138).
+    home or stops its build (#1138); from home an unlinked item is linked as work first (#1156).
   - `UNLINK: <ref|L1> [in <topic id>]` — remove a link from the target topic (home coordinator
     across topics or the topic itself) and end any build record for it (#1138).
   - `SUBJECT: <one short sentence>` — the topic coordinator (or the admin) sets the topic's

@@ -1917,7 +1917,7 @@ class StateLink:
         lines, handles, refused = self._prepared_lines(chat_id, thread_id, text, named)
         self._record_in_topic(chat_id, thread_id, lines, handles,
                               K.norm(self.channel.config.identity.alias),
-                              refused=refused)
+                              refused=refused, reply_text=text)
 
     async def apply_reply_lines(self, chat_id: int, thread_id: Optional[int], text: str,
                                 named: Optional[list] = None) -> Dict[str, Any]:
@@ -1964,7 +1964,8 @@ class StateLink:
             return out
         await self._apply_topic_lines(chat_id, int(thread_id), lines,
                                       list(handles or ()), by, refused,
-                                      wake=True, out=out, defer_report=True)
+                                      wake=True, out=out, defer_report=True,
+                                      reply_text=text)
         return out
 
     def note_admin_mentions(self, chat_id: int, thread_id: Optional[int],
@@ -2289,6 +2290,7 @@ class StateLink:
                                  wake: bool = True,
                                  out: Optional[Dict[str, Any]] = None,
                                  defer_report: bool = False,
+                                 reply_text: str = "",
                                  design_gate: Any = _OWN_DESIGN_GATE) -> bool:
         """Apply registry lines to the topic a reply was written in (or its home targets).
 
@@ -2311,7 +2313,7 @@ class StateLink:
                 return await self._dispatch_control_lines(
                     chat_id, int(thread_id), lines, handles, by, malformed,
                     wake=wake, out=out, defer_report=defer_report,
-                    design_gate=design_gate)
+                    reply_text=reply_text, design_gate=design_gate)
         return await self._apply_lines_here(
             chat_id, int(thread_id), lines, handles, by, malformed,
             wake=wake, out=out, defer_report=defer_report, from_home=False,
@@ -2709,15 +2711,45 @@ class StateLink:
                 f"{ref} is not linked to a work topic in this project; LINK it with "
                 "`in <topic id>` first")
 
+    def _home_topic_link(self, thread_id: int, ref: str) -> Any:
+        """The link *ref* names in the topic record, or None (#1156)."""
+        store = self.store
+        if store is None:
+            return None
+        raw = store.read(K.topic(int(thread_id)))
+        if not isinstance(raw, dict):
+            return None
+        from swarmly.state.records import RecordError, Topic
+        try:
+            topic = Topic.from_dict(raw)
+        except RecordError:
+            return None
+        return self._ops(int(thread_id)).find(topic, str(ref or ""))
+
+    def _home_needs_work_link(self, thread_id: int, ref: str) -> bool:
+        """Whether *ref* is not linked at all in *thread_id* (#1156)."""
+        return self._home_topic_link(int(thread_id), ref) is None
+
+    def _home_order_item(self, thread_id: int, line: Any) -> Optional[Tuple[str, int]]:
+        """The GitHub item named by an accepted home line in *thread_id* (#1156)."""
+        link = self._home_topic_link(
+            int(thread_id), str(getattr(line, "ref", "") or ""))
+        if link is None:
+            return None
+        from swarmly.state.approvals import parse_github_item
+        item = parse_github_item(link.ref)
+        return (item[0].lower(), int(item[1])) if item else None
+
     async def _dispatch_control_lines(self, chat_id: int, thread_id: int, lines: list,
                                       handles: list, by: str,
                                       malformed: List[Tuple[str, str]], *,
                                       wake: bool = True,
                                       out: Optional[Dict[str, Any]] = None,
                                       defer_report: bool = False,
+                                      reply_text: str = "",
                                       design_gate: Any = None) -> bool:
         """Apply lines that name (or follow) another topic, keeping their order (#1138)."""
-        from swarmly.state.links import describe_line
+        from swarmly.state.links import AssignLine, LinkLine, PhaseLine, describe_line
         store = self.store
         if store is None or not store.ready:
             return False
@@ -2735,6 +2767,7 @@ class StateLink:
         all_refusals: List[Tuple[str, str]] = []
         ok_all = True
         pending_handles = list(handles or ())
+        remote_orders: Dict[int, List[Tuple[Any, Any]]] = {}
         for line in lines:
             target = int(getattr(line, "target", 0) or 0)
             if home_entry:
@@ -2756,6 +2789,12 @@ class StateLink:
             if use_handles:
                 pending_handles = []
             batch = [line]
+            if mode == "remote" and isinstance(line, (AssignLine, PhaseLine)) \
+                    and self._home_needs_work_link(target_tid, line.ref):
+                # #1156: a home assign/phase for an item not linked in the target work
+                # topic links it there as work first (moving an existing work link in the
+                # one-step move).
+                batch.insert(0, LinkLine(line.ref, "work", "", int(target_tid)))
             sub_out: Dict[str, Any] = {}
             try:
                 ok = await self._apply_lines_here(
@@ -2777,9 +2816,39 @@ class StateLink:
                 sub_done += ["refused: not applied"] * (len(sub_lines) - len(sub_done))
             final_lines.extend(sub_lines)
             final_done.extend(sub_done[:len(sub_lines)])
+            if mode == "remote":
+                line_done = next((done for one, done in zip(sub_lines, sub_done)
+                                  if one is line), "refused: not applied")
+                if not (isinstance(line_done, str)
+                        and line_done.startswith("refused:")):
+                    remote_orders.setdefault(target_tid, []).append((line, line_done))
             for pair in sub_out.get("refusals") or ():
                 if tuple(pair) not in all_refusals:
                     all_refusals.append(tuple(pair))
+        if remote_orders:
+            wake_order = getattr(self.channel, "_queue_home_order_wake", None)
+            if callable(wake_order):
+                for target_tid, accepted in remote_orders.items():
+                    item = None
+                    for line, _done in accepted:
+                        if isinstance(line, AssignLine):
+                            item = self._home_order_item(target_tid, line)
+                            if item is not None:
+                                break
+                    if item is None:
+                        continue
+                    brief = "\n".join(describe_line(line) for line, _done in accepted)
+                    try:
+                        await wake_order(
+                            chat_id=int(chat_id), thread_id=int(target_tid),
+                            repo=item[0], number=item[1], brief=brief,
+                            source_chat=int(chat_id), source_thread=thread_id,
+                            project=str(getattr(project, "key", "") or ""),
+                            reply_text=reply_text)
+                    except Exception:              # noqa: BLE001 - the line stands
+                        logger.warning(
+                            "registry: could not wake the coordinator for a home order",
+                            exc_info=True)
         if pending_handles:
             extra: Dict[str, Any] = {}
             try:
@@ -3132,7 +3201,8 @@ class StateLink:
 
     def _record_in_topic(self, chat_id: int, thread_id: Optional[int], lines: list,
                          handles: list, by: str,
-                         refused: Optional[List[Tuple[str, str]]] = None) -> None:
+                         refused: Optional[List[Tuple[str, str]]] = None, *,
+                         reply_text: str = "") -> None:
         store = self.store
         malformed = list(refused or [])
         if store is None or not store.ready or thread_id is None \
@@ -3162,7 +3232,7 @@ class StateLink:
             return
         self._spawn(self._apply_topic_lines(chat_id, int(thread_id), lines,
                                             list(handles or ()), by, malformed,
-                                            wake=True))
+                                            wake=True, reply_text=reply_text))
 
     def _topic_coordinator_aliases(self, chat_id: int, thread_id: Optional[int]) -> Set[str]:
         """Aliases that may coordinate this chat topic, as this lease holder sees them."""
