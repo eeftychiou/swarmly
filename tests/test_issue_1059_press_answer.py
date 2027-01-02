@@ -512,6 +512,69 @@ class PressAnswerTests(unittest.IsolatedAsyncioTestCase):
                 channel._topic_card_lock.release()
                 await asyncio.wait_for(asyncio.gather(*tasks), 5)
 
+    async def test_owed_refresh_refused_under_lock_adds_no_please_wait_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            owed = cards_mod.Card(
+                id="owed1150", kind=cards_mod.OWED, chat_id=GROUP,
+                thread_id=TOPIC, message_id=113, text="owed")
+            channel._topic_cards[owed.id] = owed
+            channel._owed_refresh_last_at = 0.0
+            await channel._topic_card_lock.acquire()
+            cb, answered = callback(cards_mod.callback_data("refresh", owed.id))
+            task = asyncio.create_task(channel._on_aiogram_callback(cb))
+            try:
+                for _ in range(20):
+                    if answered:
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(answered and "refreshing" in answered[0].lower(),
+                                f"the refresh press was not acked: {answered}")
+                # A racing Refresh takes the cooldown while this one waits for the lock.
+                channel._owed_refresh_last_at = channel._clock()
+            finally:
+                channel._topic_card_lock.release()
+            await asyncio.wait_for(task, 5)
+            shown = [str(edit.get("text") or "") for edit in channel.bot.edits]
+            shown += [str(text) for text, _kw in channel.captured]
+            self.assertFalse(any("please wait" in text.lower() for text in shown),
+                             f"a refused refresh added a paced edit/notice: {shown}")
+            self.assertEqual(channel.bot.edits, [],
+                             f"the refused refresh edited the card: {channel.bot.edits}")
+
+    async def test_double_refresh_on_owed_card_adds_no_please_wait_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            owed = cards_mod.Card(
+                id="owed1150b", kind=cards_mod.OWED, chat_id=GROUP,
+                thread_id=TOPIC, message_id=114, text="owed")
+            channel._topic_cards[owed.id] = owed
+            channel._owed_refresh_last_at = 0.0
+            await channel._topic_card_lock.acquire()
+            cb1, ans1 = callback(cards_mod.callback_data("refresh", owed.id))
+            cb2, ans2 = callback(cards_mod.callback_data("refresh", owed.id))
+            tasks = [
+                asyncio.create_task(channel._on_aiogram_callback(cb1)),
+                asyncio.create_task(channel._on_aiogram_callback(cb2)),
+            ]
+            try:
+                for _ in range(20):
+                    if ans1 and ans2:
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(ans1 and ans2,
+                                f"the Refresh presses were not both answered: "
+                                f"{ans1} {ans2}")
+            finally:
+                channel._topic_card_lock.release()
+            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+            shown = [str(edit.get("text") or "") for edit in channel.bot.edits]
+            shown += [str(text) for text, _kw in channel.captured]
+            self.assertEqual(len(channel.bot.edits), 1,
+                             f"the double Refresh made extra edits: {channel.bot.edits}")
+            self.assertFalse(any("please wait" in text.lower() for text in shown),
+                             f"the double Refresh added please-wait text: {shown}")
+
     async def test_outcome_keyword_inside_quoted_title_does_not_add_edit(self):
         adapter = Scripted("NEW_TOPIC: Fix error handling\nCompare the two APIs.",
                            "REPORT_BACK: done")

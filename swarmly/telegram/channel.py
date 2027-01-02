@@ -33623,11 +33623,11 @@ class AgentChannel:
         "failed", "refused", "waiting", "not on this card", "no chosen", "no dismiss",
         "not valid", "already open work", "linked in", "replaced by", "error",
     )
-    #: Refusals of a press on a card that is already finished; the card already says so.
+    #: Refusals of a press that need not change the card; the card already shows its state.
     _NOOP_PRESS_REFUSALS = (
         "already opened", "already handled", "was dismissed", "no longer live",
         "not on this card", "step is no longer active", "not for this card",
-        "has no dismiss button", "card is not valid",
+        "has no dismiss button", "card is not valid", "please wait",
     )
 
     @staticmethod
@@ -33695,7 +33695,8 @@ class AgentChannel:
 
         A handler that already edited the card or inbox during the press has shown its
         outcome: only notable failures/routing detail are added, as a suffix to the text
-        it wrote (never replacing it). A finished-card no-op refusal changes nothing.
+        it wrote (never replacing it). A no-op refusal (including an OWED refresh cooldown
+        reached under the lock by a racing press) changes nothing.
         """
         text = str(text or "").strip()
         if card is None or not text:
@@ -33706,9 +33707,7 @@ class AgentChannel:
             edited = self._card_edited_since(card, mark)
             if edited and not self._outcome_notable(text):
                 return
-            terminal = card.state in (cards_mod.OPENED, cards_mod.DISMISSED,
-                                      getattr(cards_mod, "HANDLED", "handled"))
-            if not edited and terminal and self._noop_press_refusal(text):
+            if not edited and self._noop_press_refusal(text):
                 return
             base = self._last_shown_press_text(card)
             shown = (base.rstrip() + "\n\n" + text).strip()
@@ -33867,6 +33866,8 @@ class AgentChannel:
                         return None, (card, card_record,
                                       "That card was replaced by the current home "
                                       "coordinator.")
+                    # The active coordinator's own shared record vanished (e.g. an
+                    # outsider deleted the ANYONE key): proceed from the local card.
             else:
                 problem = self._home_card_problem(
                     card, card_record, allow_handled=(action == "move"))
@@ -33998,7 +33999,7 @@ class AgentChannel:
             return refusal
         ack = ("Checking that card..." if old is not None
                else self._topic_card_ack(card, action, choice))
-        tracked = key if key is not None else None
+        tracked = key
         if tracked is not None:
             self._presses_in_flight.add(tracked)
         async with self._press_scope(announce, ack, tracked):
@@ -45752,7 +45753,12 @@ class AgentChannel:
 
     @staticmethod
     def _control_outcome_redundant(text: str) -> bool:
-        """An outcome already carried by the control note/dashboard or the post itself."""
+        """An outcome already carried by the control note/dashboard or the post itself.
+
+        A plain ``<Label> done.`` is also hidden for report controls that leave no CONTROL
+        note (e.g. a page-only report with a value): the dashboard redraw still shows the
+        new state, so no second paced notice is posted.
+        """
         low = str(text or "").strip().lower()
         if not low or low.endswith("offered"):
             return True
