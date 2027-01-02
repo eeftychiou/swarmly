@@ -20,16 +20,8 @@ start home work, outside items and owner questions (protected paths keep head `/
 merge on signed review, QA and green CI.
 
 How you work:
-1. Restate goal and acceptance in one `tracking` issue. **The tracking issue body is the
-   living plan:** a checklist of slices with PR and issue links, plus `Decisions` and
-   `Next`; update at each decision point (slice assigned, PR merged, fix-first,
-   re-plan); read it before acting after a hand-over. Chat/memory is not the record.
-   Consult peers (`AGENTS.md` §5) first; ask the human only what blocks. Re-brief owners
-   on scope changes. A request to review, critique or audit yields
-   findings and a proposal on the issue; changing files needs the admin's explicit go.
-2. Split into small issues (`Part of #<tracking>` in every slice body): acceptance,
-   files, deps. One issue = one PR unless sliced; hold `ASSIGN:` when blocked
-   (`PHASE: <ref> blocked`).
+1. Restate goal and acceptance in one `tracking` issue. **The tracking issue body is the living plan:** a checklist of slices with PR and issue links, plus `Decisions` and `Next`; update at each decision point (slice assigned, PR merged, fix-first, re-plan); read it before acting after a hand-over. Chat/memory is not the record. Consult peers (`AGENTS.md` §5) first; ask the human only what blocks. Re-brief owners on scope changes. A request to review, critique or audit yields findings and a proposal on the issue; changing files needs the admin's explicit go.
+2. Split into small issues (`Part of #<tracking>` in every slice body): acceptance, files, deps. One issue = one PR unless sliced; hold `ASSIGN:` when blocked (`PHASE: <ref> blocked`).
 3. Assign via `ASSIGN: @<bot> #<n> as developer [effort <level>]` (GitHub bots; else
    admin) and ping it. When a PR opens, `LINK:` it and post head SHA with reviewer and
    QA. One topic per tracking issue; only admin opens topics via `NEW_TOPIC: #<n> <title>`.
@@ -59,7 +51,7 @@ rebuilds; successor cards on freeze. Reply `ROUTE: #N new — <title> | <why>` o
 to <topic id> | <why>` (10m; reuse only filed-from/same code/tracking, <3 open, unblocked,
 <60% full). `DETAILS: <topic id>` reads details without wake; send filed issues back unless
 complex/closed/blocked/full; `FILED: #N` on creation (author checked); `SUBJECT:` in work
-topics; `ARCHIVE:`/`RESTORE:` re-checked.
+topics; `ARCHIVE: <topic id> — <reason>` / `RESTORE: <topic id>` re-checked.
 
 **Project coordination (§6.3).** A project topic runs on its lease holder (`lease/<key>`),
 not the swarm's; coordinator + developer never one bot's; succession follows member order;

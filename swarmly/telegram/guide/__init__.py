@@ -16,11 +16,12 @@ It is kept in step with ``docs/telegram/COMMANDS.md`` and ``MENU_COMMANDS`` by
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
 #: The package that holds the markdown guide (and therefore travels in the wheel).
 PACKAGE = __name__
@@ -125,16 +126,75 @@ def entries() -> List[GuideEntry]:
     return parse_entries(read_guide(), source=GUIDE_NAME)
 
 
-def guide_line() -> str:
-    """The one line every turn's brief carries: absolute path and the read/cite rule."""
-    return f"Swarmly user guide: {guide_path()} — {GUIDE_RULE}."
+def workspace_guide_path(workspace: Optional[str] = None) -> Optional[str]:
+    """The repo copy of the guide inside *workspace*, if there is a readable one (#1152)."""
+    if not workspace:
+        return None
+    candidate = (Path(str(workspace)).expanduser() / "swarmly" / "telegram"
+                 / "guide" / GUIDE_NAME)
+    return str(candidate.resolve()) if _readable_file(candidate) else None
+
+
+def _readable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
+def _in_sandbox(path: Path, sandbox: Any) -> Optional[str]:
+    """*path* as the sandbox sees it when it is mounted there, else None."""
+    mapper = getattr(sandbox, "map_cwd", None)
+    if callable(mapper):
+        try:
+            return str(mapper(str(path)))
+        except Exception:                          # noqa: BLE001 - not mounted
+            return None
+    return None
+
+
+def readable_guide_path(workspace: Optional[str] = None,
+                        sandbox: Optional[Any] = None) -> Optional[str]:
+    """The guide path a turn can read, or None when neither copy is reachable (#1152).
+
+    A swarmly checkout in the turn's workspace carries its own copy, which the bot can read
+    inside its folder; otherwise the installed package path is named only when the turn can
+    reach it (no sandbox, or a folder the sandbox mounts, given as the container sees it).
+    """
+    candidates: List[Path] = []
+    local = workspace_guide_path(workspace)
+    if local is not None:
+        candidates.append(Path(local))
+    candidates.append(Path(guide_path()))
+    for candidate in candidates:
+        if not _readable_file(candidate):
+            continue
+        if sandbox is None:
+            return str(candidate.resolve())
+        mapped = _in_sandbox(candidate, sandbox)
+        if mapped is not None:
+            return mapped
+    return None
+
+
+def guide_line(workspace: Optional[str] = None,
+               sandbox: Optional[Any] = None) -> str:
+    """The one line every turn's brief carries: readable path and the read/cite rule.
+
+    Empty when the guide path cannot be read from the turn's workspace/sandbox (#1152)."""
+    path = readable_guide_path(workspace=workspace, sandbox=sandbox)
+    if not path:
+        return ""
+    return f"Swarmly user guide: {path} — {GUIDE_RULE}."
+
+
+_APPENDED_GUIDE = re.compile(
+    r"\n\nSwarmly user guide: [^\n]* — " + re.escape(GUIDE_RULE) + r"\.\Z")
 
 
 def strip_guide_line(text: str) -> str:
     """*text* without the trailing guide line the transport appends to a turn brief."""
-    raw = str(text or "")
-    suffix = "\n\n" + guide_line()
-    return raw[:-len(suffix)] if raw.endswith(suffix) else raw
+    return _APPENDED_GUIDE.sub("", str(text or ""))
 
 
 def command_names(text: str) -> set:

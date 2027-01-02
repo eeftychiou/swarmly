@@ -19590,7 +19590,10 @@ class AgentChannel:
                      "use only the tools this answer needs. Do not open topics or change "
                      "settings; to ask a project coordinator a question, start your reply "
                      "with POST_TO_TOPIC: <topic id>.]")
-        text = f"{text}\n\n{guide_mod.guide_line()}"
+        guide = self._turn_guide_line(
+            workdir if workdir is not None else str(self._shared_cwd()))
+        if guide:
+            text = f"{text}\n\n{guide}"
         incoming = IncomingMessage(
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
@@ -29743,8 +29746,14 @@ class AgentChannel:
                 "Summarise the backlog and propose which items should be approved; do not "
                 "LINK or ASSIGN until the admin approves an item, and do not open a topic "
                 "on your own.")
+        workspace = None
+        try:
+            workspace = str(self._workdir_for(home, thread, create=False))
+        except Exception:                          # noqa: BLE001 - fall back to shared folder
+            workspace = None
+        guide = self._turn_guide_line(workspace)
         incoming = IncomingMessage(
-            text=f"{text}\n\n{guide_mod.guide_line()}", author_alias="GitHub",
+            text=(f"{text}\n\n{guide}" if guide else text), author_alias="GitHub",
             context_id=context_for(home, thread, home),
             project=project.key, project_repo=str(project.repo or ""))
         try:
@@ -36564,8 +36573,9 @@ class AgentChannel:
             prompt = (
                 "[Topic archive check. Code found topics of project "
                 f"'{pkey}' that look closed or inactive. Reply with one line per topic you "
-                "want to archive: `ARCHIVE: <topic id> — <reason>` (a short reason is "
-                "required), or NO_REPLY to leave them open. Code checks every topic again: "
+                "want to archive: `ARCHIVE: <topic id> — <reason>` (a short reason; a bare "
+                "line uses \"finished (coordinator)\"), or NO_REPLY to leave them open. "
+                "Code checks every topic again: "
                 "never the home topic, Admin inbox, Swarm pulse, another project, a topic "
                 "with open work, an open owed row, an unanswered question or a running "
                 "turn.]")
@@ -39590,8 +39600,14 @@ class AgentChannel:
         try:
             from swarmly.telegram.topics import context_for
             adapter = self._adapter_for(chat_id, thread_id)
+            workspace = None
+            try:
+                workspace = str(self._workdir_for(chat_id, thread_id, create=False))
+            except Exception:                      # noqa: BLE001 - fall back to shared folder
+                workspace = None
+            guide = self._turn_guide_line(workspace)
             incoming = IncomingMessage(
-                text=f"{text}\n\n{guide_mod.guide_line()}",
+                text=(f"{text}\n\n{guide}" if guide else text),
                 author_alias="GitHub",
                 context_id=context_for(chat_id, thread_id, home),
                 project=(project.key if project is not None else card.project),
@@ -45086,6 +45102,12 @@ class AgentChannel:
             lent = self.project_coverage(project.key).acting.get(alias) or []
             return own + [role for role in lent if role not in own]
         return []
+
+    def _turn_guide_line(self, workspace: Optional[str] = None) -> str:
+        """The turn header's guide line, naming a path this turn can actually read (#1152)."""
+        return guide_mod.guide_line(
+            workspace=workspace or str(self._shared_cwd()),
+            sandbox=getattr(self.adapter, "sandbox", None))
 
     def _role_brief(self, chat_id: Optional[int] = None,
                     thread_id: Optional[int] = None) -> Optional[str]:

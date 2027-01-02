@@ -1,8 +1,9 @@
 """Topic archive control lines and defaults (#1021).
 
 The home coordinator archives a topic with a reply line ``ARCHIVE: <topic id> — <reason>``
-and restores one with ``RESTORE: <topic id>``. The parsing is pure here, like the ROUTE
-lines in :mod:`home_coordinator`; the channel validates and applies every line again.
+(or a bare ``ARCHIVE: <topic id>``, which takes :data:`DEFAULT_ARCHIVE_REASON`) and restores
+one with ``RESTORE: <topic id>``. The parsing is pure here, like the ROUTE lines in
+:mod:`home_coordinator`; the channel validates and applies every line again.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import List, Tuple
 
+#: The reason a bare ``ARCHIVE: <topic id>`` line records (#1152).
+DEFAULT_ARCHIVE_REASON = "finished (coordinator)"
 #: Proposed defaults (the admin may change both on the project record).
 DEFAULT_CLOSED_HOURS = 24.0
 DEFAULT_INACTIVE_DAYS = 7.0
@@ -65,10 +68,7 @@ def parse_archive_lines_with_refusals(text: str
         if tid <= 0:
             refused.append((raw, "malformed ARCHIVE line"))
             continue
-        reason = clean_reason(match.group(2) or "")
-        if not reason:
-            refused.append((raw, "ARCHIVE needs a reason (ARCHIVE: <topic id> — <reason>)"))
-            continue
+        reason = clean_reason(match.group(2) or "") or DEFAULT_ARCHIVE_REASON
         out.append(ArchiveLine(tid, reason))
     return out, refused
 
