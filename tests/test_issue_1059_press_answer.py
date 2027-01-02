@@ -463,6 +463,102 @@ class PressAnswerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(channel.bot.edits), edits_before,
                              f"a refused dismiss edited the card: {channel.bot.edits}")
 
+    async def test_refusals_answered_before_held_card_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            opened = cards_mod.Card(
+                id="opened1059", kind=cards_mod.SUGGESTION, chat_id=GROUP,
+                thread_id=TOPIC, message_id=111, state=cards_mod.OPENED,
+                opened_thread_id=42, title="already open", brief="b", project="app")
+            appr = cards_mod.Card(
+                id="appr1059", kind=cards_mod.APPROVAL, chat_id=GROUP,
+                thread_id=TOPIC, message_id=112, repo=REPO,
+                items=["#5 Handled item (issue)"], item_states={"0": "approved"},
+                text="needs approval")
+            owed = cards_mod.Card(
+                id="owed1059", kind=cards_mod.OWED, chat_id=GROUP,
+                thread_id=TOPIC, message_id=113, text="owed")
+            for card in (opened, appr, owed):
+                channel._topic_cards[card.id] = card
+            channel._owed_refresh_last_at = channel._clock()
+            edits_before = len(channel.bot.edits)
+            await channel._topic_card_lock.acquire()
+            cb_open, ans_open = callback(cards_mod.callback_data("open", opened.id))
+            cb_item, ans_item = callback(
+                cards_mod.callback_data("approve", appr.id, "0"))
+            cb_owed, ans_owed = callback(
+                cards_mod.callback_data("refresh", owed.id))
+            tasks = [
+                asyncio.create_task(channel._on_aiogram_callback(cb_open)),
+                asyncio.create_task(channel._on_aiogram_callback(cb_item)),
+                asyncio.create_task(channel._on_aiogram_callback(cb_owed)),
+            ]
+            try:
+                for _ in range(50):
+                    if ans_open and ans_item and ans_owed:
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(ans_open and "already opened" in ans_open[0].lower(),
+                                f"opened-card refusal waited on the lock: {ans_open}")
+                self.assertTrue(ans_item and "already handled" in ans_item[0].lower(),
+                                f"handled-item refusal waited on the lock: {ans_item}")
+                self.assertTrue(ans_owed and "please wait" in ans_owed[0].lower(),
+                                f"cooldown refusal waited on the lock: {ans_owed}")
+                self.assertTrue(all(task.done() for task in tasks),
+                                "a refusal waited on the held card lock")
+                self.assertEqual(len(channel.bot.edits), edits_before,
+                                 f"a refusal edited the card: {channel.bot.edits}")
+            finally:
+                channel._topic_card_lock.release()
+                await asyncio.wait_for(asyncio.gather(*tasks), 5)
+
+    async def test_outcome_keyword_inside_quoted_title_does_not_add_edit(self):
+        adapter = Scripted("NEW_TOPIC: Fix error handling\nCompare the two APIs.",
+                           "REPORT_BACK: done")
+        channel, bot = channel_with(adapter)
+        await channel.handle_event(
+            ask("@HermesBot look into it", thread_id=9400, message_id=7))
+        await drain(channel)
+        buttons = flatten(bot.sent[-1]["reply_markup"])
+        cb, answered = callback(buttons[0][1])
+        edits_before = len(bot.edits)
+        await channel._on_aiogram_callback(cb)
+        await drain(channel)
+        self.assertTrue(answered, "the press was not answered")
+        self.assertEqual(len(bot.edits) - edits_before, 1,
+                         f"a quoted title keyword added an edit: {bot.edits}")
+        self.assertIn("✅ Opened: https://t.me/c/", str(bot.edits[-1]["text"]))
+
+    async def test_inbox_deleted_card_press_makes_no_edit_or_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            deleted = []
+
+            async def delete_message(**kwargs):
+                deleted.append(kwargs)
+                return True
+
+            channel.bot.delete_message = delete_message
+            channel._admin_inbox_thread_id = 50
+            card = cards_mod.Card(
+                id="inbox1059", kind=cards_mod.SUGGESTION, chat_id=GROUP,
+                thread_id=50, message_id=500, title="Inbox card", brief="b",
+                project="app")
+            channel._topic_cards[card.id] = card
+            edits_before = len(channel.bot.edits)
+            sends_before = len(channel.captured)
+            cb, answered = callback(
+                cards_mod.callback_data("dismiss", card.id))
+            await channel._on_aiogram_callback(cb)
+            self.assertTrue(deleted, "the inbox card was not deleted")
+            self.assertTrue(answered, "the press was not answered")
+            self.assertEqual(len(channel.bot.edits), edits_before,
+                             f"a deleted inbox card was edited: {channel.bot.edits}")
+            new_sends = channel.captured[sends_before:]
+            self.assertFalse(any("dismissed" in str(text).lower()
+                                 for text, _kw in new_sends),
+                             f"a notice was posted for a deleted inbox card: {new_sends}")
+
 class DashboardOrderTests(unittest.TestCase):
     def _channel(self):
         channel = make_channel(make_config(
@@ -498,9 +594,12 @@ class DashboardOrderTests(unittest.TestCase):
                            if not t.done()]
                 if pending:
                     await asyncio.gather(*pending)
-            outcome = [str(m.get("text") or "") for m in channel._test_sender.sent]
-            self.assertTrue(any("Pause done" in text for text in outcome),
-                            f"the control outcome was not shown: {outcome}")
+            notes = [str(m.get("text") or "") for m in channel._test_sender.sent]
+            self.assertTrue(any("CONTROL bot.pause" in text and "state=done" in text
+                                for text in notes),
+                            f"the control outcome was not shown: {notes}")
+            self.assertFalse(any("pause done" in text.lower() for text in notes),
+                             f"a redundant outcome notice was posted: {notes}")
 
         run(go())
 
