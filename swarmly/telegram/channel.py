@@ -9246,7 +9246,11 @@ class AgentChannel:
         return want in {K.norm(str(c or "").strip().lstrip("@")) for c in candidates if c}
 
     async def _stop_build_for_hold(self, event: Any) -> bool:
-        """#1057: a coordinator hold while a build turn runs stops the turn (not queued)."""
+        """#1154: a ``PHASE: <ref> blocked`` line stops only that item's running build.
+
+        Words alone ("hold", "stop", "wait") stop nothing; an UNASSIGN or a reassignment
+        ends the build record and stops the turn through :func:`builds.sync_turns`.
+        """
         mapping = getattr(self, "_turn_builds", None)
         if not mapping or not getattr(event, "author_is_bot", False):
             return False
@@ -9268,27 +9272,33 @@ class AgentChannel:
                 or low.startswith("stopped "):
             return False
         from swarmly.state.links import PhaseLine, parse_lines
-        lines = parse_lines(text)
-        blocked = any(isinstance(line, PhaseLine) and str(line.phase).lower() == "blocked"
-                      for line in lines)
-        if not (blocked
-                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:hold|holding)"
-                             r"(?:\s+(?:off|on|the|this|that|#|until|for)|[.!?]?$)",
-                             prose)
-                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:stop|abort|wait)\b",
-                             prose)
-                or re.search(r"(?i)\bdo(?:n't| not) (?:start|build|continue)\b",
-                             prose)):
+        from swarmly.telegram import builds as builds_mod
+        blocked = [line for line in parse_lines(text)
+                   if isinstance(line, PhaseLine) and str(line.phase).lower() == "blocked"]
+        if not blocked:
             return False
         who = self._alias_for(event)
         if not self._coordinator_author(event, who):
             return False
-        for task in running:
+        default_repo = builds_mod._default_repo(self, event)
+        wanted: Set[Tuple[str, int]] = set()
+        for line in blocked:
+            thread_id = int(getattr(line, "target", 0) or 0) or event.thread_id
+            links = builds_mod._topic_links(self, thread_id)
+            item = builds_mod._resolve_ref(line.ref, links, default_repo)
+            if item is not None:
+                wanted.add((str(item[0]).lower(), int(item[1])))
+        stopped = [task for task in running
+                   if any((str(repo).lower(), int(number)) in wanted
+                          for repo, number in (mapping.get(task) or ()))]
+        if not stopped:
+            return False
+        for task in stopped:
             self._stopping_turns.add(task)
             task.cancel()
-        self.stats.stopped += len(running)
-        logger.info("build: %s stopped its build turn on a hold from %s",
-                    self.config.identity.alias, who or "the coordinator")
+        self.stats.stopped += len(stopped)
+        logger.info("build: %s stopped %d build turn(s) on a blocked phase from %s",
+                    self.config.identity.alias, len(stopped), who or "the coordinator")
         await self.send(
             f"⏹ {self.config.identity.alias} stopped its build turn: hold from "
             f"{who or 'the coordinator'}.",
