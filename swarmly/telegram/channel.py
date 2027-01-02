@@ -33310,11 +33310,13 @@ class AgentChannel:
         """NEW_TOPIC: post a suggestion or topic-choice card; nothing posts or opens until tap."""
         if event.thread_id is not None and self._is_home_topic(event.chat_id, event.thread_id):
             # #1155: in a home topic, home opens topics only with ROUTE: — never a second card.
-            match = re.search(r"#(\d+)\b", f"{title}\n{brief}")
-            if match is not None:
-                route_line = f"ROUTE: #{match.group(1)} new — {title}"
-                if await self._process_route_reply_text(event, route_line):
-                    return None
+            # Only the title's items count (#948); emit one ROUTE line per ref so multi-item
+            # titles group into one topic, and only send ROUTE advice when no ref was found.
+            refs = issue_refs(title)
+            if refs:
+                route_lines = "\n".join(f"ROUTE: {ref} new — {title}" for ref in refs)
+                await self._process_route_reply_text(event, route_lines)
+                return None
             return await self.send(
                 "In a home topic, open topics only with `ROUTE: #N new — <title> | <why>` "
                 "or `ROUTE: #N to <topic id> | <why>` (never `NEW_TOPIC:`).",
@@ -39457,6 +39459,15 @@ class AgentChannel:
                     deadline = float(req.get("deadline") or 0.0)
                 except (TypeError, ValueError):
                     deadline = 0.0
+                linked = existing if existing is not None else self._linked_topic(
+                    f"#{number}", repo=repo)
+                if linked is not None:
+                    # #1155: never let the deadline fallback move an item out of its open work topic.
+                    continue
+                if self._has_pending_topic_card(
+                        repo, number, str(getattr(project, "key", "") or "")):
+                    # #1155: hold the deadline fallback while the admin's topic card is open.
+                    continue
                 if deadline and now >= deadline:
                     builder = hc.active_build(self, project, repo, number)
                     dep_kw = await self._dependency_open_kwargs(repo, number)

@@ -75,20 +75,48 @@ class TestHomeRouteOnlyCardCheck(unittest.TestCase):
             self.assertEqual(len(routed), 1)
             self.assertIn("ROUTE: #623 new", routed[0])
 
-            # Without an item ref, home gets ROUTE advice and no card is created.
-            ev_no_item = event(
+            # Multi-item title emits one ROUTE line per ref in title.
+            routed.clear()
+            ev_multi = event(
+                "NEW_TOPIC: #623 and #626 Fix",
+                author_id=202,
+                username="ClaudeBot",
+                thread_id=HOME_TOPIC,
+                message_id=403,
+            )
+            run(channel._suggest_topic(ev_multi, "#623 and #626 Fix", "Brief"))
+            self.assertEqual(channel._topic_cards, {})
+            self.assertEqual(len(routed), 1)
+            self.assertIn("ROUTE: #623 new — #623 and #626 Fix", routed[0])
+            self.assertIn("ROUTE: #626 new — #623 and #626 Fix", routed[0])
+
+            # Ref only in brief is ignored (#948); sends ROUTE advice and creates no card.
+            channel._test_sender.sent.clear()
+            routed.clear()
+            ev_brief_only = event(
                 "NEW_TOPIC: General cleanup",
                 author_id=202,
                 username="ClaudeBot",
                 thread_id=HOME_TOPIC,
-                message_id=402,
+                message_id=404,
             )
-            run(channel._suggest_topic(ev_no_item, "General cleanup", "Brief"))
+            run(channel._suggest_topic(ev_brief_only, "General cleanup", "See #999"))
+            self.assertEqual(routed, [])
             self.assertEqual(channel._topic_cards, {})
             self.assertTrue(
                 any("ROUTE:" in str(msg) for msg in channel._test_sender.sent),
                 channel._test_sender.sent,
             )
+
+            # Refused route line does not emit a second generic ROUTE advice notice.
+            channel._test_sender.sent.clear()
+
+            async def fake_route_refused(ev, text):
+                return 0
+
+            channel._process_route_reply_text = fake_route_refused
+            run(channel._suggest_topic(ev_home, "#623 Fix", "Brief"))
+            self.assertEqual(channel._test_sender.sent, [])
 
     def test_tapped_suggestion_and_choice_cards_check_existing_topic(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +208,80 @@ class TestHomeRouteOnlyCardCheck(unittest.TestCase):
             channel._linked_topic = lambda about, repo=None: None
             self.assertEqual(run(channel._route_requests_tick(now=now)), 1)
             self.assertEqual(len(turns), 1)
+
+    def test_recover_waiting_issues_holds_deadline_for_open_topic_and_pending_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            from swarmly.state import approvals as approvals_mod
+
+            channel = _make_home_channel(tmp)
+            store = MemoryStore("Claude", MemoryLog())
+            run(store.start())
+            run(store.claim_lease(60.0))
+            channel.state_link.store = store
+            channel._message_store = lambda: store
+            now = 10_000.0
+            repo = "eeftychiou/swarmly"
+            run(approvals_mod.record_approval(
+                store, repo, 623, by="admin:1", source="admin-message"
+            ))
+            run(store.write(K.waiting(repo, 623), {
+                "number": 623,
+                "title": "Fix #623",
+                "ref": f"https://github.com/{repo}/issues/623",
+                "kind": "issue",
+                "project": "alpha",
+                "by": "admin:1",
+            }))
+            run(store.write(K.route(repo, 623), {
+                "id": "req-623",
+                "repo": repo,
+                "number": 623,
+                "project": "alpha",
+                "home_chat": GROUP,
+                "home_thread": HOME_TOPIC,
+                "requested_at": now - hc.ROUTE_TIMEOUT_SECONDS - 60,
+                "deadline": now - 10,
+            }))
+
+            opened = []
+
+            async def fake_open(*args, **kwargs):
+                opened.append((args, kwargs))
+                return True, "ok", 999, "new"
+
+            channel._open_issue_topic = fake_open
+            channel._item_placed_in_topic = lambda *a, **kw: _async_val(False)
+            channel._tracking_approval = lambda *a, **kw: _async_val((None, ""))
+            channel._dependency_open_kwargs = lambda *a, **kw: _async_val({})
+            channel._home_location = lambda proj: (GROUP, HOME_TOPIC)
+            channel._message_clock = lambda: now
+            channel._home_coord_holder_ready = lambda: True
+
+            # B1: open work topic holds the deadline fallback (no new/moved topic).
+            channel.state_link.open_work_topic = lambda ref: WORK_TOPIC
+            run(channel._recover_waiting_issues())
+            self.assertEqual(opened, [])
+
+            # S1: pending topic card holds the deadline fallback.
+            channel.state_link.open_work_topic = lambda ref: None
+            channel._linked_topic = lambda about, repo=None: None
+            card = cards_mod.Card(
+                id="card-623",
+                kind=cards_mod.SUGGESTION,
+                chat_id=GROUP,
+                thread_id=HOME_TOPIC,
+                title="#623 Fix",
+                project="alpha",
+                repo=repo,
+            )
+            channel._topic_cards[card.id] = card
+            run(channel._recover_waiting_issues())
+            self.assertEqual(opened, [])
+
+            # Positive control: with neither open topic nor pending card, deadline opens.
+            channel._topic_cards.clear()
+            run(channel._recover_waiting_issues())
+            self.assertEqual(len(opened), 1)
 
 
 async def _async_val(val):
