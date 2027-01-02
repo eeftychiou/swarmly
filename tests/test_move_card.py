@@ -61,6 +61,13 @@ class _MemStore:
         return out
 
 
+def _shown(channel):
+    """What the admin was shown after a press: card edits and notices."""
+    out = [str(edit.get("text") or "") for edit in getattr(channel.bot, "edits", [])]
+    out += [str(m.get("text") or "") for m in getattr(channel._test_sender, "sent", [])]
+    return "\n".join(out)
+
+
 class MoveCardTests(unittest.TestCase):
     def _channel(self, *, tmp=None, limits=None, store=None):
         extra = {"state": {"dir": str(tmp)}} if tmp else {}
@@ -161,7 +168,8 @@ class MoveCardTests(unittest.TestCase):
             # Admin taps Move here -> atomic move + owed row + both topics notified
             cb_go, ans_go = callback(cards_mod.callback_data("mv_go", card.id))
             run(ch2._on_aiogram_callback(cb_go))
-            self.assertIn("Moved", ans_go[0])
+            self.assertTrue(ans_go, "the press was not answered")
+            self.assertIn("moved", _shown(ch2).lower())
 
             # Second tap does nothing
             cb_again, ans_again = callback(cards_mod.callback_data("mv_go", card.id))
@@ -239,7 +247,8 @@ class MoveCardTests(unittest.TestCase):
             # Step 3: confirm move
             cb3, ans3 = callback(cards_mod.callback_data("mv_go", card.id))
             run(ch_restarted._on_aiogram_callback(cb3))
-            self.assertIn("Moved", ans3[0])
+            self.assertTrue(ans3, "the press was not answered")
+            self.assertIn("moved", _shown(ch_restarted).lower())
             self.assertEqual(
                 Topic.from_dict(store.read(K.topic(43))).links[0].role, "work")
             self.assertEqual(
@@ -306,7 +315,8 @@ class MoveCardTests(unittest.TestCase):
             card_fc.expected_phase = "review"
             cb_fc, ans_fc = callback(cards_mod.callback_data("mv_go", card_fc.id))
             run(ch._on_aiogram_callback(cb_fc))
-            self.assertIn("facts changed", ans_fc[0].lower())
+            self.assertTrue(ans_fc, "the press was not answered")
+            self.assertIn("facts changed", _shown(ch).lower())
             self.assertEqual(Topic.from_dict(store.read(K.topic(41))).links[0].role, "work")
 
             # Link as reference
@@ -314,7 +324,8 @@ class MoveCardTests(unittest.TestCase):
                 GROUP, 43, 41, "https://github.com/eeftychiou/swarmly/issues/946", "Admin inbox"))
             cb_ref, ans_ref = callback(cards_mod.callback_data("mv_ref", card_ref.id))
             run(ch._on_aiogram_callback(cb_ref))
-            self.assertIn("reference", ans_ref[0].lower())
+            self.assertTrue(ans_ref, "the press was not answered")
+            self.assertIn("reference", _shown(ch).lower())
             self.assertEqual(
                 Topic.from_dict(store.read(K.topic(43))).links[0].role, "reference")
             self.assertEqual(
@@ -325,7 +336,8 @@ class MoveCardTests(unittest.TestCase):
                 GROUP, 42, 41, "https://github.com/eeftychiou/swarmly/issues/946", "Admin inbox"))
             cb_dis, ans_dis = callback(cards_mod.callback_data("dismiss", card_dis.id))
             run(ch._on_aiogram_callback(cb_dis))
-            self.assertIn("Dismissed", ans_dis[0])
+            self.assertTrue(ans_dis, "the press was not answered")
+            self.assertIn("dismissed", _shown(ch).lower())
             self.assertEqual(card_dis.state, cards_mod.DISMISSED)
 
             # Target closed refuses move

@@ -231,9 +231,13 @@ class TestTheAiogramCallback(unittest.TestCase):
         channel = self.channel()
         answered = []
         run(channel._on_aiogram_callback(self.callback("ctl:bot.pause", answered)))
-        self.assertEqual(answered, ["Pause done."])
+        self.assertEqual(answered, ["Working on Pause..."])
         self.assertTrue(channel._frozen)
         self.assertTrue(channel.bot.sent[-1]["text"].startswith("⚙️ ℹ️ SWARM"))
+        self.assertTrue(any("CONTROL bot.pause" in str(m.get("text") or "")
+                            and "state=done" in str(m.get("text") or "")
+                            for m in channel._test_sender.sent),
+                        channel._test_sender.sent)
 
     def test_a_strangers_press_is_answered_with_the_refusal(self):
         channel = self.channel()
@@ -291,7 +295,11 @@ class TestTheAiogramCallback(unittest.TestCase):
         callback.answer = answer
         run(channel._on_aiogram_callback(callback))
         self.assertEqual(order, ["answer", "restart"])       # answered, and only then stopped
-        self.assertIn("Restart done", answered[0])
+        self.assertIn("Working on Restart", answered[0])
+        self.assertTrue(any("CONTROL bot.restart" in str(m.get("text") or "")
+                            and "state=done" in str(m.get("text") or "")
+                            for m in channel._test_sender.sent),
+                        channel._test_sender.sent)
         self.assertTrue(channel.restart_requested)
 
 

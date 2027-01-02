@@ -85,6 +85,13 @@ def _button(markup, needle):
     return None
 
 
+def _shown(channel):
+    """What the admin was shown after a press: card edits and notices."""
+    out = [str(edit.get("text") or "") for edit in getattr(channel.bot, "edits", [])]
+    out += [str(text) for text, _kw in getattr(channel, "captured", [])]
+    return "\n".join(out)
+
+
 async def _post_card(channel, project, number, title="New thing", *,
                      kind_word="issue"):
     await channel.post_monitoring_card(
@@ -355,7 +362,8 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             cb2, answered = callback(new_btn[1])
             await channel._on_aiogram_callback(cb2)
             await asyncio.sleep(0)
-            self.assertTrue(answered and "not approved" in answered[0].lower(), answered)
+            self.assertTrue(answered, "the picker press was not answered")
+            self.assertIn("not approved", _shown(channel).lower())
             self.assertEqual(channel.bot.created, [],
                              "an unapproved item opened a new topic")
             self.assertEqual(_open_work(channel, 612), [])
@@ -384,8 +392,8 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             cb2, answered = callback(use[1])
             await channel._on_aiogram_callback(cb2)
             await asyncio.sleep(0)
-            self.assertTrue(answered and "closed or deleted" in answered[0].lower(),
-                            answered)
+            self.assertTrue(answered, "the picker press was not answered")
+            self.assertIn("closed or deleted", _shown(channel).lower())
             self.assertTrue(_waiting_keys(channel),
                             "the closed target did not leave the issue waiting")
             self.assertEqual(channel.bot.created, [])
@@ -491,8 +499,8 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             cb2, answered = callback(new_btn[1])
             await channel._on_aiogram_callback(cb2)
             await asyncio.sleep(0)
-            self.assertTrue(answered and "not approved" in answered[0].lower(),
-                            answered)
+            self.assertTrue(answered, "the picker press was not answered")
+            self.assertIn("not approved", _shown(channel).lower())
             self.assertEqual([tid for tid, _ in _open_work(channel, 630)], [TOPIC],
                              "the unapproved issue's work link was moved")
             self.assertEqual(adapter.prompts, [], "the unapproved issue woke a turn")
@@ -514,8 +522,8 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             cb, answered = callback(flatten(channel.bot.sent[-1]["reply_markup"])[0][1])
             await channel._on_aiogram_callback(cb)
             await asyncio.sleep(0)
-            self.assertTrue(answered and "not approved" in answered[0].lower(),
-                            answered)
+            self.assertTrue(answered, "the approval press was not answered")
+            self.assertIn("not approved", _shown(channel).lower())
             self.assertFalse(str(answered[0]).lower().startswith("approved"), answered)
             self.assertEqual(_open_work(channel, 631), [])
             self.assertEqual(adapter.prompts, [], "the unapproved issue woke a turn")
@@ -539,9 +547,10 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
                              "a non-lease card holder opened a topic")
             self.assertTrue(_waiting_keys(channel))
             self.assertEqual(adapter.prompts, [], "a non-lease card holder woke a turn")
-            self.assertTrue(answered and any(word in answered[0].lower()
-                                             for word in ("waiting", "coordinator",
-                                                          "holder")), answered)
+            self.assertTrue(answered, "the approval press was not answered")
+            self.assertTrue(any(word in _shown(channel).lower()
+                                for word in ("waiting", "coordinator", "holder")),
+                            _shown(channel))
             await channel.state_link.store.claim_lease(10 ** 6)
             await channel.state_link.beat()
             await asyncio.sleep(0)
@@ -570,9 +579,10 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
                              "a non-lease picker press opened a topic")
             self.assertTrue(_waiting_keys(channel))
             self.assertEqual(adapter.prompts, [], "a non-lease picker press woke a turn")
-            self.assertTrue(answered and any(word in answered[0].lower()
-                                             for word in ("waiting", "coordinator",
-                                                          "holder")), answered)
+            self.assertTrue(answered, "the approval press was not answered")
+            self.assertTrue(any(word in _shown(channel).lower()
+                                for word in ("waiting", "coordinator", "holder")),
+                            _shown(channel))
             await channel.state_link.store.claim_lease(10 ** 6)
             await channel.state_link.beat()
             await asyncio.sleep(0)

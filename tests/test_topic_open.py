@@ -300,7 +300,10 @@ class TestOpenTopic(unittest.TestCase):
             return await press_card(channel)
         answered = run(scenario())
         self.assertEqual(channel.bot.created, [])
-        self.assertTrue(any("not enough rights" in text for text in answered), answered)
+        self.assertTrue(answered, "the press was not answered")
+        self.assertTrue(any("not enough rights" in str(edit.get("text") or "")
+                            for edit in channel.bot.edits),
+                        f"the open failure was not shown on the card: {channel.bot.edits}")
         self.assertFalse(any("Compare the two APIs." in s["text"]
                              for s in channel._test_sender.sent))
 

@@ -259,7 +259,10 @@ class AdminInboxTests(unittest.TestCase):
         stay_btn = origin_msgs[0]["reply_markup"].inline_keyboard[1][1].callback_data
         cb, ans = callback(stay_btn)
         run(ch._on_aiogram_callback(cb))
-        self.assertIn("stayed", ans[0].lower())
+        self.assertTrue(ans, "the press was not answered")
+        shown = "\n".join([str(e.get("text") or "") for e in ch.bot.edits]
+                          + [str(m.get("text") or "") for m in ch._test_sender.sent])
+        self.assertIn("stayed", shown.lower())
         self.assertTrue(deleted)
         self.assertEqual(ch._inbox_links, {})
 
