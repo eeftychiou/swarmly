@@ -33623,7 +33623,8 @@ class AgentChannel:
         "failed", "refused", "waiting", "not on this card", "no chosen", "no dismiss",
         "not valid", "already open work", "linked in", "replaced by", "error",
     )
-    #: Refusals of a press that need not change the card; the card already shows its state.
+    #: Refusals of a press on a finished card; the card already shows its state. An OWED
+    #: refresh cooldown on a live card is dropped separately in ``_show_press_outcome``.
     _NOOP_PRESS_REFUSALS = (
         "already opened", "already handled", "was dismissed", "no longer live",
         "not on this card", "step is no longer active", "not for this card",
@@ -33695,8 +33696,8 @@ class AgentChannel:
 
         A handler that already edited the card or inbox during the press has shown its
         outcome: only notable failures/routing detail are added, as a suffix to the text
-        it wrote (never replacing it). A no-op refusal (including an OWED refresh cooldown
-        reached under the lock by a racing press) changes nothing.
+        it wrote (never replacing it). A finished-card no-op refusal changes nothing, and
+        neither does an OWED refresh cooldown reached under the lock by a racing press.
         """
         text = str(text or "").strip()
         if card is None or not text:
@@ -33707,7 +33708,12 @@ class AgentChannel:
             edited = self._card_edited_since(card, mark)
             if edited and not self._outcome_notable(text):
                 return
-            if not edited and self._noop_press_refusal(text):
+            terminal = card.state in (cards_mod.OPENED, cards_mod.DISMISSED,
+                                      getattr(cards_mod, "HANDLED", "handled"))
+            owed_cooldown = (card.kind == cards_mod.OWED
+                             and "please wait" in self._outcome_words(text))
+            if not edited and ((terminal and self._noop_press_refusal(text))
+                               or owed_cooldown):
                 return
             base = self._last_shown_press_text(card)
             shown = (base.rstrip() + "\n\n" + text).strip()

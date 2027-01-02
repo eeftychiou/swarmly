@@ -13,6 +13,7 @@ import types
 import unittest
 
 from swarmly.state import approvals as approvals_mod
+from swarmly.state import keys as K
 from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram.group_pacer import GroupPacer
 from tests.aio import run
@@ -621,6 +622,41 @@ class PressAnswerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any("dismissed" in str(text).lower()
                                  for text, _kw in new_sends),
                              f"a notice was posted for a deleted inbox card: {new_sends}")
+
+    async def test_live_approval_card_refusal_still_shows_outcome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            project = channel.effective_projects()["app"]
+            project.home_coordination = True
+            await _post_card(channel, [731])
+            card = next(c for c in channel._topic_cards.values()
+                        if c.kind == cards_mod.APPROVAL)
+            card.home_coordination = True
+            await channel.state_link.store.write(K.home_card(card.id), {
+                "id": card.id, "project": "app", "repo": REPO,
+                "chat_id": card.chat_id, "thread_id": card.thread_id,
+                "message_id": card.message_id, "title": card.title,
+                "brief": card.brief, "items": list(card.items),
+                "text": card.text, "item_states": {},
+                "state": "handled", "owner": channel.config.identity.alias,
+                "created_at": 0.0, "updated_at": 0.0,
+            })
+            await channel.state_link.store.refresh()
+            await channel.state_link.deny_item(REPO, 731, by="admin:1",
+                                               source="card")
+            edits_before = len(channel.bot.edits)
+            sends_before = len(channel.captured)
+            cb, answered = callback(
+                cards_mod.callback_data("approve", card.id, "0"))
+            await channel._on_aiogram_callback(cb)
+            self.assertTrue(answered and "checking" in answered[0].lower(),
+                            f"the press was not acked for the old-card check: "
+                            f"{answered}")
+            shown = [str(edit.get("text") or "")
+                     for edit in channel.bot.edits[edits_before:]]
+            shown += [str(text) for text, _kw in channel.captured[sends_before:]]
+            self.assertTrue(any("already handled" in text.lower() for text in shown),
+                            f"a live card's refusal outcome was dropped: {shown}")
 
 class DashboardOrderTests(unittest.TestCase):
     def _channel(self):
