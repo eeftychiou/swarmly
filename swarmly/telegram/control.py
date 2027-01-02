@@ -217,8 +217,9 @@ CONTROLS: Tuple[Control, ...] = (
             note="sets the admin's rules for this project, loaded word for word in home"),
     # #984: the shared project memory and its last five versions.
     Control("project.memory", "Project memory", page_only=True,
-            typed="show [version] | restore <version>",
-            note="shows the shared project memory or restores one of its saved versions"),
+            typed="show [version] | restore <version> | reject <id> ...",
+            note="shows the shared project memory, restores a saved version, or rejects "
+                 "named lesson candidates"),
     # #991: admin timed schedules; the desk Schedules panel and `/schedule` write the same
     # CONTROL line. Pause/offline and daily schedules ask for a second tap (policy-level,
     # because it depends on the value), so the table's own `confirm` stays false.

@@ -1012,6 +1012,9 @@ class ChannelLimits:
     #: memory stays and the bot is told the size), never truncated: a half-cut lesson reads
     #: as a whole one.
     memory_max_bytes: int = 2048
+    #: #1116 S3: near this many bytes of a project's shared memory, home is prompted once
+    #: per crossing to consolidate it with a PROJECT_MEMORY: block (default 80% of 6,144).
+    project_memory_consolidate_bytes: int = 4915
     #: Round 5.5 (#164): how long an owed row may go without a fact changing it before its
     #: stall ladder starts -- a reminder to the debtor, then one coordinator turn, then the
     #: admin. 0 turns the ladder off.
@@ -1137,7 +1140,7 @@ class ChannelLimits:
                               f"max_group_messages_per_minute (got {rate!r}).")
         for key in ("busy_queue_max", "busy_held_max", "max_reply_parts", "max_parallel_turns",
                     "reply_chars", "max_group_messages_per_minute", "round_state_chars",
-                    "wake_max_per_reply"):
+                    "wake_max_per_reply", "project_memory_consolidate_bytes"):
             value = getattr(self, key)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ConfigError(f"limits.{key} must be a whole number of at least 1 "

@@ -19528,6 +19528,10 @@ class AgentChannel:
             if feedback:
                 home_prefix = (home_prefix + feedback + "\n\n"
                                if home_prefix else feedback + "\n\n")
+            consolidation = await self._home_memory_consolidation_note(event)
+            if consolidation:
+                home_prefix = (home_prefix + consolidation
+                               if home_prefix else consolidation)
         text = home_prefix + brief + handover + recap + text
         if not event.author_is_bot and not is_admin_dm:     # peers can't see a DM
             text += self._waiting_note(event.text)
@@ -22365,9 +22369,10 @@ class AgentChannel:
                                            self.config.identity.alias)
         except Exception:                          # noqa: BLE001 - a posted verdict never blocks
             logger.warning("owed: could not settle this reply's verdict", exc_info=True)
-        # #1116: lesson-inbox control lines are stripped like other ordered lines, and
-        # LESSON lines are stripped from every project-topic reply (even when refused).
-        body = await self.apply_memory_inbox_lines(body, event)
+        # #1116: lesson-inbox and project-memory control lines are stripped like other
+        # ordered lines, and LESSON lines are stripped from every project-topic reply (even
+        # when refused). Edits, the whole block and fold/reject are applied together so the
+        # reply's memory write is all-or-nothing and a fold waits for it.
         try:
             in_project = (event.thread_id is not None
                           and self.router.project_for(event.chat_id, event.thread_id)
@@ -22376,11 +22381,11 @@ class AgentChannel:
             in_project = False
         if in_project:
             body = lesson_inbox.strip_lesson_lines(body)
+        body = await self.apply_home_memory_lines(body, event)
         # Round 5.5 (#226): a MEMORY: block is this bot's lessons, never posted. Read **last**:
         # with no END MEMORY the block runs to the end of the reply, so it must come after
         # everything that strips an ordered line -- otherwise a ROLE or ROUND_STATE line
         # written under it is swallowed as a lesson (#226 review).
-        body = await self.apply_project_memory_block(body, event)
         body = self.apply_memory_block(body, event)
         if self._unbound_topic(event.chat_id, event.thread_id):
             body, refused_assign = _strip_unbound_assign_lines(body)
@@ -30819,7 +30824,7 @@ class AgentChannel:
             summary += f", last write {updated_at}"
             if updated_by:
                 summary += f" by {updated_by}"
-        summary += f", {pending} candidates pending"
+        summary += f", {lesson_inbox.pending_phrase(pending)}"
         lines = [f"Project memory for '{pkey}' ({summary}):", shown or "(empty)"]
         candidates = lesson_inbox.render_pending(inbox, now)
         if candidates:
@@ -30857,6 +30862,9 @@ class AgentChannel:
                 current, canonical, by=self.config.identity.alias, at=now_iso())
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
+            base = pm.clear_consolidation_state(
+                base, canonical,
+                pm.consolidate_threshold(getattr(self.config, "limits", None)))
             return True, base, (
                 f"Project memory for '{pkey}' restored to version {item.get('version')}.")
 
@@ -30927,7 +30935,7 @@ class AgentChannel:
         if unknown:
             parts.append("Unknown candidate id(s): " + ", ".join(unknown) + ".")
         current = store.read(K.memory_inbox(pkey))
-        parts.append(f"{lesson_inbox.count_pending(current, now)} candidates pending.")
+        parts.append(f"{lesson_inbox.pending_phrase(lesson_inbox.count_pending(current, now))}.")
         return " ".join(parts)
 
     async def _project_memory_set(self, target: str, value: str) -> str:
@@ -40338,6 +40346,7 @@ class AgentChannel:
             return False, "the state store is not available"
         pkey = str(getattr(project, "key", "") or "")
         me = str(self.config.identity.alias or "")
+        threshold = pm.consolidate_threshold(getattr(self.config, "limits", None))
 
         def build(current: Optional[Dict[str, Any]]
                   ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
@@ -40346,19 +40355,43 @@ class AgentChannel:
             base = pm.with_new_version(current, canonical, by=me, at=now_iso())
             base["updated_by"] = me
             base["updated_at"] = now_iso()
+            base = pm.clear_consolidation_state(base, canonical, threshold)
             return True, base, (
                 f"Project memory updated ({pm.memory_size(canonical)}/"
                 f"{pm.MEMORY_MAX_BYTES} bytes).")
 
         return await self._project_cas_write(store, pkey, build)
 
+    def _home_memory_state_path(self) -> Optional[Path]:
+        return _state_file(self.config, "home-memory")
+
+    def _home_memory_notes_map(self) -> Dict[str, Any]:
+        data = self.__dict__.get("_home_memory_notes")
+        if not isinstance(data, dict):
+            loaded = load_state(self._home_memory_state_path(), "home memory notes")
+            data = loaded if isinstance(loaded, dict) else {}
+            self.__dict__["_home_memory_notes"] = data
+        return data
+
+    def _save_home_memory_notes(self) -> None:
+        save_state(self._home_memory_state_path(), self._home_memory_notes_map(),
+                   "home memory notes")
+
     def _home_memory_feedback(self, event: Any, note: str) -> None:
         try:
             project = self._project_owning_topic(event.chat_id, event.thread_id)
             if project is None:
                 return
-            notes = self.__dict__.setdefault("_home_memory_notes", {})
-            notes[str(project.key)] = str(note or "").strip()
+            text = str(note or "").strip()
+            if not text:
+                return
+            notes = self._home_memory_notes_map()
+            key = str(project.key)
+            existing = str(notes.get(key) or "").strip()
+            if existing and text not in existing:
+                text = f"{existing}; {text}"
+            notes[key] = text[:800]
+            self._save_home_memory_notes()
         except Exception:                              # noqa: BLE001 - feedback only
             pass
 
@@ -40367,55 +40400,244 @@ class AgentChannel:
             project = self._project_owning_topic(event.chat_id, event.thread_id)
             if project is None:
                 return ""
-            notes = self.__dict__.get("_home_memory_notes") or {}
-            note = str(notes.pop(str(project.key), "") or "").strip()
+            notes = self._home_memory_notes_map()
+            key = str(project.key)
+            note = str(notes.pop(key, "") or "").strip()
+            if note:
+                self._save_home_memory_notes()
             return f"[Project memory: {note}]" if note else ""
         except Exception:                              # noqa: BLE001
             return ""
 
     async def apply_project_memory_block(self, text: str, event: ChannelEvent) -> str:
-        """Take a ``PROJECT_MEMORY:`` block out of a home reply and save it (#984).
+        """Compatibility wrapper: the unified home-memory pipeline (#984, #1116)."""
+        return await self.apply_home_memory_lines(text, event)
 
-        Only the project's active shared home coordinator, in a turn in its home topic, can
-        change the project memory. The block is stripped in every case; an invalid or
-        over-limit block is refused and the old memory stays untouched.
-        """
+    def _home_memory_control_context(self, event: Any
+                                     ) -> Optional[Tuple[Any, str, Any]]:
+        """``(project, pkey, store)`` for the active home coordinator's home turn (#1116)."""
         if event is None or getattr(event, "thread_id", None) is None:
-            return text
+            return None
         try:
             if not self._is_home_topic(event.chat_id, event.thread_id):
-                return text
-        except Exception:                              # noqa: BLE001 - not the home topic
-            return text
+                return None
+        except Exception:                          # noqa: BLE001 - not the home topic
+            return None
         project = self._project_owning_topic(event.chat_id, event.thread_id)
         if project is None:
-            return text
-        from swarmly.state import keys as K
+            return None
         me = K.norm(self.config.identity.alias)
         active = self._active_shared_home_coordinator(
             project, int(event.chat_id), int(event.thread_id))
         if not active or active != me:
-            return text
-        body, block, reason = pm.extract_memory_block(text or "")
-        if block is None and reason is None:
-            return text
-        if block is None:
-            self._home_memory_feedback(event, reason or "the block was empty")
-            logger.info("home: ignored an empty project memory block")
-            return body
-        canonical, error = pm.normalize_memory(block)
-        if canonical is None:
-            self._home_memory_feedback(event, error)
-            logger.info("home: refused a project memory block: %s", error)
-            return body
-        ok, reply = await self._save_home_project_memory(project, canonical)
-        if not ok:
-            self._home_memory_feedback(event, reply)
-            logger.info("home: project memory was not saved: %s", reply)
+            return None
+        pkey = str(getattr(project, "key", "") or "")
+        if not pkey:
+            return None
+        return project, pkey, self._message_store()
+
+    async def _apply_home_memory_edits(self, project: Any, pkey: str, store: Any,
+                                       edits: List[Any]) -> Tuple[bool, str]:
+        """Apply *edits* in order through one project CAS and one new version (#1116 S3)."""
+        from swarmly.state.records import now_iso
+        if store is None or not getattr(store, "ready", False):
+            return False, "the state store is not available"
+        me = str(self.config.identity.alias or "")
+        threshold = pm.consolidate_threshold(getattr(self.config, "limits", None))
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{pkey}'."
+            current_text = pm.memory_text_for_record(current)
+            canonical, reason = pm.apply_memory_edits(current_text, edits)
+            if canonical is None:
+                return False, None, reason
+            at = now_iso()
+            base = pm.with_new_version(current, canonical, by=me, at=at)
+            base["updated_by"] = me
+            base["updated_at"] = at
+            base = pm.clear_consolidation_state(base, canonical, threshold)
+            return True, base, ""
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            logger.info("home: project memory edited (%d edit line(s), %s)",
+                        len(edits), pkey)
         else:
-            logger.info("home: project memory updated (%d bytes)",
-                        pm.memory_size(canonical))
+            logger.info("home: refused project memory edit: %s", reply)
+        return ok, reply
+
+    async def apply_home_memory_lines(self, text: str, event: Any) -> str:
+        """Strip memory block/edit/inbox lines and apply them all-or-nothing (#1116).
+
+        ``PROJECT_MEMORY_EDIT`` lines are applied in order to the current memory, rendered
+        and cap-checked, then saved as one new version. A ``PROJECT_MEMORY:`` block keeps its
+        whole-block meaning; a reply with both is refused. ``MEMORY_INBOX: fold`` waits for
+        the reply's memory write (or applies when no memory write was sent); ``reject``
+        always applies. Only the active shared home coordinator in its home topic may write.
+        """
+        raw = str(text or "")
+        ctx = self._home_memory_control_context(event)
+        if ctx is None:
+            body = pm.strip_memory_edit_lines(raw)
+            body = lesson_inbox.strip_inbox_lines(body)
+            return body
+        project, pkey, store = ctx
+        body_after_block, block, block_reason = pm.extract_memory_block(raw)
+        edit_lines, edit_refusals = pm.parse_memory_edit_lines(body_after_block)
+        body = pm.strip_memory_edit_lines(body_after_block)
+        inbox_directives, inbox_refusals = lesson_inbox.parse_inbox_lines(body)
+        body = lesson_inbox.strip_inbox_lines(body)
+
+        has_block = block is not None or block_reason is not None
+        has_edit_attempt = bool(edit_lines or edit_refusals)
+        memory_attempted = has_block or has_edit_attempt
+        memory_ok = True
+        memory_reason = ""
+        if has_block and has_edit_attempt:
+            memory_ok = False
+            memory_reason = (
+                "use either PROJECT_MEMORY_EDIT lines or one PROJECT_MEMORY: block in a "
+                "reply, not both")
+        elif has_block:
+            if block is None:
+                memory_ok = False
+                memory_reason = block_reason or "the block was empty"
+            else:
+                canonical, error = pm.normalize_memory(block)
+                if canonical is None:
+                    memory_ok = False
+                    memory_reason = error
+                else:
+                    ok, reply = await self._save_home_project_memory(project, canonical)
+                    memory_ok = ok
+                    if not ok:
+                        memory_reason = reply
+        elif has_edit_attempt:
+            if edit_refusals:
+                memory_ok = False
+                memory_reason = edit_refusals[0][1]
+                if len(edit_refusals) > 1:
+                    memory_reason = (f"{memory_reason} "
+                                     f"({len(edit_refusals)} invalid edit lines)")
+            elif store is None or not getattr(store, "ready", False):
+                memory_ok = False
+                memory_reason = "the state store is not available"
+            else:
+                ok, reply = await self._apply_home_memory_edits(
+                    project, pkey, store, edit_lines)
+                memory_ok = ok
+                if not ok:
+                    memory_reason = reply
+
+        if memory_attempted and not memory_ok:
+            self._home_memory_feedback(event, memory_reason or "memory write refused")
+            logger.info("home: refused project memory write: %s",
+                        memory_reason or "refused")
+        elif memory_attempted:
+            logger.info("home: project memory updated (%s)", pkey)
+
+        for _line, why in inbox_refusals:
+            self._home_memory_feedback(event, why)
+        effective: List[Tuple[str, List[str]]] = []
+        skipped_fold: List[str] = []
+        for action, ids in inbox_directives:
+            if action == "fold" and not memory_ok:
+                skipped_fold.extend(ids)
+                continue
+            effective.append((action, ids))
+        if skipped_fold:
+            self._home_memory_feedback(
+                event,
+                "candidates kept (" + ", ".join(skipped_fold) +
+                "): the project memory write was refused")
+        if not effective:
+            return body
+        if store is None or not getattr(store, "ready", False):
+            self._home_memory_feedback(event, "the state store is not available")
+            return body
+        now = lesson_inbox.now_for(store, self)
+        outcome: Dict[str, Any] = {}
+
+        def build_inbox(current: Optional[Dict[str, Any]]
+                        ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            updated, folded, rejected, unknown = lesson_inbox.apply_inbox(
+                current, effective, now=now)
+            outcome.update(folded=folded, rejected=rejected, unknown=unknown)
+            if not folded and not rejected:
+                return False, None, ""
+            return True, updated, ""
+
+        ok, reason = await self._inbox_cas_write(store, pkey, build_inbox)
+        unknown = outcome.get("unknown") or []
+        cleared = (outcome.get("folded") or []) + (outcome.get("rejected") or [])
+        if unknown:
+            self._home_memory_feedback(
+                event, "unknown candidate id(s): " + ", ".join(unknown))
+        if not ok and cleared:
+            self._home_memory_feedback(event, reason or "the inbox was not updated")
+        elif not ok and not cleared and not unknown and reason:
+            self._home_memory_feedback(event, reason)
+        if cleared and ok:
+            logger.info("lesson: %s cleared candidates %s", pkey, ", ".join(cleared))
         return body
+
+    async def _home_memory_consolidation_note(self, event: Any) -> str:
+        """Persist the crossing state and return the one-shot consolidation prompt (#1116)."""
+        try:
+            if event is None or getattr(event, "thread_id", None) is None:
+                return ""
+            if not self._is_home_topic(event.chat_id, event.thread_id):
+                return ""
+            project = self._project_owning_topic(event.chat_id, event.thread_id)
+            if project is None:
+                return ""
+            store = self._message_store()
+            if store is None:
+                return ""
+            pkey = str(getattr(project, "key", "") or "")
+            if not pkey:
+                return ""
+            threshold = pm.consolidate_threshold(getattr(self.config, "limits", None))
+
+            def build(current: Optional[Dict[str, Any]]
+                      ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                if current is None:
+                    return False, None, ""
+                canonical = pm.memory_text_for_record(current)
+                size = pm.memory_size(canonical)
+                field = current.get(pm.CONSOLIDATION_FIELD)
+                if not canonical or size < threshold:
+                    if field:
+                        updated = dict(current)
+                        updated.pop(pm.CONSOLIDATION_FIELD, None)
+                        return True, updated, "cleared"
+                    return False, None, "below"
+                if field:
+                    return False, None, "already"
+                updated = dict(current)
+                updated[pm.CONSOLIDATION_FIELD] = size
+                return True, updated, "prompt"
+
+            ok, msg = await self._project_cas_write(store, pkey, build)
+            if not ok or msg != "prompt":
+                return ""
+            record = store.read(K.project(pkey)) or {}
+            memory = pm.memory_text_for_record(record)
+            shown = pm.display_memory(self, project, memory)
+            size = pm.memory_size(memory)
+            return (
+                f"[Project memory is near its cap ({size}/{pm.MEMORY_MAX_BYTES} bytes, "
+                f"threshold {threshold}). Consolidate it: merge or condense entries and end "
+                "your reply with one PROJECT_MEMORY: block (Facts: and dated Lessons: lines, "
+                "then END PROJECT_MEMORY). Project memory is notes, not admin rules; facts "
+                "marked recheck name files changed since their commit.\n"
+                f"{shown}\n]\n\n"
+            )
+        except Exception:                              # noqa: BLE001 - a turn without it
+            logger.debug("home: could not build the consolidation prompt", exc_info=True)
+            return ""
 
     async def _inbox_cas_write(self, store: Any, pkey: str,
                                build_next: Any) -> Tuple[bool, str]:
@@ -40433,19 +40655,12 @@ class AgentChannel:
         return False, f"State store conflict for the lesson inbox of '{pkey}'; try again."
 
     def _lesson_workdir(self, event: Any, project: Any) -> str:
-        chat_id, thread_id = event.chat_id, event.thread_id
-        for call in (
-            lambda: self._workdir_for(chat_id, thread_id, create=False),
-            lambda: self._workdir_for(chat_id, thread_id),
-        ):
-            try:
-                value = call()
-            except TypeError:
-                continue
-            except Exception:                      # noqa: BLE001 - source is best effort
-                break
-            if value:
-                return str(value)
+        try:
+            value = self._workdir_for(event.chat_id, event.thread_id, create=False)
+        except Exception:                          # noqa: BLE001 - source is best effort
+            value = None
+        if value:
+            return str(value)
         return str(getattr(project, "cwd", "") or "")
 
     async def _process_lesson_reply_text(self, event: Any, text: str) -> int:
@@ -40476,7 +40691,8 @@ class AgentChannel:
         if not pkey:
             return 0
         now = lesson_inbox.now_for(store, self)
-        commit = lesson_inbox.current_commit(self._lesson_workdir(event, project))
+        commit = await asyncio.to_thread(
+            lesson_inbox.current_commit, self._lesson_workdir(event, project))
         try:
             topic_name = str(self.topics.name(event.chat_id, event.thread_id) or "")
         except Exception:                          # noqa: BLE001 - a label is optional
@@ -40526,64 +40742,8 @@ class AgentChannel:
         return added
 
     async def apply_memory_inbox_lines(self, text: str, event: Any) -> str:
-        """Take ``MEMORY_INBOX: fold/reject`` lines out of a home reply and apply (#1116).
-
-        Only the project's active shared home coordinator, in a turn in its home topic, can
-        clear candidates. The line is stripped in every case; only named ids are touched.
-        """
-        body = lesson_inbox.strip_inbox_lines(text or "")
-        directives, refusals = lesson_inbox.parse_inbox_lines(text or "")
-        if not directives and not refusals:
-            return body
-        if event is None or getattr(event, "thread_id", None) is None:
-            return body
-        try:
-            if not self._is_home_topic(event.chat_id, event.thread_id):
-                return body
-        except Exception:                          # noqa: BLE001 - not home
-            return body
-        project = self._project_owning_topic(event.chat_id, event.thread_id)
-        if project is None:
-            return body
-        me = K.norm(self.config.identity.alias)
-        active = self._active_shared_home_coordinator(
-            project, int(event.chat_id), int(event.thread_id))
-        if not active or active != me:
-            return body
-        store = self._message_store()
-        if store is None:
-            self._home_memory_feedback(event, "the state store is not available")
-            return body
-        for _line, why in refusals:
-            self._home_memory_feedback(event, why)
-        if not directives:
-            return body
-        pkey = str(getattr(project, "key", "") or "")
-        now = lesson_inbox.now_for(store, self)
-        outcome: Dict[str, Any] = {}
-
-        def build(current: Optional[Dict[str, Any]]
-                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-            updated, folded, rejected, unknown = lesson_inbox.apply_inbox(
-                current, directives, now=now)
-            outcome.update(folded=folded, rejected=rejected, unknown=unknown)
-            if not folded and not rejected:
-                return False, None, ""
-            return True, updated, ""
-
-        ok, reason = await self._inbox_cas_write(store, pkey, build)
-        unknown = outcome.get("unknown") or []
-        cleared = (outcome.get("folded") or []) + (outcome.get("rejected") or [])
-        if unknown:
-            self._home_memory_feedback(
-                event, "unknown candidate id(s): " + ", ".join(unknown))
-        if not ok and cleared:
-            self._home_memory_feedback(event, reason or "the inbox was not updated")
-        elif not ok and not cleared and not unknown and reason:
-            self._home_memory_feedback(event, reason)
-        if cleared and ok:
-            logger.info("lesson: %s cleared candidates %s", pkey, ", ".join(cleared))
-        return body
+        """Compatibility wrapper: the unified home-memory pipeline (#1116)."""
+        return await self.apply_home_memory_lines(text, event)
 
     def _home_sessions_path(self) -> Optional[Path]:
         return _state_file(self.config, "home-sessions")

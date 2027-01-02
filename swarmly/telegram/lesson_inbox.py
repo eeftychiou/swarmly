@@ -88,12 +88,23 @@ def fingerprint(text: Any) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
 
 
+def _clean_field(raw: Any, limit: int = 120) -> str:
+    """One sanitized source field: no newlines, control chars or memory markers (#1116)."""
+    text = str(raw or "").replace("\r", " ").replace("\n", " ")
+    text = _CONTROL.sub(" ", text)
+    text = _MARKERS.sub(" ", text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:max(0, limit - 1)].rstrip() + "…"
+    return text
+
+
 def _clean_files(raw: Sequence[Any]) -> Tuple[str, ...]:
     out: List[str] = []
     for part in raw:
-        value = " ".join(_CONTROL.sub(" ", str(part or "")).split())
+        value = _clean_field(part, 120)
         if value:
-            out.append(value[:120])
+            out.append(value)
         if len(out) >= 10:
             break
     return tuple(out)
@@ -286,13 +297,13 @@ def normalize_record(record: Any, now: float) -> Dict[str, Any]:
             "id": cid,
             "text": text,
             "files": list(_clean_files(files)),
-            "issue": str(item.get("issue") or "").strip()[:32],
-            "topic": str(item.get("topic") or "").strip()[:200],
+            "issue": _clean_field(item.get("issue"), 32),
+            "topic": _clean_field(item.get("topic"), 200),
             "topic_id": int(item.get("topic_id")) if isinstance(
                 item.get("topic_id"), int) and not isinstance(item.get("topic_id"), bool) else 0,
-            "commit": str(item.get("commit") or "").strip()[:40],
-            "author": str(item.get("author") or "").strip()[:80],
-            "at": str(item.get("at") or "").strip()[:40],
+            "commit": _clean_field(item.get("commit"), 40),
+            "author": _clean_field(item.get("author"), 80),
+            "at": _clean_field(item.get("at"), 40),
             "at_ts": float(stamp),
             "hash": fp,
         }
@@ -322,6 +333,12 @@ def pending(record: Any, now: float) -> List[Dict[str, Any]]:
 
 def count_pending(record: Any, now: float) -> int:
     return len(pending(record, now))
+
+
+def pending_phrase(count: int) -> str:
+    """``1 candidate pending`` / ``2 candidates pending`` (singular for one)."""
+    number = int(count)
+    return f"{number} candidate{'s' if number != 1 else ''} pending"
 
 
 def rejected_hashes(record: Any, now: float) -> List[str]:
@@ -388,12 +405,12 @@ def add_candidate(record: Any, *, text: str, files: Sequence[str] = (),
         "id": cid,
         "text": norm,
         "files": list(_clean_files(files)),
-        "issue": str(issue or "").strip()[:32],
-        "topic": str(topic or "").strip()[:200],
+        "issue": _clean_field(issue, 32),
+        "topic": _clean_field(topic, 200),
         "topic_id": int(topic_id) if isinstance(topic_id, int) and topic_id > 0 else 0,
-        "commit": str(commit or "").strip()[:40],
-        "author": str(author or "").strip()[:80],
-        "at": str(at or "").strip()[:40],
+        "commit": _clean_field(commit, 40),
+        "author": _clean_field(author, 80),
+        "at": _clean_field(at, 40),
         "at_ts": float(at_ts),
         "hash": fp,
     })

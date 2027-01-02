@@ -171,9 +171,14 @@ class HelpCommandTests(unittest.TestCase):
             run(channel.handle_event(event("/help", author_id=ADMIN_ID, username="admin",
                                            is_bot=False, message_id=1)))
             self.assertEqual(adapter.texts, [])
+            self.assertEqual(len(channel._test_sender.sent), 1,
+                             "bare /help must stay one message")
             reply = channel._test_sender.last
             self.assertIn("Create a project", reply)
             self.assertIn(self.guide.guide_path(), reply)
+            self.assertNotIn("`/", reply, "bare /help is the title index, no command lines")
+            self.assertNotIn(": `", reply)
+            self.assertNotIn("/help ", reply)
 
 
 class GuideInTurnBriefTests(unittest.TestCase):

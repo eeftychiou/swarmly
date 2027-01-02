@@ -367,7 +367,7 @@ class DeskActions:
             summary += f", last write {updated_at}"
             if updated_by:
                 summary += f" by {updated_by}"
-        summary += f", {pending} candidates pending"
+        summary += f", {lesson_inbox.pending_phrase(pending)}"
         lines = [
             f"Project memory for '{key}' ({summary}):",
             shown or "(empty)",
@@ -428,7 +428,11 @@ class DeskActions:
                     current, canonical,
                     by=str(getattr(self.config, "name", "") or "desk"),
                     at=now_iso())
-                return True, self._stamped(payload), (
+                payload = self._stamped(payload)
+                payload = pm.clear_consolidation_state(
+                    payload, canonical,
+                    pm.consolidate_threshold(getattr(self.config, "limits", None)))
+                return True, payload, (
                     f"Project memory for '{key}' restored to version "
                     f"{item.get('version')}.")
 
@@ -438,6 +442,53 @@ class DeskActions:
                 await self._send_setting_note("project.memory", key, f"restore:{version}")
             return self._answer(message, action="project.memory", target=key, ok=ok,
                                 refused="" if ok else press_mod.ACTION_REFUSED)
+        if verb == "reject":
+            ids = lesson_inbox.parse_ids(" ".join(parts[1:]))
+            if not ids:
+                return self._answer(
+                    "Usage: /project memory <key> reject <L1> [<L2> ...]",
+                    refused=press_mod.ACTION_REFUSED, action="project.memory", target=key)
+            store = self.state.link.store
+            if store is None or not getattr(store, "ready", False):
+                return self._answer("State store is not ready yet; try again in a moment.",
+                                    refused=press_mod.ACTION_REFUSED,
+                                    action="project.memory", target=key)
+            now = lesson_inbox.now_for(store, None) or self.clock()
+            outcome: Dict[str, Any] = {}
+            applied = False
+            for _ in range(8):
+                await store.refresh()
+                current = store.read(K.memory_inbox(key))
+                updated, _folded, rejected, unknown = lesson_inbox.apply_inbox(
+                    current, [("reject", ids)], now=now)
+                outcome.update(rejected=rejected, unknown=unknown)
+                if not rejected:
+                    break
+                result = await store.write(K.memory_inbox(key), updated)
+                if result.applied:
+                    applied = True
+                    break
+            rejected = outcome.get("rejected") or []
+            unknown = outcome.get("unknown") or []
+            if unknown and not rejected:
+                return self._answer(
+                    "No pending candidate id(s): " + ", ".join(unknown) + ".",
+                    refused=press_mod.ACTION_REFUSED, action="project.memory", target=key)
+            if not applied:
+                return self._answer(
+                    f"State store conflict for the lesson inbox of '{key}'; try again.",
+                    refused=press_mod.ACTION_REFUSED, action="project.memory", target=key)
+            parts_out: List[str] = []
+            if rejected:
+                parts_out.append("Rejected " + ", ".join(rejected) + ".")
+            if unknown:
+                parts_out.append("Unknown candidate id(s): " + ", ".join(unknown) + ".")
+            pending = lesson_inbox.count_pending(store.read(K.memory_inbox(key)), now)
+            parts_out.append(f"{lesson_inbox.pending_phrase(pending)}.")
+            await self._send_setting_note("project.memory", key,
+                                          "reject:" + ",".join(rejected))
+            return self._answer(" ".join(parts_out), action="project.memory", target=key,
+                                ok=True)
         return self._answer(usage, refused=press_mod.ACTION_REFUSED,
                             action="project.memory", target=key)
 

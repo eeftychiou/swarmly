@@ -3,9 +3,11 @@
 The admin's rules are a field of up to 2,000 characters on the project record, loaded word
 for word into a new home session. The project memory is a shared, capped (6 KB) text of
 facts and dated lessons, written only by the project's active home coordinator in a home
-turn (a ``PROJECT_MEMORY:`` block in its reply), read in full by home and by a new project
-topic for its facts and the lessons naming its files or issue. The last five versions are
-kept on the record for the admin to inspect or restore.
+turn (a ``PROJECT_MEMORY:`` block, or small ``PROJECT_MEMORY_EDIT:`` lines applied
+all-or-nothing), read in full by home and by a new project topic for its facts and the
+lessons naming its files or issue. Near the cap the next home turn is prompted once per
+crossing to consolidate. The last five versions are kept on the record for the admin to
+inspect or restore.
 """
 
 from __future__ import annotations
@@ -26,6 +28,12 @@ MAX_VERSIONS = 5
 
 PROJECT_MEMORY = "PROJECT_MEMORY:"
 END_PROJECT_MEMORY = "END PROJECT_MEMORY"
+#: Distinct line family for small entry-by-entry edits (#1116 S3).
+PROJECT_MEMORY_EDIT = "PROJECT_MEMORY_EDIT:"
+#: Consolidation prompt threshold: 80% of the 6 KB cap (4,915 bytes).
+CONSOLIDATE_BYTES = 4915
+#: Project-record field remembering one consolidation prompt per crossing.
+CONSOLIDATION_FIELD = "memory_consolidation_bytes"
 
 _OPEN = re.compile(r"(?m)^[ \t]*" + re.escape(PROJECT_MEMORY) + r"[ \t]*$", re.I)
 _CLOSE = re.compile(r"(?m)^[ \t]*" + re.escape(END_PROJECT_MEMORY) + r"[ \t]*$", re.I)
@@ -34,6 +42,14 @@ _DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s*:\s*|\s+)(.+)$")
 _OID = re.compile(r"^[0-9a-fA-F]{4,40}$")
 _ISSUE_REF = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
 _PATH_TOKEN = re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+")
+_EDIT_LINE = re.compile(r"^[ \t]*PROJECT_MEMORY_EDIT:[ \t]*(.*?)[ \t]*$", re.I)
+_KIND_WORD = re.compile(r"^(fact|facts|lesson|lessons)(?:\s*:\s*|\s+)")
+_KIND_COLON = re.compile(r"^(fact|facts|lesson|lessons)\s*:\s*", re.I)
+_DATE_AT_START = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\s|:|$)")
+_REPLACE_SPLIT = re.compile(r"\s*(?:=>|->|::|\|)\s*")
+_REPLACE_WORD = re.compile(r"\s+(?:with|to)\s+", re.I)
+_FILES_MARK = re.compile(r"\[files\b", re.I)
+_COMMIT_MARK = re.compile(r"\[commit\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -54,6 +70,20 @@ class Lesson:
 class Memory:
     facts: Tuple[Fact, ...] = ()
     lessons: Tuple[Lesson, ...] = ()
+
+
+@dataclass(frozen=True)
+class MemoryEdit:
+    """One parsed ``PROJECT_MEMORY_EDIT: add|replace|remove`` line (#1116 S3)."""
+
+    action: str
+    kind: str = ""                  # explicit new-entry kind or target filter
+    old: str = ""                   # target substring for replace/remove
+    text: str = ""
+    date: str = ""
+    files: Tuple[str, ...] = ()
+    commit: str = ""
+    new_raw: str = ""
 
 
 def rules_of(record: Any) -> str:
@@ -387,4 +417,266 @@ def with_new_version(record: Mapping[str, Any], text: str, *, by: str,
     updated["memory_versions"] = versions[-MAX_VERSIONS:]
     updated["memory_updated_at"] = at
     updated["memory_updated_by"] = by
+    return updated
+
+
+# -- small edits: PROJECT_MEMORY_EDIT (#1116 S3) ----------------------------------------
+
+def strip_memory_edit_lines(text: str) -> str:
+    """*text* without its ``PROJECT_MEMORY_EDIT:`` lines (outside code fences)."""
+    out: List[str] = []
+    fenced = False
+    for raw in str(text or "").splitlines(keepends=True):
+        body = raw.rstrip("\r\n")
+        if body.strip().startswith("```"):
+            fenced = not fenced
+            out.append(raw)
+            continue
+        if not fenced and _EDIT_LINE.match(body):
+            continue
+        out.append(raw)
+    return "".join(out).strip()
+
+
+def _kind_name(word: str) -> str:
+    return "lesson" if str(word or "").lower().startswith("lesson") else "fact"
+
+
+def _strip_kind(raw: str) -> Tuple[str, str]:
+    """Split an optional leading ``fact:`` / ``lesson:`` (or lowercase keyword)."""
+    text = str(raw or "").strip()
+    match = _KIND_COLON.match(text)
+    if match is None:
+        match = _KIND_WORD.match(text)
+    if match is None:
+        return "", text
+    return _kind_name(match.group(1)), text[match.end():].strip()
+
+
+def _strip_kind_colon(raw: str) -> Tuple[str, str]:
+    match = _KIND_COLON.match(str(raw or "").strip())
+    if match is None:
+        return "", str(raw or "").strip()
+    return _kind_name(match.group(1)), str(raw or "").strip()[match.end():].strip()
+
+
+def _metadata_flags(text: str) -> Tuple[str, Tuple[str, ...], str, bool, bool]:
+    body, files, commit = _metadata(text)
+    return (body, files, commit, bool(_FILES_MARK.search(text)),
+            bool(_COMMIT_MARK.search(text)))
+
+
+def _build_entry(raw: str, kind: str, *, default_date: str = "",
+                 default_files: Sequence[str] = (), default_commit: str = ""
+                 ) -> Tuple[Optional[Tuple[str, str, str, Tuple[str, ...], str]], str]:
+    """Validate one edited entry: ``((kind, text, date, files, commit), "")`` or error."""
+    body, files, commit, has_files, has_commit = _metadata_flags(raw)
+    chosen_files = tuple(files) if has_files else tuple(default_files)
+    if kind == "lesson":
+        date = default_date
+        text = body
+        found = _DATE.match(body)
+        if found is not None:
+            date = found.group(1)
+            try:
+                _date.fromisoformat(date)
+            except ValueError:
+                return None, f"invalid lesson date {date!r}"
+            text = (found.group(2) or "").strip()
+        if not date:
+            return None, "a lesson needs a YYYY-MM-DD date before its text"
+        if not text:
+            return None, "a lesson needs text"
+        return ("lesson", text, date, chosen_files, ""), ""
+    if not body:
+        return None, "a memory entry needs text"
+    chosen_commit = commit if has_commit else str(default_commit or "")
+    if chosen_commit and not _OID.fullmatch(chosen_commit):
+        return None, "a fact commit must be a hex object id"
+    return ("fact", body, "", chosen_files, chosen_commit), ""
+
+
+def _split_replace(rest: str) -> Tuple[str, str, str]:
+    """Split ``replace <old> => <new>`` (also accepts ``->``, ``::``, ``|``, with, to)."""
+    found = _REPLACE_SPLIT.search(rest)
+    if found is not None:
+        return rest[:found.start()], found.group(0), rest[found.end():]
+    found = _REPLACE_WORD.search(rest)
+    if found is not None:
+        return rest[:found.start()], found.group(0), rest[found.end():]
+    return rest, "", ""
+
+
+def _parse_edit_line(rest: str) -> Tuple[Optional[MemoryEdit], str]:
+    parts = str(rest or "").strip().split(None, 1)
+    if not parts:
+        return None, "PROJECT_MEMORY_EDIT needs add, replace or remove"
+    action = parts[0].lower()
+    body = parts[1].strip() if len(parts) > 1 else ""
+    if action not in ("add", "replace", "remove"):
+        return None, f"unknown PROJECT_MEMORY_EDIT action '{parts[0]}'"
+    if action == "add":
+        kind, remaining = _strip_kind(body)
+        if not kind:
+            kind = "lesson" if _DATE_AT_START.match(remaining) else "fact"
+        entry, why = _build_entry(remaining, kind)
+        if entry is None:
+            return None, why
+        kind2, text, date, files, commit = entry
+        return MemoryEdit(action="add", kind=kind2, text=text, date=date,
+                          files=files, commit=commit), ""
+    if action == "remove":
+        kind, old = _strip_kind_colon(body)
+        if not old:
+            return None, "PROJECT_MEMORY_EDIT remove needs a substring to match"
+        return MemoryEdit(action="remove", kind=kind, old=old), ""
+    old_part, _sep, new_part = _split_replace(body)
+    if not _sep:
+        return None, "PROJECT_MEMORY_EDIT replace needs '<old substring> => <new entry>'"
+    kind, old = _strip_kind_colon(old_part.strip())
+    if not old:
+        return None, "PROJECT_MEMORY_EDIT replace needs a substring to match"
+    if not new_part.strip():
+        return None, "PROJECT_MEMORY_EDIT replace needs replacement text"
+    return MemoryEdit(action="replace", kind=kind, old=old,
+                      new_raw=new_part.strip()), ""
+
+
+def parse_memory_edit_lines(text: str
+                            ) -> Tuple[List[MemoryEdit], List[Tuple[str, str]]]:
+    """``(edits, refusals)`` for every ``PROJECT_MEMORY_EDIT:`` line outside fences."""
+    edits: List[MemoryEdit] = []
+    refusals: List[Tuple[str, str]] = []
+    fenced = False
+    for raw in str(text or "").splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        match = _EDIT_LINE.match(raw)
+        if match is None:
+            continue
+        edit, why = _parse_edit_line(match.group(1))
+        if edit is None:
+            refusals.append((stripped, why or "invalid PROJECT_MEMORY_EDIT"))
+        else:
+            edits.append(edit)
+    return edits, refusals
+
+
+def apply_memory_edits(current_text: str,
+                       edits: Sequence[MemoryEdit]) -> Tuple[Optional[str], str]:
+    """Apply *edits* in order all-or-nothing; ``(canonical, "")`` or ``(None, reason)``."""
+    memory, error = parse_memory(str(current_text or ""))
+    if memory is None:
+        return None, f"project memory is unchanged: {error}"
+    facts = list(memory.facts)
+    lessons = list(memory.lessons)
+
+    def normal(text: str) -> str:
+        return " ".join(str(text or "").split()).casefold()
+
+    def duplicate(text: str, ignore: Optional[Tuple[str, int]] = None) -> bool:
+        key = normal(text)
+        for index, fact in enumerate(facts):
+            if ignore == ("fact", index):
+                continue
+            if normal(fact.text) == key:
+                return True
+        for index, lesson in enumerate(lessons):
+            if ignore == ("lesson", index):
+                continue
+            if normal(lesson.text) == key:
+                return True
+        return False
+
+    def find(old: str, kind_filter: str) -> List[Tuple[str, int]]:
+        needle = normal(old)
+        found: List[Tuple[str, int]] = []
+        if kind_filter in ("", "fact"):
+            for index, fact in enumerate(facts):
+                if needle in normal(fact.text):
+                    found.append(("fact", index))
+        if kind_filter in ("", "lesson"):
+            for index, lesson in enumerate(lessons):
+                if needle in normal(f"{lesson.date} {lesson.text}"):
+                    found.append(("lesson", index))
+        return found
+
+    for edit in edits:
+        if edit.action == "add":
+            if duplicate(edit.text):
+                return None, f"duplicate memory entry: '{edit.text}'"
+            if edit.kind == "lesson":
+                lessons.append(Lesson(date=edit.date, text=edit.text,
+                                      files=tuple(edit.files)))
+            else:
+                facts.append(Fact(text=edit.text, files=tuple(edit.files),
+                                  commit=edit.commit))
+            continue
+        matches = find(edit.old, edit.kind)
+        if not matches:
+            return None, f"no memory entry matches '{edit.old}'"
+        if len(matches) > 1:
+            return None, (f"'{edit.old}' matches {len(matches)} memory entries; "
+                          "give a unique substring")
+        section, index = matches[0]
+        if edit.action == "remove":
+            (facts if section == "fact" else lessons).pop(index)
+            continue
+        old_entry = facts[index] if section == "fact" else lessons[index]
+        kind_word, raw_new = _strip_kind(edit.new_raw)
+        new_kind = kind_word or section
+        default_date = old_entry.date if section == "lesson" else ""
+        default_commit = old_entry.commit if section == "fact" else ""
+        entry, why = _build_entry(raw_new, new_kind, default_date=default_date,
+                                  default_files=old_entry.files,
+                                  default_commit=default_commit)
+        if entry is None:
+            return None, why
+        kind2, text2, date2, files2, commit2 = entry
+        if duplicate(text2, ignore=(section, index)):
+            return None, f"duplicate memory entry: '{text2}'"
+        if section == "fact":
+            facts.pop(index)
+        else:
+            lessons.pop(index)
+        if kind2 == "lesson":
+            target = index if section == "lesson" and index <= len(lessons) else len(lessons)
+            lessons.insert(target, Lesson(date=date2, text=text2, files=tuple(files2)))
+        else:
+            target = index if section == "fact" and index <= len(facts) else len(facts)
+            facts.insert(target, Fact(text=text2, files=tuple(files2), commit=commit2))
+
+    canonical = render_memory(Memory(facts=tuple(facts), lessons=tuple(lessons)))
+    canonical, error = normalize_memory(canonical)
+    if canonical is None:
+        return None, error
+    return canonical, ""
+
+
+# -- consolidation threshold and crossing state (#1116 S3) ------------------------------
+
+def consolidate_threshold(limits: Any = None) -> int:
+    """The configured consolidation threshold, defaulting to :data:`CONSOLIDATE_BYTES`."""
+    if limits is None:
+        return CONSOLIDATE_BYTES
+    raw = getattr(limits, "project_memory_consolidate_bytes", CONSOLIDATE_BYTES)
+    if isinstance(raw, bool):
+        return CONSOLIDATE_BYTES
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return CONSOLIDATE_BYTES
+    return value if value > 0 else CONSOLIDATE_BYTES
+
+
+def clear_consolidation_state(record: Mapping[str, Any], canonical: str,
+                              threshold: int) -> Dict[str, Any]:
+    """*record* with the crossing state removed once memory is below *threshold*."""
+    updated = dict(record)
+    if memory_size(canonical) < threshold:
+        updated.pop(CONSOLIDATION_FIELD, None)
     return updated

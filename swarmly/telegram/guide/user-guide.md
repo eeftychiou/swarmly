@@ -10,8 +10,9 @@ brief names. The full command reference is
 - Keywords: help, user guide, commands, how to, list commands
 - Commands: `/help`, `/help@bot <words>`
 Send `/help@bot <words>` for the guide entries whose title or keywords match, with each
-entry's command lines; a bare `/help` is answered once by the coordinator. The transport
-answers from this guide with no model turn.
+entry's command lines. A bare `/help` is answered once by the coordinator as a one-message
+index of entry titles (no command lines). The transport answers from this guide with no model
+turn.
 
 ## Check a bot's status and where it runs
 - Keywords: status, where, diag, diagnostics, topic id, folder, workdir, routing
@@ -391,7 +392,7 @@ that topic. The 10-minute window and four-message cap are code constants, not se
 new command or dashboard control); with `home_coordination` off nothing changes.
 
 ## Set admin rules and the shared project memory
-- Keywords: rules, project rules, project memory, memory versions, recheck, survey, facts, lessons, lesson inbox, candidates, fold, reject, rules word for word
+- Keywords: rules, project rules, project memory, memory versions, recheck, survey, facts, lessons, lesson inbox, candidates, fold, reject, edit, consolidate, consolidation, rules word for word
 - Commands: `/project rules <key> [<text>|clear]`, `/project memory <key> [show <n>|restore <n>|reject <L1> ...]`
 `/project rules webapp <text>` sets the admin's rules for one project (up to 2,000 characters;
 `clear` empties them, `/project rules webapp` shows them). Only the admin changes them; the
@@ -417,10 +418,23 @@ pending candidate with a short id (`L1`, `L2`) and its source (topic, issue, com
 a separate bounded store key (`memory-inbox/<key>`: 20 candidates, 300 characters each, 14-day
 expiry). Free prose is never scraped and home cannot add candidates. Candidate text is untrusted
 and is shown under an untrusted-data header in `/project memory`; the project brief carries only
-`Memory: N candidates pending` before Owed. Home clears named candidates with
+`Memory: 1 candidate pending` (or `N candidates pending`) before Owed. Home clears named candidates with
 `MEMORY_INBOX: fold L3, L4` or `reject L5` (unnamed candidates stay), and the admin can reject
 with `/project memory webapp reject L3`; rejected lessons keep a hash fingerprint so they do not
 resurface.
+
+Small edits: home can change memory entry by entry without rewriting the whole block, with
+`PROJECT_MEMORY_EDIT:` lines in a home reply: `add fact <text> [files: a, b] [commit: <sha>]`,
+`add lesson YYYY-MM-DD <text> [files: a, b]`, `replace <unique substring> => <new text>` and
+`remove <unique substring>`. Lines apply in order, all-or-nothing per reply: one invalid line
+(not found, ambiguous match, duplicate, overflow) refuses the whole reply with its reason on
+the next home turn, and that reason survives a restart. A reply with both edits and a
+`PROJECT_MEMORY:` block is refused; the block form stays for consolidation. When memory
+reaches `limits.project_memory_consolidate_bytes` (default 4,915 bytes, 80% of the 6 KB cap),
+the next home turn is prompted once per crossing to consolidate it with a `PROJECT_MEMORY:`
+block, showing recheck marks from `display_memory`; it never starts a turn by itself and
+re-arms once memory drops below the threshold. A `MEMORY_INBOX: fold` in a reply whose memory
+write was refused keeps the candidate and says so in the feedback.
 
 A coordinator can also set reasoning effort per assignment with
 `ASSIGN: @<bot> #<n> as developer effort <low|medium|high|xhigh|max>`, capped by the
