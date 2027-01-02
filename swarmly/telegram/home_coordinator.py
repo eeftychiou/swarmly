@@ -150,6 +150,8 @@ def strip_filed_lines(text: str) -> str:
 
 
 _DETAILS = re.compile(r"^[ \t]*DETAILS:[ \t]*#?(\d+)[ \t]*$", re.M | re.I)
+_DETAIL_REQUEST = re.compile(
+    r"^[ \t]*DETAILS:[ \t]*#?(\d+|problems)[ \t]*$", re.M | re.I)
 
 
 def parse_detail_lines(text: str) -> List[int]:
@@ -163,6 +165,30 @@ def parse_detail_lines(text: str) -> List[int]:
             continue
         if tid > 0 and tid not in out:
             out.append(tid)
+    return out
+
+
+def parse_detail_requests(text: str) -> List[object]:
+    """The ``DETAILS:`` requests outside code fences, oldest first.
+
+    A topic id is returned as an int; ``DETAILS: problems`` as the string ``"problems"``
+    (#1160). Duplicate requests collapse.
+    """
+    body = _without_fences(text)
+    out: List[object] = []
+    for match in _DETAIL_REQUEST.finditer(body):
+        token = match.group(1).strip().lower()
+        if token == "problems":
+            value: object = "problems"
+        else:
+            try:
+                value = int(token)
+            except (TypeError, ValueError):
+                continue
+            if int(value) <= 0:
+                continue
+        if value not in out:
+            out.append(value)
     return out
 
 
@@ -1261,5 +1287,9 @@ def render_home_briefing(*, role_text: str, rules: str, memory: str, table: str,
         "Last 10 messages in home (oldest first):\n" + (
             "\n".join(f"- {line}" for line in recent)
             if recent else "- none"),
+        "Problem summary (#1160):\nReply `DETAILS: problems` for a short, read-only "
+        "summary of this project's refusals, failed turns, stalled hand-offs and warnings "
+        "of the last 24 hours, counted by cause with the newest example of each; raw logs "
+        "stay out of the sandbox.",
     ]
     return "\n\n".join(parts)
