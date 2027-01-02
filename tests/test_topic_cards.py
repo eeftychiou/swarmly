@@ -71,6 +71,13 @@ def callback(data, user=ADMIN_ID):
                                   answer=answer), answered)
 
 
+def _shown(channel):
+    """What the admin was shown after a press: card edits and notices."""
+    out = [str(edit.get("text") or "") for edit in getattr(channel.bot, "edits", [])]
+    out += [str(m.get("text") or "") for m in getattr(channel._test_sender, "sent", [])]
+    return "\n".join(out)
+
+
 def channel_with(adapter, config=None, **overrides):
     if config is None:
         limits = {"general_turns": "never", "min_seconds_between_messages": 0}
@@ -495,7 +502,8 @@ class TopicChoiceCardTests(unittest.TestCase):
         # Admin taps Continue in "Swarmly Theme 4".
         cb, ans = callback(buttons[0][1])
         run(channel._on_aiogram_callback(cb))
-        self.assertIn("Swarmly Theme 4", ans[0])
+        self.assertTrue(ans, "the press was not answered")
+        self.assertIn("swarmly theme 4", _shown(channel).lower())
         posted = [t for t, kw, _ in sent if kw.get("thread_id") == 9500]
         self.assertTrue(any("please review #945" in t for t in posted), posted)
         self.assertEqual(bot.created, [])
@@ -569,7 +577,8 @@ class TopicChoiceCardTests(unittest.TestCase):
             ch2.topics.remember(GROUP, 9500, "Swarmly Theme 4")
             cb, ans = callback(buttons[0][1])
             run(ch2._on_aiogram_callback(cb))
-            self.assertIn("Swarmly Theme 4", ans[0])
+            self.assertTrue(ans, "the press was not answered")
+            self.assertIn("swarmly theme 4", _shown(ch2).lower())
             posted = [t for t, kw, _ in sent2 if kw.get("thread_id") == 9500]
             self.assertTrue(any("review #945" in t for t in posted), posted)
 
@@ -585,7 +594,8 @@ class TopicChoiceCardTests(unittest.TestCase):
         channel.state_link.topic_gone(9500, deleted=True)
         cb, ans = callback(buttons[0][1])
         run(channel._on_aiogram_callback(cb))
-        self.assertIn("closed or deleted", ans[0].lower())
+        self.assertTrue(ans, "the press was not answered")
+        self.assertIn("closed or deleted", _shown(channel).lower())
         self.assertEqual([t for t, kw, _ in sent if kw.get("thread_id") == 9500], [])
         self.assertTrue(bot.edits)
         edited_buttons = [label for label, _ in flatten(bot.edits[-1]["reply_markup"])]
@@ -608,11 +618,13 @@ class TopicChoiceCardTests(unittest.TestCase):
         )
         cb, ans = callback(buttons[0][1])
         run(channel._on_aiogram_callback(cb))
-        self.assertIn("closed or deleted", ans[0].lower())
+        self.assertTrue(ans, "the press was not answered")
+        self.assertIn("closed or deleted", _shown(channel).lower())
         self.assertEqual(sent, [])
         cb_stay, ans_stay = callback(buttons[2][1])
         run(channel._on_aiogram_callback(cb_stay))
-        self.assertIn("stayed", ans_stay[0].lower())
+        self.assertTrue(ans_stay, "the press was not answered")
+        self.assertIn("stayed", _shown(channel).lower())
 
     def test_choice_card_topic_gone_on_send_never_reroutes_to_general(self):
         from unittest import mock
@@ -638,7 +650,8 @@ class TopicChoiceCardTests(unittest.TestCase):
 
         cb, ans = callback(buttons[0][1])
         run(channel._on_aiogram_callback(cb))
-        self.assertIn("closed or deleted", ans[0].lower())
+        self.assertTrue(ans, "the press was not answered")
+        self.assertIn("closed or deleted", _shown(channel).lower())
         channel._send_rest_in_general.assert_not_called()
         self.assertFalse(any(tid is None for tid, _ in sent_threads), sent_threads)
         self.assertFalse(any("continued in" in txt for _, txt in sent_threads), sent_threads)

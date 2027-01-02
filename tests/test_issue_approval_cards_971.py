@@ -365,8 +365,12 @@ class ApprovalCardTests(unittest.IsolatedAsyncioTestCase):
 
             channel.state_link.deny_item = failing_deny
             await channel._on_aiogram_callback(cb)
-            self.assertTrue(answered and "could not record" in answered[0].lower(),
+            self.assertTrue(answered and "recording your dismissal" in answered[0].lower(),
                             answered)
+            shown = [str(edit.get("text") or "") for edit in channel.bot.edits]
+            shown += [str(text) for text, _kw in channel.captured]
+            self.assertTrue(any("could not record" in text.lower() for text in shown),
+                            f"a failed denial was not shown to the admin: {shown}")
             self.assertEqual(channel._topic_cards[card.id].item_states, {})
             self.assertTrue(channel._topic_cards[card.id].is_open)
             self.assertTrue(approvals_mod.is_approved(
