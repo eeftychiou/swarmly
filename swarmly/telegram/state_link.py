@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
 from swarmly.state.telegram_store import Pinned, Posted, TelegramIO, TelegramStore
-from swarmly.telegram.group_pacer import PRIORITY_BULK, PRIORITY_HIGH
+from swarmly.telegram.group_pacer import PRIORITY_BULK, PRIORITY_LEASE
 
 if TYPE_CHECKING:  # pragma: no cover
     from swarmly.telegram.channel import AgentChannel, ChannelEvent
@@ -138,14 +138,14 @@ class ChannelIO(TelegramIO):
 
     @staticmethod
     def _priority(text: str) -> int:
-        """Lease writes go first; every other state post is bulk traffic (#1038)."""
+        """Lease writes go ahead of status posts; other state posts are bulk traffic (#1038)."""
         try:
             from swarmly.telegram.wire import parse_message
             envelope, _body = parse_message(text or "")
             ref = str(envelope.ref or "")
         except Exception:                              # noqa: BLE001 - unknown is bulk
             ref = ""
-        return PRIORITY_HIGH if ref == "lease" or ref.startswith("lease/") else PRIORITY_BULK
+        return PRIORITY_LEASE if ref == "lease" or ref.startswith("lease/") else PRIORITY_BULK
 
     async def _call(self, method: Any, *, priority: int = PRIORITY_BULK,
                     **kwargs: Any) -> Any:
