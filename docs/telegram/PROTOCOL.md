@@ -1254,6 +1254,9 @@ cross-role rules so every turn's prompt stays compact:
     main subject; kept as untrusted data unless the admin wrote it.
   - `DETAILS: <topic id>` — home coordinator only: return that topic's stored details in home
     without waking the topic.
+  - `DETAILS: problems` — home coordinator only: return the project's short, read-only summary
+    of refusals, failed turns, stalled hand-offs and warnings of the last 24 hours (counted by
+    cause, newest example each); no raw logs, tokens, paths outside the project or decoy names.
   - `ARCHIVE: <topic id> — <reason>` — home coordinator only: archive a finished or inactive
     topic of its own project (reversible; code re-checks every limit; one summary message with
     an Undo button per topic).

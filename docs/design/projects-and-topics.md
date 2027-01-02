@@ -182,7 +182,11 @@ or the same tracking issue, when the topic has fewer than three open work items,
 and is under about 60% full) and code offers matching candidate topics. Home can reply
 `DETAILS: <topic id>` to read one topic's stored details — links with phases, open questions,
 the latest report or handover note, and the files its merged PRs changed — in home, starting no
-turn in that topic. With no valid ROUTE in 10 minutes code opens one new topic itself, and a
+turn in that topic. `DETAILS: problems` returns a short, read-only summary of the project's
+refusals, failed turns, stalled hand-offs and warnings of the last 24 hours, counted by cause
+with the newest example of each; it carries no tokens, secrets, paths outside the project or
+decoy names, and raw logs stay out of the sandbox. The dashboard's Problems panel reads the
+same summary. With no valid ROUTE in 10 minutes code opens one new topic itself, and a
 late answer changes nothing; a chosen topic that closes first leaves the issue waiting and
 home is asked again. After
 creating an issue a bot adds `FILED: #N`; code records the topic where that reply ran only
@@ -312,6 +316,7 @@ The brief lists only the project’s own topics and links, skipping closed and a
 | `/report <ref> done\|blocked\|question [text]` | admin | Topic→home report; done updates only, blocked/question wakes home. |
 | `ROUTE: #N new — <title> \| <why>` / `ROUTE: #N to <topic id> \| <why>` | home coordinator reply | Chooses the topic for a waiting approved issue; code validates and carries it out. |
 | `DETAILS: <topic id>` | home coordinator reply | Returns one topic's stored details in home; starts no turn in that topic. |
+| `DETAILS: problems` | home coordinator reply | Returns this project's short read-only problem summary of the last 24 hours (refusals, failed turns, stalled hand-offs, warnings, counted by cause); same data as the dashboard's Problems panel. |
 | `SUBJECT: <sentence>` | topic coordinator reply | Updates the topic's main subject. |
 | `FILED: #N` | bot reply | Records the topic an issue came from after checking a swarm GitHub account created it; home gets it as a hint only. |
 

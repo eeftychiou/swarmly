@@ -191,7 +191,9 @@ full; a complicated issue gets its own topic even when related. Code also offers
 topics as candidates with the reason. Before deciding, home can reply `DETAILS: <topic id>` to
 read one topic's stored details — links with phases, open questions, the latest report or
 handover note, and the files its merged PRs changed — returned in home without waking that
-topic. After creating an issue a bot writes `FILED: #N`; code records the topic where that reply
+topic; `DETAILS: problems` returns the project's short read-only summary of refusals, failed
+turns, stalled hand-offs and warnings of the last 24 hours. After creating an issue a bot
+writes `FILED: #N`; code records the topic where that reply
 ran only after checking a swarm GitHub account created the issue, and home gets it as a hint
 only — a claim in the issue text gives no hint. Only the home coordinator takes turns in home,
 and work links and assignments cannot live there; since #1138 home controls any work topic of

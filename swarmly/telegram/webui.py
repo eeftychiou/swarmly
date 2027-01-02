@@ -1124,6 +1124,64 @@ def registry_panel(*, now: float, store: Any = None,
     return panel
 
 
+def problems_view(problems: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """The read-only problems panel (#1160): named fields only, never raw log text.
+
+    The transport's problems module builds a sanitized summary; this picks the fields the
+    page draws by name so a changed record can never widen what reaches the wire.
+    """
+    if problems is None:
+        return None
+    if not problems.get("ready"):
+        return {"ready": False, "projects": [], "general": None,
+                "text": str(problems.get("text") or NOT_READY)}
+
+    def project_row(raw: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw, Mapping):
+            return None
+        kinds = []
+        for kind in raw.get("kinds") or ():
+            if not isinstance(kind, Mapping):
+                continue
+            causes = []
+            for item in kind.get("causes") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                causes.append({
+                    "cause": str(item.get("cause") or "other"),
+                    "count": int(_num(item.get("count"))),
+                    "age_seconds": (max(0.0, _num(item.get("age_seconds")))
+                                    if item.get("age_seconds") is not None else None),
+                    "example": str(item.get("example") or ""),
+                })
+            row = {
+                "kind": str(kind.get("kind") or ""),
+                "label": str(kind.get("label") or ""),
+                "total": int(_num(kind.get("total"))),
+                "causes": causes,
+            }
+            if kind.get("more"):
+                row["more"] = int(_num(kind.get("more")))
+            kinds.append(row)
+        return {
+            "project": str(raw.get("project") or ""),
+            "total": int(_num(raw.get("total"))),
+            "kinds": kinds,
+        }
+
+    rows = [row for row in (project_row(item) for item in problems.get("projects") or ())
+            if row is not None]
+    general = project_row(problems.get("general"))
+    return {
+        "ready": True,
+        "window_hours": 24,
+        "generated_at": (float(_num(problems.get("generated_at")))
+                         if problems.get("generated_at") is not None else None),
+        "projects": rows,
+        "general": general,
+    }
+
+
 def schedules_view(schedules: Optional[Sequence[Any]] = None) -> Optional[List[Dict[str, Any]]]:
     """The read-only schedule list for the page; never the creator identity (#990)."""
     if schedules is None:
@@ -1468,7 +1526,8 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 desk: Optional[Mapping[str, Any]] = None,
                 projects: Optional[Sequence[Mapping[str, Any]]] = None,
                 inbox: Optional[Mapping[str, Any]] = None,
-                schedules: Optional[Sequence[Any]] = None
+                schedules: Optional[Sequence[Any]] = None,
+                problems: Optional[Mapping[str, Any]] = None
                 ) -> Dict[str, Any]:
     """The JSON the page polls: the same records the pinned card is built from, in full.
 
@@ -1540,6 +1599,8 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                                            else (registry.get("topics") or ())))),
         "inbox": (dict(inbox) if inbox is not None else None),
         "schedules": schedules_view(schedules),
+        # #1160: the project problem summary, a read-only view behind the same admin login.
+        "problems": problems_view(problems),
     }
 
 

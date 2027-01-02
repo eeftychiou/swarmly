@@ -3412,6 +3412,24 @@ class StateLink:
         from swarmly.telegram import refusal_notice
         held_rows = refusal_notice.held_summary(held or ())
         notice = refusal_notice.format_notice(refusals, held_rows)
+        recorder = getattr(self.channel, "_record_problem", None)
+        if callable(recorder):
+            for line, reason in refusals or ():
+                try:
+                    recorder("refusal", refusal_notice.cause_key(reason),
+                             f"topic {thread_id}: {line} — {reason}",
+                             chat_id=chat_id, thread_id=thread_id)
+                except Exception:                  # noqa: BLE001 - a summary never fails work
+                    pass
+            for item in held_rows or ():
+                try:
+                    why = item.get("reason") or "refused line"
+                    recorder("refusal", refusal_notice.cause_key(why),
+                             f"held hand-off to {item.get('handle') or item.get('peer') or 'a peer'} "
+                             f"for {item.get('label') or item.get('ref') or 'the item'}: {why}",
+                             chat_id=chat_id, thread_id=thread_id)
+                except Exception:                  # noqa: BLE001
+                    pass
         now = float(self.clock())
         told = self.__dict__.setdefault("_refusal_told", {})
         woke = self.__dict__.setdefault("_refusal_wake_told", {})

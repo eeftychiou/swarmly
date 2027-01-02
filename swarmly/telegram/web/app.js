@@ -456,6 +456,49 @@ function drift(state) {
   box.append(table);
 }
 
+// #1160: the read-only problem summary per project, with its newest example per cause.
+function problemsBoard(state) {
+  const box = document.getElementById("problems-rows");
+  if (!box) return;
+  box.replaceChildren();
+  const view = state.problems;
+  if (!view) {
+    box.append(el("p", "note", "the problem summary is not read here"));
+    return;
+  }
+  if (!view.ready) {
+    box.append(el("p", "note", view.text || "the problem summary is not ready"));
+    return;
+  }
+  const rows = (view.projects || []).slice();
+  if (view.general && view.general.total) rows.push(view.general);
+  if (!rows.length) {
+    box.append(el("p", "note", "no problems recorded in the last 24 hours"));
+    return;
+  }
+  rows.forEach((project) => {
+    const card = el("article", "card");
+    const top = el("div", "top");
+    top.append(el("span", "alias", project.project || "transport-wide"));
+    top.append(el("span", "sub", num(project.total) + " in the last 24 hours"));
+    card.append(top);
+    (project.kinds || []).forEach((kind) => {
+      if (!kind.total) return;
+      card.append(el("div", "doing", (kind.label || kind.kind) + ": " + num(kind.total)));
+      (kind.causes || []).forEach((item) => {
+        const line = el("div", "line");
+        line.append(el("span", "ref", num(item.count) + "× " + (item.cause || "other")));
+        if (item.example) line.append(el("span", "", " — " + item.example));
+        if (item.age_seconds !== null && item.age_seconds !== undefined)
+          line.append(el("span", "sub", " (newest " + ago(item.age_seconds) + " ago)"));
+        card.append(line);
+      });
+      if (kind.more) card.append(el("div", "note", "+" + kind.more + " more cause(s)"));
+    });
+    box.append(card);
+  });
+}
+
 // /state: which backend, which mode, and whether it is readable.
 function storeState(state) {
   const box = document.getElementById("state-rows");
@@ -1138,6 +1181,7 @@ function render(state) {
   usage(state);
   settings(state);
   drift(state);
+  problemsBoard(state);
   storeState(state);
   controlsPanel(state);
   // Last, once the controls are all drawn: give the keyboard back to the control that had it,
