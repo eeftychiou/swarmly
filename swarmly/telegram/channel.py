@@ -42790,24 +42790,70 @@ class AgentChannel:
         await self._close_handover_row(repo, number, "handover note stored")
         return True
 
+    def _reply_instructs_issue(self, text: str, repo: str, number: int) -> bool:
+        """Whether *text* already has an explicit INSTRUCT for this item (#1156)."""
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.links import parse_ref
+        directives, _refused = hm.parse_message_lines_with_refusals(text or "")
+        wanted_repo = str(repo or "").strip().lower()
+        for directive in directives:
+            if directive.kind != hm.INSTRUCT:
+                continue
+            parsed = parse_ref(str(directive.ref or ""), repo=str(repo or "") or None)
+            if parsed is None or parsed.provider != "github":
+                continue
+            item = parse_github_item(parsed.ref)
+            if item is not None and item[0].lower() == wanted_repo \
+                    and int(item[1]) == int(number):
+                return True
+        return False
+
+    async def _home_order_notice(self, text: str, source_chat: int,
+                                 source_thread: Optional[int]) -> None:
+        await self._send_message_notice(
+            "⚠️ " + str(text), None, chat_id=int(source_chat),
+            thread_id=source_thread)
+
     async def _queue_home_order_wake(self, *, chat_id: int, thread_id: int,
                                      repo: str, number: int, brief: str,
                                      source_chat: int, source_thread: Optional[int],
-                                     project: str = "") -> bool:
+                                     project: str = "", reply_text: str = "") -> bool:
         """#1156: wake a work topic's coordinator once with an accepted home order.
 
-        Queued as a home INSTRUCT message so the target coordinator's beat delivers it
-        through the same turn path as an explicit ``INSTRUCT:`` line, including its receipt
-        and retry. Returns whether the wake was queued.
+        Queued as a home INSTRUCT message so it shares INSTRUCT's loop guard, visible copy,
+        receipt and retry; an explicit INSTRUCT for the same item in the same reply already
+        wakes the coordinator, so it queues no second wake.
         """
         from swarmly.state import keys as K
+        if self._reply_instructs_issue(reply_text, repo, number):
+            return True
         store = self._message_store()
         if store is None:
+            await self._home_order_notice(
+                f"Home order for #{int(number)} was recorded, but the topic coordinator "
+                "was not woken: the state store is off or not ready.",
+                source_chat, source_thread)
             return False
+        refresh = getattr(store, "refresh", None)
+        if callable(refresh):
+            try:
+                await refresh()
+            except Exception:                      # noqa: BLE001 - local view still works
+                pass
         target_alias = str(self.routing_coordinator(int(chat_id), int(thread_id)) or "").strip()
         if not target_alias:
+            await self._home_order_notice(
+                f"Home order for #{int(number)} was recorded, but no coordinator is "
+                f"assigned for topic {int(thread_id)}, so nobody was woken.",
+                source_chat, source_thread)
             return False
         sender = str(self.config.identity.alias or "").strip()
+        event = types.SimpleNamespace(chat_id=int(source_chat), thread_id=source_thread)
+        loop_ok, why = await self._record_loop_exchange(
+            store, repo, number, hm.INSTRUCT, event)
+        if not loop_ok:
+            await self._home_order_notice(why, source_chat, source_thread)
+            return False
         message_id = uuid.uuid4().hex[:16]
         key = K.message(sender, message_id)
         record = {
@@ -42824,11 +42870,22 @@ class AgentChannel:
         try:
             result = await store.write(key, record)
         except Exception:                          # noqa: BLE001 - the order stands
+            await self._clear_loop_open_instruction(store, repo, number)
             logger.warning("home order: could not queue wake for %s", target_alias,
                            exc_info=True)
+            await self._home_order_notice(
+                f"Home order for #{int(number)} was recorded, but the wake for "
+                f"{target_alias} could not be queued.", source_chat, source_thread)
             return False
         if not getattr(result, "applied", result):
+            await self._clear_loop_open_instruction(store, repo, number)
+            await self._home_order_notice(
+                f"Home order for #{int(number)} was recorded, but the store refused the "
+                f"wake for {target_alias}.", source_chat, source_thread)
             return False
+        body = self._message_copy_text(hm.INSTRUCT, int(number), str(brief or "").strip(),
+                                       "", sender, target_alias, "")
+        await self._post_message_copy(body, int(chat_id), int(thread_id))
         if K.norm(target_alias) == K.norm(sender):
             self._schedule_message_delivery()
         return True

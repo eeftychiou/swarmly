@@ -14,6 +14,8 @@ from tests.test_home_control_1138 import (
     T2,
     HomeControlCase,
     assignment,
+    reference,
+    tracking,
     work,
 )
 from tests.test_home_topic_messages_982 import MessageCase
@@ -180,6 +182,208 @@ class HomeOrderLinksWakesTests(HomeControlCase):
                 any(msg.context_id == f"tg-{T2}" for msg in adapter.seen),
                 "a refused home assign woke the coordinator")
             self.assertEqual(self.messages(home), [])
+
+        run(go())
+
+    def test_home_reviewer_assign_keeps_a_tracking_link(self):
+        home = self._home()
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [], T1: [tracking(12, "L1")], T2: []}, approvals=(12,))
+            await store.refresh()
+            await self.home_reply(home, "ASSIGN: @Codex #12 as reviewer")
+            link = self.link_of(home, T1, 12, role="tracking")
+            self.assertIsNotNone(link)
+            self.assertEqual(link.role, "tracking", "reviewer assign converted tracking")
+            self.assertEqual([(a.agent, a.role) for a in link.reviewers],
+                             [("Codex", "reviewer")])
+            self.assertEqual(link.assignees, [])
+            await self.home_reply(home, "PHASE: #12 review", message_id=11)
+            link = self.link_of(home, T1, 12, role="tracking")
+            self.assertEqual(link.role, "tracking", "refused PHASE converted tracking")
+            self.assertIsNone(link.phase)
+
+        run(go())
+
+    def test_home_reviewer_assign_keeps_a_reference_link(self):
+        home = self._home()
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [], T1: [],
+                T2: [reference(12, "L1")]}, approvals=(12,))
+            await store.refresh()
+            await self.home_reply(
+                home, "ASSIGN: @Reasonix #12 as reviewer in 82")
+            link = self.link_of(home, T2, 12, role="reference")
+            self.assertIsNotNone(link)
+            self.assertEqual(link.role, "reference", "reviewer assign converted reference")
+            self.assertEqual([(a.agent, a.role) for a in link.reviewers],
+                             [("Reasonix", "reviewer")])
+            self.assertEqual(link.assignees, [])
+
+        run(go())
+
+    def test_assign_and_instruct_in_one_reply_wake_once(self):
+        home = self._home()
+        adapter = home._adapter_for(GROUP, HOME)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={HOME: [], T1: [], T2: []},
+                                 approvals=(12,))
+            await store.refresh()
+            await self.home_reply(
+                home,
+                "ASSIGN: @Codex #12 as developer in 82\n"
+                "INSTRUCT: #12 start on it")
+            self.assertIsNotNone(self.link_of(home, T2, 12))
+            topic_turns = [msg for msg in adapter.seen
+                           if msg.context_id == f"tg-{T2}"]
+            self.assertEqual(len(topic_turns), 1,
+                             f"expected one turn, got "
+                             f"{[m.text for m in adapter.seen]}")
+            self.assertIn("INSTRUCT: #12 start on it", topic_turns[0].text or "")
+            self.assertFalse(any("One open instruction" in text
+                                 for text in self.sent_texts(home)),
+                             self.sent_texts(home))
+
+        run(go())
+
+    def test_stopped_loop_blocks_a_home_assign_wake(self):
+        home = self._home()
+        adapter = home._adapter_for(GROUP, HOME)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [], T1: [],
+                T2: [work(12, "L1", assignees=[assignment("Codex")])]},
+                approvals=(12,))
+            from swarmly.telegram import home_messages as hm
+            fp = hm.progress_fingerprint(store, REPO, 12)
+            await store.write(K.issue_loop(REPO, 12), {
+                "repo": REPO, "number": 12, "count": 3, "fingerprint": fp,
+                "open_instruction": False, "stopped": True, "at": self.clock(),
+            })
+            await store.refresh()
+            await self.home_reply(
+                home, "ASSIGN: @Codex #12 as developer in 82")
+            self.assertEqual(self.messages(home), [])
+            self.assertFalse(any(msg.context_id == f"tg-{T2}"
+                                 for msg in adapter.seen),
+                             "a stopped loop woke the coordinator")
+            self.assertTrue(any("Stopped" in text for text in self.sent_texts(home)),
+                            self.sent_texts(home))
+
+        run(go())
+
+    def test_open_instruction_blocks_a_second_home_assign_wake(self):
+        home = self._home()
+        adapter = home._adapter_for(GROUP, HOME)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [], T1: [],
+                T2: [work(12, "L1", assignees=[assignment("Codex")])]},
+                approvals=(12,))
+            from swarmly.telegram import home_messages as hm
+            fp = hm.progress_fingerprint(store, REPO, 12)
+            await store.write(K.issue_loop(REPO, 12), {
+                "repo": REPO, "number": 12, "count": 0, "fingerprint": fp,
+                "open_instruction": True, "stopped": False, "at": self.clock(),
+            })
+            await store.refresh()
+            await self.home_reply(
+                home, "ASSIGN: @Codex #12 as developer in 82")
+            self.assertEqual(self.messages(home), [])
+            self.assertFalse(any(msg.context_id == f"tg-{T2}"
+                                 for msg in adapter.seen))
+            self.assertTrue(any("One open instruction" in text
+                                for text in self.sent_texts(home)),
+                            self.sent_texts(home))
+
+        run(go())
+
+    def test_untargeted_home_assign_follows_the_work_topic_and_wakes(self):
+        home = self._home()
+        adapter = home._adapter_for(GROUP, HOME)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={
+                HOME: [], T1: [],
+                T2: [work(12, "L1", assignees=[])]}, approvals=(12,))
+            await store.refresh()
+            await self.home_reply(
+                home, "ASSIGN: @Reasonix #12 as developer")
+            link = self.link_of(home, T2, 12)
+            self.assertIsNotNone(link)
+            self.assertEqual([(a.agent, a.role) for a in link.assignees],
+                             [("Reasonix", "developer")])
+            wakes = self._prompts(home, "ASSIGN: @Reasonix #12 as developer")
+            self.assertEqual(len(wakes), 1,
+                             f"expected one wake, got {[m.text for m in adapter.seen]}")
+
+        run(go())
+
+    def test_home_assign_wake_without_a_coordinator_tells_home(self):
+        home = self._home()
+        adapter = home._adapter_for(GROUP, HOME)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={HOME: [], T1: [], T2: []},
+                                 approvals=(12,))
+            await store.refresh()
+            original = home.routing_coordinator
+            home.routing_coordinator = (
+                lambda chat, thread: ""
+                if int(thread or 0) == T2 else original(chat, thread))
+            await self.home_reply(
+                home, "ASSIGN: @Codex #12 as developer in 82")
+            self.assertIsNotNone(self.link_of(home, T2, 12),
+                                 "the order was not recorded")
+            self.assertEqual(self.messages(home), [])
+            self.assertFalse(any(msg.context_id == f"tg-{T2}"
+                                 for msg in adapter.seen))
+            self.assertTrue(any("no coordinator" in text.lower() and "#12" in text
+                                for text in self.sent_texts(home)),
+                            self.sent_texts(home))
+
+        run(go())
+
+    def test_home_assign_wake_without_the_store_tells_home(self):
+        home = self._home()
+        adapter = home._adapter_for(GROUP, HOME)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_home(home, topics={HOME: [], T1: [], T2: []},
+                                 approvals=(12,))
+            await store.refresh()
+            home._message_store = lambda: None
+            await self.home_reply(
+                home, "ASSIGN: @Codex #12 as developer in 82")
+            self.assertIsNotNone(self.link_of(home, T2, 12),
+                                 "the order was not recorded")
+            self.assertFalse(any(msg.context_id == f"tg-{T2}"
+                                 for msg in adapter.seen))
+            self.assertTrue(any("state store" in text.lower() and "#12" in text
+                                for text in self.sent_texts(home)),
+                            self.sent_texts(home))
 
         run(go())
 
