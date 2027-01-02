@@ -2845,6 +2845,8 @@ class AgentChannel:
     async def _unlinked_notice(self, event: ChannelEvent) -> None:
         """Say once per window that this bot was named in a topic it is not linked to, so the
         sender sees why no turn came (phase 6). Peers' transports drop "⚠️" notices."""
+        if self._is_home_topic(event.chat_id, event.thread_id):
+            return
         key = (event.chat_id, event.thread_id, "unlinked", event.author_id,
                (event.author_username or "").lower())
         now = self._clock()
@@ -22561,6 +22563,8 @@ class AgentChannel:
         """
         if not event.author_is_bot or not event.text or reason in _NO_DROP_NOTICE_REASONS:
             return
+        if self._is_home_topic(event.chat_id, event.thread_id):
+            return
         handles = self._dropped_handles(event.text)
         if not handles:
             return
@@ -40304,6 +40308,8 @@ class AgentChannel:
             self._check_head_claims(body, chat_id, thread_id)
         except Exception:                          # noqa: BLE001 - a claim check is not a turn
             logger.debug("head freeze: could not check a claim", exc_info=True)
+        if self._is_home_topic(chat_id, thread_id):
+            return
         named = self.assigned_peers(body)
         peers = named
         if asker:
@@ -40563,6 +40569,12 @@ class AgentChannel:
                 self._pending_handoffs.pop(key, None)
                 logger.info("hand-off to %s in a private chat: no reminder there (#428)",
                             alias)
+                continue
+            if self._is_home_topic(chat_id, thread_id):
+                # #1157: no hand-off is recorded, reminded or escalated in a home topic.
+                self._pending_handoffs.pop(key, None)
+                logger.info("hand-off to %s in home topic %s: no reminder or escalation (#1157)",
+                            alias, thread_id)
                 continue
             if self._handoff_item_done(str(entry.get("item") or "")):
                 # The work the hand-off was about has landed: there is nothing to chase.
