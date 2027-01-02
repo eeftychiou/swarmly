@@ -17,7 +17,8 @@ from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram.group_pacer import GroupPacer
 from tests.aio import run
 from tests.test_issue_approval_cards_971 import REPO, TOPIC, make_env
-from tests.test_topic_cards import callback, flatten
+from tests.test_topic_cards import (callback, channel_with, drain, flatten, ask)
+from tests.test_topic_open import Scripted
 from tests.test_telegram_channel import ADMIN_ID, GROUP, make_channel, make_config
 from tests.test_control_center import FakeBot
 from tests.test_topics_button_1022 import (TopicsButtonCase, TokenScripted,
@@ -232,12 +233,246 @@ class PressAnswerTests(unittest.IsolatedAsyncioTestCase):
                 channel.state_link.store, REPO, 661))
 
 
+    async def test_open_suggestion_card_keeps_link_in_one_edit(self):
+        adapter = Scripted("NEW_TOPIC: research\nCompare the two APIs.",
+                           "REPORT_BACK: done")
+        channel, bot = channel_with(adapter)
+        await channel.handle_event(
+            ask("@HermesBot look into the APIs", thread_id=9400, message_id=7))
+        await drain(channel)
+        buttons = flatten(bot.sent[-1]["reply_markup"])
+        cb, answered = callback(buttons[0][1])
+        edits_before = len(bot.edits)
+        await channel._on_aiogram_callback(cb)
+        await drain(channel)
+        self.assertTrue(answered and "opening the topic" in answered[0].lower(),
+                        answered)
+        self.assertEqual(len(bot.edits) - edits_before, 1,
+                         f"the open press made extra card edits: {bot.edits}")
+        self.assertIn("✅ Opened: https://t.me/c/", str(bot.edits[-1]["text"]))
+        before = len(bot.edits)
+        cb2, second = callback(buttons[0][1])
+        await channel._on_aiogram_callback(cb2)
+        self.assertTrue(second and "already opened" in second[0].lower(), second)
+        self.assertEqual(len(bot.edits), before,
+                         f"a second open press edited the finished card: {bot.edits}")
+
+    async def test_exception_inside_press_releases_inflight_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            project = channel.effective_projects()["app"]
+            project.home_coordination = True
+            project.home_topic = None
+            card = await _post_card(channel, [691])
+            _label, approve = _button(card["reply_markup"], "Approve #691")
+
+            async def boom(*args, **kwargs):
+                raise RuntimeError("boom inside the press scope")
+
+            channel._approve_item_for_topic = boom
+            cb, answered = callback(approve)
+            with self.assertRaises(RuntimeError):
+                await channel._on_aiogram_callback(cb)
+            self.assertTrue(answered, "the press was not answered before the failure")
+            self.assertEqual(channel._presses_in_flight, set())
+
+    async def test_retry_after_failed_recording_records_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            card = await _post_card(channel, [692])
+            _label, approve = _button(card["reply_markup"], "Approve #692")
+            original = channel.state_link.store.write_many
+
+            async def failing_write_many(items, **kwargs):
+                raise RuntimeError("the store refused the write")
+
+            channel.state_link.store.write_many = failing_write_many
+            first_cb, first_answered = callback(approve)
+            await channel._on_aiogram_callback(first_cb)
+            self.assertTrue(first_answered, "the press was not answered")
+            self.assertFalse(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 692))
+            self.assertEqual(channel._presses_in_flight, set())
+            channel.state_link.store.write_many = original
+            second_cb, second_answered = callback(approve)
+            await channel._on_aiogram_callback(second_cb)
+            self.assertTrue(second_answered, "the retry was not answered")
+            self.assertTrue(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 692))
+            self.assertEqual(channel._presses_in_flight, set())
+
+    async def test_double_press_on_approve_all_records_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            await _post_card(channel, [701, 702])
+            card = next(c for c in channel._topic_cards.values()
+                        if c.kind == cards_mod.APPROVAL)
+            calls = []
+            original = channel.state_link.approve_items
+
+            async def counting(items, **kwargs):
+                calls.append(list(items))
+                return await original(items, **kwargs)
+
+            channel.state_link.approve_items = counting
+            data = cards_mod.callback_data("approve_all", card.id)
+            pacer, entered, release = _full_pacer(channel)
+            await pacer.acquire()
+            channel._group_pacer = pacer
+            first_cb, first_answered = callback(data)
+            second_cb, second_answered = callback(data)
+            first = asyncio.create_task(channel._on_aiogram_callback(first_cb))
+            second = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                second = asyncio.create_task(channel._on_aiogram_callback(second_cb))
+                for _ in range(50):
+                    if second_answered and second.done():
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(
+                    second_answered
+                    and "already being recorded" in second_answered[0].lower(),
+                    f"the second Approve all press was not told it is busy: "
+                    f"{second_answered}")
+                self.assertTrue(second.done(),
+                                "the second Approve all press did more work")
+                self.assertTrue(first_answered and "recording your approval" in
+                                first_answered[0].lower(), first_answered)
+            finally:
+                release.set()
+                if second is not None:
+                    await asyncio.wait_for(asyncio.gather(first, second), 5)
+                else:
+                    await asyncio.wait_for(first, 5)
+            recorded = sorted(item[1] for batch in calls for item in batch)
+            self.assertEqual(recorded, [701, 702], calls)
+            for number in (701, 702):
+                self.assertTrue(approvals_mod.is_approved(
+                    channel.state_link.store, REPO, number))
+
+    async def test_approve_all_racing_item_press_records_each_item_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            await _post_card(channel, [711, 712])
+            card = next(c for c in channel._topic_cards.values()
+                        if c.kind == cards_mod.APPROVAL)
+            calls = []
+            original = channel.state_link.approve_items
+
+            async def counting(items, **kwargs):
+                calls.append(list(items))
+                return await original(items, **kwargs)
+
+            channel.state_link.approve_items = counting
+            item_data = cards_mod.callback_data("approve", card.id, "0")
+            all_data = cards_mod.callback_data("approve_all", card.id)
+            pacer, entered, release = _full_pacer(channel)
+            await pacer.acquire()
+            channel._group_pacer = pacer
+            item_cb, item_answered = callback(item_data)
+            all_cb, all_answered = callback(all_data)
+            item_task = asyncio.create_task(channel._on_aiogram_callback(item_cb))
+            all_task = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                all_task = asyncio.create_task(channel._on_aiogram_callback(all_cb))
+                for _ in range(50):
+                    if all_answered:
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(item_answered and "recording your approval" in
+                                item_answered[0].lower(), item_answered)
+                self.assertTrue(all_answered and "recording your approval" in
+                                all_answered[0].lower(), all_answered)
+            finally:
+                release.set()
+                if all_task is not None:
+                    await asyncio.wait_for(asyncio.gather(item_task, all_task), 5)
+                else:
+                    await asyncio.wait_for(item_task, 5)
+            recorded = sorted(item[1] for batch in calls for item in batch)
+            self.assertEqual(recorded, [711, 712], calls)
+            for number in (711, 712):
+                self.assertTrue(approvals_mod.is_approved(
+                    channel.state_link.store, REPO, number))
+
+    async def test_item_press_while_approve_all_in_flight_is_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            await _post_card(channel, [721, 722])
+            card = next(c for c in channel._topic_cards.values()
+                        if c.kind == cards_mod.APPROVAL)
+            calls = []
+            original = channel.state_link.approve_items
+
+            async def counting(items, **kwargs):
+                calls.append(list(items))
+                return await original(items, **kwargs)
+
+            channel.state_link.approve_items = counting
+            all_data = cards_mod.callback_data("approve_all", card.id)
+            item_data = cards_mod.callback_data("approve", card.id, "0")
+            pacer, entered, release = _full_pacer(channel)
+            await pacer.acquire()
+            channel._group_pacer = pacer
+            all_cb, all_answered = callback(all_data)
+            item_cb, item_answered = callback(item_data)
+            all_task = asyncio.create_task(channel._on_aiogram_callback(all_cb))
+            item_task = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                item_task = asyncio.create_task(
+                    channel._on_aiogram_callback(item_cb))
+                for _ in range(50):
+                    if item_answered and item_task.done():
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(all_answered and "recording your approval" in
+                                all_answered[0].lower(), all_answered)
+                self.assertTrue(
+                    item_answered
+                    and "already being recorded" in item_answered[0].lower(),
+                    f"the item press during Approve all was not told it is busy: "
+                    f"{item_answered}")
+                self.assertEqual(channel.bot.edits, [],
+                                 "an item press during Approve all edited the card")
+            finally:
+                release.set()
+                if item_task is not None:
+                    await asyncio.wait_for(asyncio.gather(all_task, item_task), 5)
+                else:
+                    await asyncio.wait_for(all_task, 5)
+            recorded = sorted(item[1] for batch in calls for item in batch)
+            self.assertEqual(recorded, [721, 722], calls)
+
+    async def test_general_dismiss_is_answered_by_the_handler_not_acked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            card = cards_mod.Card(
+                id="general1059", kind=cards_mod.GENERAL, chat_id=GROUP,
+                thread_id=TOPIC, message_id=999, title="Pick a project",
+                brief="Choose.", projects=["app"])
+            channel._topic_cards[card.id] = card
+            edits_before = len(channel.bot.edits)
+            data = cards_mod.callback_data("dismiss", card.id)
+            cb, answered = callback(data)
+            await channel._on_aiogram_callback(cb)
+            self.assertTrue(answered and "has no dismiss button" in
+                            answered[0].lower(), answered)
+            self.assertEqual(len(channel.bot.edits), edits_before,
+                             f"a refused dismiss edited the card: {channel.bot.edits}")
+
 class DashboardOrderTests(unittest.TestCase):
-    def test_dashboard_press_answered_before_first_paced_call(self):
+    def _channel(self):
         channel = make_channel(make_config(
             control={"chat_id": -1001234567890, "topic_id": 307}))
         channel.control_round = lambda: None
         channel.bot = FakeBot()
+        return channel
+
+    def test_dashboard_press_answered_before_first_paced_call(self):
+        channel = self._channel()
 
         async def go():
             pacer, entered, release = _full_pacer(channel)
@@ -254,8 +489,42 @@ class DashboardOrderTests(unittest.TestCase):
             task = asyncio.create_task(channel._on_aiogram_callback(cb))
             try:
                 await asyncio.wait_for(entered.wait(), 2)
-                self.assertEqual(answered, ["Pause done."],
+                self.assertEqual(answered, ["Working on Pause..."],
                                  f"the dashboard press was not answered at once: {answered}")
+            finally:
+                release.set()
+                await asyncio.wait_for(task, 5)
+                pending = [t for t in getattr(channel, "_self_tasks", set())
+                           if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+            outcome = [str(m.get("text") or "") for m in channel._test_sender.sent]
+            self.assertTrue(any("Pause done" in text for text in outcome),
+                            f"the control outcome was not shown: {outcome}")
+
+        run(go())
+
+    def test_confirm_press_keeps_policy_text_before_paced_offer(self):
+        channel = self._channel()
+
+        async def go():
+            pacer, entered, release = _full_pacer(channel)
+            await pacer.acquire()
+            channel._group_pacer = pacer
+            answered = []
+
+            async def answer(text=""):
+                answered.append(text)
+
+            cb = types.SimpleNamespace(
+                data="ctl:bot.restart",
+                from_user=types.SimpleNamespace(id=ADMIN_ID), answer=answer)
+            task = asyncio.create_task(channel._on_aiogram_callback(cb))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertTrue(
+                    answered and "tap again to confirm" in answered[0].lower(),
+                    f"the confirm press lost the policy text: {answered}")
             finally:
                 release.set()
                 await asyncio.wait_for(task, 5)

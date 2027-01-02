@@ -1520,6 +1520,9 @@ class AgentChannel:
         #: #1059: the last text shown on a card message, so an outcome already on the card
         #: is not posted again as a second edit or notice.
         self._press_shown: Dict[Tuple[int, int], str] = {}
+        #: #1059: how many times a card message was edited, so a press can tell whether its
+        #: handler already put the outcome on the card/inbox before surfacing more.
+        self._card_edit_seq: Dict[Tuple[int, int], int] = {}
         #: #1039: cards whose post is in flight; the beat skips them so it cannot duplicate.
         self._posting_topic_cards: Set[str] = set()
         self._admin_inbox_thread_id: Optional[int] = self._load_admin_inbox()
@@ -10189,7 +10192,12 @@ class AgentChannel:
         return f"{line} via={via}" if via else line
 
     def _control_plain_report(self, action: str, value: str = "") -> bool:
-        """A read-only report press that does no paced post or store write before answering."""
+        """A read-only report press that does no paced post or store write before answering.
+
+        Bare report buttons (``bot.cli``, ``swarm.cleanup`` preview, a settings show) only
+        read code and state, so their detailed answer still rides the callback itself; bare
+        pickers (``bot.model``) post a picker message and are acknowledged first.
+        """
         if value:
             return False
         found = control_mod.control(str(action or ""))
@@ -10311,10 +10319,18 @@ class AgentChannel:
                                   action=decision.action, target=decision.target)
             # #1059: answer before any paced post or store write the action or its note makes;
             # a read-only report does neither, so its detailed answer still rides the callback.
+            # A RUN press is only acknowledged (its outcome follows on the dashboard/note), so
+            # the ack never claims success before the action has happened; a CONFIRM press
+            # answers with the policy's "Tap again..." text.
             if (decision.verdict in (press_mod.RUN, press_mod.CONFIRM)
                     and announce is not None
                     and not self._control_plain_report(decision.action, decision.value)):
-                await announce(decision.text)
+                if decision.verdict == press_mod.CONFIRM:
+                    await announce(decision.text)
+                else:
+                    found = control_mod.control(str(decision.action or ""))
+                    label = found.label if found is not None else decision.action
+                    await announce(f"Working on {label}...")
             if decision.verdict == press_mod.RUN:
                 answer = await self._run_control(decision.action, decision.target,
                                                  presser=str(press.user_id),
@@ -32317,6 +32333,7 @@ class AgentChannel:
                             collapsed_text, chat_id=int(chat_id),
                             thread_id=inbox_thread),
                         reply_markup=None, disable_web_page_preview=True)
+                    self._bump_card_edit(chat_id, message_id)
                     self._remember_press_shown(chat_id, message_id, collapsed_text)
                 except Exception:                  # noqa: BLE001
                     pass
@@ -32342,7 +32359,9 @@ class AgentChannel:
                         pointer_text, chat_id=int(pointer_chat_id),
                         thread_id=pointer_thread),
                     disable_web_page_preview=True)
-                self._remember_press_shown(pointer_chat_id, pointer_message_id, pointer_text)
+                self._bump_card_edit(pointer_chat_id, pointer_message_id)
+                self._remember_press_shown(pointer_chat_id, pointer_message_id,
+                                           pointer_text)
             except Exception:                      # noqa: BLE001
                 pass
 
@@ -33207,6 +33226,7 @@ class AgentChannel:
             logger.warning("topic cards: could not edit card %d", card.message_id,
                            exc_info=True)
             return False
+        self._bump_card_edit(card.chat_id, card.message_id)
         self._remember_press_shown(card.chat_id, card.message_id, text)
         return True
 
@@ -33504,27 +33524,101 @@ class AgentChannel:
             for old in list(self._press_shown)[:200]:
                 self._press_shown.pop(old, None)
 
-    @staticmethod
-    def _outcome_norm(text: Any) -> str:
-        return " ".join(re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).split())
+    def _bump_card_edit(self, chat_id: Any, message_id: Any) -> None:
+        try:
+            key = (int(chat_id), int(message_id))
+        except (TypeError, ValueError):
+            return
+        if not key[0] or not key[1]:
+            return
+        self._card_edit_seq[key] = self._card_edit_seq.get(key, 0) + 1
+        if len(self._card_edit_seq) > 500:
+            for old in list(self._card_edit_seq)[:200]:
+                self._card_edit_seq.pop(old, None)
 
-    def _outcome_already_shown(self, card: cards_mod.Card, text: str) -> bool:
-        norm = self._outcome_norm(text)
-        if not norm:
-            return True
-        shown: List[str] = [self._topic_card_text(card)]
+    @staticmethod
+    def _card_message_keys(card: cards_mod.Card) -> List[Tuple[Any, Any]]:
         keys: List[Tuple[Any, Any]] = [(card.chat_id, card.message_id)]
         if card.pointer_message_id is not None:
             keys.append((card.source_chat_id or card.chat_id, card.pointer_message_id))
             keys.append((card.target_chat_id or card.chat_id, card.pointer_message_id))
-        for chat_id, message_id in keys:
+        return keys
+
+    def _card_edit_mark(self, card: Optional[cards_mod.Card]) -> Dict[Tuple[int, int], int]:
+        """The edit counters of *card*'s messages before a press runs."""
+        if card is None:
+            return {}
+        mark: Dict[Tuple[int, int], int] = {}
+        for chat_id, message_id in self._card_message_keys(card):
+            try:
+                key = (int(chat_id), int(message_id))
+            except (TypeError, ValueError):
+                continue
+            mark[key] = self._card_edit_seq.get(key, 0)
+        return mark
+
+    def _card_edited_since(self, card: cards_mod.Card,
+                           mark: Optional[Mapping[Tuple[int, int], int]]) -> bool:
+        if not mark:
+            return False
+        for chat_id, message_id in self._card_message_keys(card):
+            try:
+                key = (int(chat_id), int(message_id))
+            except (TypeError, ValueError):
+                continue
+            if self._card_edit_seq.get(key, 0) > mark.get(key, 0):
+                return True
+        return False
+
+    @staticmethod
+    def _outcome_norm(text: Any) -> str:
+        return " ".join(re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).split())
+
+    #: Outcomes worth showing even when the handler already edited the card: failures or
+    #: routing/result detail the card edit itself does not state.
+    _NOTABLE_PRESS_OUTCOMES = (
+        "not approved", "could not", "cannot", "can't", "no longer", "closed or deleted",
+        "failed", "refused", "waiting", "not on this card", "no chosen", "no dismiss",
+        "not valid", "already open work", "linked in", "replaced by", "error",
+    )
+    #: Refusals of a press on a card that is already finished; the card already says so.
+    _NOOP_PRESS_REFUSALS = (
+        "already opened", "already handled", "was dismissed", "no longer live",
+        "not on this card", "step is no longer active", "not for this card",
+        "has no dismiss button", "card is not valid",
+    )
+
+    @classmethod
+    def _outcome_notable(cls, text: str) -> bool:
+        low = str(text or "").lower()
+        return any(word in low for word in cls._NOTABLE_PRESS_OUTCOMES)
+
+    @classmethod
+    def _noop_press_refusal(cls, text: str) -> bool:
+        low = str(text or "").lower()
+        return any(word in low for word in cls._NOOP_PRESS_REFUSALS)
+
+    def _last_shown_press_text(self, card: cards_mod.Card) -> str:
+        keys = list(self._card_message_keys(card))
+        for chat_id, message_id in reversed(keys):
             try:
                 value = self._press_shown.get((int(chat_id), int(message_id)))
             except (TypeError, ValueError):
                 continue
             if value:
-                shown.append(value)
-        return any(norm in self._outcome_norm(part) for part in shown if part)
+                return value
+        return self._topic_card_text(card)
+
+    def _outcome_already_shown(self, card: cards_mod.Card, text: str) -> bool:
+        norm = self._outcome_norm(text)
+        if not norm:
+            return True
+        shown: List[str] = [self._last_shown_press_text(card),
+                            self._topic_card_text(card)]
+        for part in shown:
+            if part and norm in self._outcome_norm(part):
+                return True
+        return False
 
     async def _notice_press_outcome(self, chat_id: Any, thread_id: Any, text: str) -> bool:
         text = str(text or "").strip()
@@ -33546,15 +33640,30 @@ class AgentChannel:
             return
         await self._notice_press_outcome(card.chat_id, card.thread_id, warning)
 
-    async def _show_press_outcome(self, card: Optional[cards_mod.Card], text: str) -> None:
-        """Show an outcome the first answer could not carry, on the card or as a notice."""
+    async def _show_press_outcome(self, card: Optional[cards_mod.Card], text: str,
+                                  mark: Optional[Mapping[Tuple[int, int], int]] = None
+                                  ) -> None:
+        """Show an outcome the first answer could not carry, on the card or as a notice.
+
+        A handler that already edited the card or inbox during the press has shown its
+        outcome: only notable failures/routing detail are added, as a suffix to the text
+        it wrote (never replacing it). A finished-card no-op refusal changes nothing.
+        """
         text = str(text or "").strip()
         if card is None or not text:
             return
         async with self._topic_card_lock:
             if self._outcome_already_shown(card, text):
                 return
-            shown = (self._topic_card_text(card).rstrip() + "\n\n" + text).strip()
+            edited = self._card_edited_since(card, mark)
+            if edited and not self._outcome_notable(text):
+                return
+            terminal = card.state in (cards_mod.OPENED, cards_mod.DISMISSED,
+                                      getattr(cards_mod, "HANDLED", "handled"))
+            if not edited and terminal and self._noop_press_refusal(text):
+                return
+            base = self._last_shown_press_text(card)
+            shown = (base.rstrip() + "\n\n" + text).strip()
             if await self._edit_topic_card(card, shown):
                 return
         await self._notice_press_outcome(card.chat_id, card.thread_id, text)
@@ -33570,161 +33679,122 @@ class AgentChannel:
             return None
         return index, items[index]
 
-    def _topic_card_press_plan(self, card: Optional[cards_mod.Card], card_id: str,
-                               action: str, choice: str
-                               ) -> Tuple[Optional[str], Optional[Tuple[Any, ...]],
-                                          Optional[str]]:
-        """``(immediate reply, in-flight key, immediate acknowledgement)`` for one press."""
+    #: Immediate acknowledgements for real card buttons, keyed by (card kind, action).
+    #: A pair absent here is not announced at all (the handler answers its refusal directly):
+    #: e.g. GENERAL has no dismiss button. APPROVAL item acks are built with the item number.
+    _TOPIC_CARD_ACKS: Dict[Tuple[str, str], str] = {
+        (cards_mod.BACKLOG, "ignore"): "Ignoring the card...",
+        (cards_mod.BACKLOG, "triage"): "Requesting triage...",
+        (cards_mod.MONITOR, "dismiss"): "Dismissing the card...",
+        (cards_mod.MONITOR, "open"): "Opening the topic...",
+        (cards_mod.ARCHIVED, "undo"): "Restoring the archived topic...",
+        (cards_mod.TOPIC_PICK, "tpick"): "Working on it...",
+        (cards_mod.TOPIC_PICK, "dismiss"): "Dismissing the card...",
+        (cards_mod.DUPLICATES, "dup"): "Working on it...",
+        (cards_mod.DUPLICATES, "dismiss"): "Dismissing the card...",
+        (cards_mod.SUGGESTION, "open"): "Opening the topic...",
+        (cards_mod.SUGGESTION, "dismiss"): "Dismissing the card...",
+        (cards_mod.OWED, "refresh"): "Refreshing the card...",
+        (cards_mod.OWED, "dismiss"): "Dismissing the card...",
+        (cards_mod.CHOICE, "continue"): "Continuing in the topic...",
+        (cards_mod.CHOICE, "open"): "Opening the topic...",
+        (cards_mod.CHOICE, "stay"): "Keeping the brief here...",
+        (cards_mod.CHOICE, "dismiss"): "Dismissing the card...",
+        (cards_mod.MOVE, "mv_go"): "Moving the work...",
+        (cards_mod.MOVE, "mv_ref"): "Refreshing the move card...",
+        (cards_mod.MOVE, "dismiss"): "Dismissing the card...",
+        (cards_mod.MOVE_PICK, "mv_item"): "Working on it...",
+        (cards_mod.MOVE_PICK, "mv_tgt"): "Working on it...",
+        (cards_mod.MOVE_PICK, "mv_go"): "Moving the work...",
+        (cards_mod.MOVE_PICK, "dismiss"): "Dismissing the card...",
+        (cards_mod.GENERAL, "pick"): "Opening the chosen topic...",
+    }
+
+    def _topic_card_inflight_key(self, card: Optional[cards_mod.Card], action: str,
+                                 choice: str) -> Optional[Tuple[Any, ...]]:
+        if card is None or card.kind != cards_mod.APPROVAL:
+            return None
+        if action == "approve_all":
+            return (card.id, "all")
+        if action in ("approve", "dismiss", "choose", "move"):
+            try:
+                index = int(choice)
+            except (TypeError, ValueError):
+                return None
+            items = self._approval_card_items(card)
+            if 0 <= index < len(items):
+                return (card.id, "item", index)
+        return None
+
+    def _topic_card_busy_reply(self, key: Optional[Tuple[Any, ...]]) -> Optional[str]:
+        if key is None:
+            return None
+        if key in self._presses_in_flight:
+            if len(key) > 1 and key[1] == "all":
+                return "Those items are already being recorded."
+            return "That item is already being recorded."
+        # Approve all records every item, so an item press while it is in flight is busy too.
+        if len(key) > 1 and key[1] == "item" \
+                and (key[0], "all") in self._presses_in_flight:
+            return "That item is already being recorded."
+        return None
+
+    def _topic_card_ack(self, card: Optional[cards_mod.Card], card_id: str,
+                        action: str, choice: str) -> Optional[str]:
+        """The immediate acknowledgement for *action*, or None when the handler answers it."""
         handled = getattr(cards_mod, "HANDLED", "handled")
         if card is None:
-            record = self._home_card_record(card_id)
-            if isinstance(record, dict):
-                return None, None, "Checking that card..."
-            return "That topic card is no longer live.", None, None
-        if card.state == cards_mod.OPENED:
-            return f"That card is already opened: topic {card.opened_thread_id}.", None, None
-        if card.state == cards_mod.DISMISSED:
-            return "That card was dismissed.", None, None
+            return ("Checking that card..."
+                    if isinstance(self._home_card_record(card_id), dict) else None)
+        if card.state in (cards_mod.OPENED, cards_mod.DISMISSED):
+            return None
         if card.state == handled and not (card.kind == cards_mod.APPROVAL
                                           and action == "move"):
-            if card.kind == cards_mod.APPROVAL:
-                if action not in ("approve", "dismiss", "choose", "move",
-                                  "approve_all"):
-                    return "That action is not for this card.", None, None
-                if action == "approve_all":
-                    return (None, (card.id, "all"), "Checking that card...")
-                if action == "move":
-                    item = self._topic_card_item(card, choice)
-                    if item is None:
-                        return "That item is not on this card.", None, None
-                    index, row = item
-                    if not isinstance((card.item_results or {}).get(str(index)),
-                                      dict):
-                        return ("That item has no chosen topic to move.",
-                                (card.id, "item", index), None)
-                    number = f"#{int(row['number'])}" if row.get("number") else ""
-                    ack = (f"Starting the move of {number}" if number
-                           else "Starting the move...")
-                    return None, (card.id, "item", index), ack
-                if action in ("approve", "dismiss", "choose"):
-                    item = self._topic_card_item(card, choice)
-                    if item is None:
-                        return "That item is not on this card.", None, None
-                    index, _row = item
-                    state = str((card.item_states or {}).get(str(index)) or "")
-                    if state in cards_mod.FINISHED_ITEM_STATES:
-                        return ("That item was already handled.",
-                                (card.id, "item", index), None)
-                    return (None, (card.id, "old", action, choice),
-                            "Checking that card...")
-                return None, (card.id, "old", action, choice), "Checking that card..."
-            return "That card was already handled.", None, None
-        if card.kind == cards_mod.BACKLOG:
-            if action == "ignore":
-                return None, None, "Ignoring the card..."
-            if action == "triage":
-                return None, None, "Requesting triage..."
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.MONITOR:
-            if action == "dismiss":
-                return None, None, "Dismissing the card..."
-            if action == "open":
-                return None, None, "Opening the topic..."
-            return "That action is not for this card.", None, None
+            if card.kind != cards_mod.APPROVAL:
+                return None
+            if action in ("approve", "dismiss", "choose"):
+                item = self._topic_card_item(card, choice)
+                if item is None:
+                    return None
+                index, _row = item
+                state = str((card.item_states or {}).get(str(index)) or "")
+                if state in cards_mod.FINISHED_ITEM_STATES:
+                    return None
+            return "Checking that card..."
+        if card.kind == cards_mod.MOVE_PICK:
+            expected = {"mv_item": "pick_item", "mv_tgt": "pick_target",
+                        "mv_go": "confirm"}.get(action)
+            if expected is None or card.move_stage != expected:
+                return None
         if card.kind == cards_mod.APPROVAL:
             if action not in ("approve", "dismiss", "choose", "move", "approve_all"):
-                return "That action is not for this card.", None, None
+                return None
             if action == "approve_all":
                 items = self._approval_card_items(card)
                 open_rows = [i for i in range(len(items))
                              if str((card.item_states or {}).get(str(i)) or "")
                              not in cards_mod.FINISHED_ITEM_STATES]
-                if not open_rows:
-                    return ("Nothing on this card is open to approve.",
-                            (card.id, "all"), None)
-                return None, (card.id, "all"), "Recording your approval of all items..."
+                return ("Recording your approval of all items..." if open_rows
+                        else None)
             item = self._topic_card_item(card, choice)
             if item is None:
-                return "That item is not on this card.", None, None
+                return None
             index, row = item
             number = f"#{int(row['number'])}" if row.get("number") else ""
             if action == "move":
                 if not isinstance((card.item_results or {}).get(str(index)), dict):
-                    return ("That item has no chosen topic to move.",
-                            (card.id, "item", index), None)
-                ack = (f"Starting the move of {number}" if number
-                       else "Starting the move...")
-                return None, (card.id, "item", index), ack
+                    return None
+                return (f"Starting the move of {number}" if number
+                        else "Starting the move...")
             state = str((card.item_states or {}).get(str(index)) or "")
             if state in cards_mod.FINISHED_ITEM_STATES:
-                return ("That item was already handled.",
-                        (card.id, "item", index), None)
+                return None
             if action in ("approve", "choose"):
-                ack = (f"Recording your approval of {number}" if number
-                       else "Recording your approval...")
-            else:
-                ack = (f"Recording your dismissal of {number}" if number
-                       else "Recording your dismissal...")
-            return None, (card.id, "item", index), ack
-        if card.kind == cards_mod.ARCHIVED:
-            if action == "undo":
-                return None, None, "Restoring the archived topic..."
-            return "That action is not for this card.", None, None
-        if action == "dismiss":
-            return None, None, "Dismissing the card..."
-        if card.kind == cards_mod.TOPIC_PICK:
-            if action == "tpick":
-                return None, None, "Working on it..."
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.DUPLICATES:
-            if action == "dup":
-                return None, None, "Working on it..."
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.SUGGESTION:
-            if action == "open":
-                return None, None, "Opening the topic..."
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.OWED:
-            if action != "refresh":
-                return "That action is not for this card.", None, None
-            now = self._clock()
-            last = float(getattr(self, "_owed_refresh_last_at", 0.0) or 0.0)
-            if last and now - last < self.OWED_REFRESH_COOLDOWN:
-                return "Please wait a few seconds before refreshing again.", None, None
-            return None, None, "Refreshing the card..."
-        if card.kind == cards_mod.CHOICE:
-            if action == "continue":
-                return None, None, "Continuing in the topic..."
-            if action == "open":
-                return None, None, "Opening the topic..."
-            if action == "stay":
-                return None, None, "Keeping the brief here..."
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.MOVE:
-            if action == "mv_go":
-                return None, None, "Moving the work..."
-            if action == "mv_ref":
-                return None, None, "Refreshing the move card..."
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.MOVE_PICK:
-            if action == "mv_item":
-                if card.move_stage == "pick_item":
-                    return None, None, "Working on it..."
-                return "That step is no longer active on this card.", None, None
-            if action == "mv_tgt":
-                if card.move_stage == "pick_target":
-                    return None, None, "Working on it..."
-                return "That step is no longer active on this card.", None, None
-            if action == "mv_go":
-                if card.move_stage == "confirm":
-                    return None, None, "Moving the work..."
-                return "That step is no longer active on this card.", None, None
-            return "That action is not for this card.", None, None
-        if card.kind == cards_mod.GENERAL:
-            if action == "pick":
-                return None, None, "Opening the chosen topic..."
-            return "Pick a project or an orphan topic on the card.", None, None
-        return "That card is not valid.", None, None
+                return (f"Recording your approval of {number}" if number
+                        else "Recording your approval...")
+            return (f"Recording your dismissal of {number}" if number
+                    else "Recording your dismissal...")
+        return self._TOPIC_CARD_ACKS.get((card.kind, action))
 
     async def handle_topic_card_press(self, data: str, user_id: Any, *,
                                       announce: Optional[Callable[[str], Awaitable[Any]]]
@@ -33747,17 +33817,15 @@ class AgentChannel:
                         user_id, action or "-", card_id or "-", press_mod.ACTION_REFUSED)
             return "⛔ This bot is frozen and cannot act on topic cards."
         card_snapshot = self._topic_cards.get(card_id)
-        immediate, key, ack = self._topic_card_press_plan(
-            card_snapshot, card_id, action, choice)
-        if key is not None and key in self._presses_in_flight:
-            if len(key) > 1 and key[1] == "all":
-                return "Those items are already being recorded."
-            return "That item is already being recorded."
-        if immediate is not None:
-            return immediate
-        if key is not None:
-            self._presses_in_flight.add(key)
-        async with self._press_scope(announce, ack, key):
+        key = self._topic_card_inflight_key(card_snapshot, action, choice)
+        busy = self._topic_card_busy_reply(key)
+        if busy is not None:
+            return busy
+        ack = self._topic_card_ack(card_snapshot, card_id, action, choice)
+        tracked = key if (key is not None and ack is not None) else None
+        if tracked is not None:
+            self._presses_in_flight.add(tracked)
+        async with self._press_scope(announce, ack, tracked):
             card = self._topic_cards.get(card_id)
             if card is None:
                 card_record = self._home_card_record(card_id)
@@ -45651,14 +45719,16 @@ class AgentChannel:
                 state["answered"] = True
                 await self._safe_callback_answer(answer, text, "topic cards")
 
+            parsed = cards_mod.parse_callback(data)
+            card_before = self._topic_cards.get(parsed[1]) if parsed is not None else None
+            mark = self._card_edit_mark(card_before)
             text = await self.handle_topic_card_press(data, user_id, announce=announce)
             if not state["answered"]:
                 await self._safe_callback_answer(answer, text, "topic cards")
                 return
-            parsed = cards_mod.parse_callback(data)
             card = self._topic_cards.get(parsed[1]) if parsed is not None else None
             if card is not None:
-                await self._show_press_outcome(card, text)
+                await self._show_press_outcome(card, text, mark)
             elif text:
                 message = getattr(callback, "message", None)
                 chat_id = getattr(getattr(message, "chat", None), "id", None)

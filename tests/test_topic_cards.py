@@ -500,10 +500,15 @@ class TopicChoiceCardTests(unittest.TestCase):
         self.assertEqual([t for t, kw, _ in sent if kw.get("thread_id") == 9500], [])
 
         # Admin taps Continue in "Swarmly Theme 4".
+        edits_before = len(bot.edits)
         cb, ans = callback(buttons[0][1])
         run(channel._on_aiogram_callback(cb))
         self.assertTrue(ans, "the press was not answered")
         self.assertIn("swarmly theme 4", _shown(channel).lower())
+        self.assertEqual(len(bot.edits) - edits_before, 1,
+                         f"Continue press made extra card edits: {bot.edits}")
+        self.assertIn("continued in https://t.me/c/",
+                      str(bot.edits[-1]["text"]).lower())
         posted = [t for t, kw, _ in sent if kw.get("thread_id") == 9500]
         self.assertTrue(any("please review #945" in t for t in posted), posted)
         self.assertEqual(bot.created, [])
