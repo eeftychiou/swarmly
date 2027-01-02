@@ -2,7 +2,8 @@
 
 A renewal write that waits past CALL_SECONDS must count as unknown while the lease is
 still live, keep the hand-over note, cancel the waiting write so it cannot land beside
-the next renewal, and log one short line without a traceback.
+the next renewal, and log one short line without a traceback. Follow-up #1148 covers a
+claim timeout with no live lease, the returned claims, and a refresh timeout.
 """
 
 from __future__ import annotations
@@ -53,6 +54,30 @@ class HoldingIO(FakeIO):
             gate.set()
 
 
+class HoldingStore(TelegramStore):
+    """Store whose refresh can be held after a chosen number of successful calls."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hold_refresh_after = None
+        self.refresh_gates = []
+
+    async def refresh(self):
+        if self.hold_refresh_after is not None:
+            if self.hold_refresh_after <= 0:
+                gate = asyncio.Event()
+                self.refresh_gates.append(gate)
+                await gate.wait()
+            else:
+                self.hold_refresh_after -= 1
+        return await super().refresh()
+
+    def release_refresh(self):
+        self.hold_refresh_after = None
+        for gate in self.refresh_gates:
+            gate.set()
+
+
 class LeaseTimeoutTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
@@ -68,7 +93,7 @@ class LeaseTimeoutTests(unittest.TestCase):
                                 "members": dict(MEMBERS)}})
         channel = make_channel(config)
         io = HoldingIO(self.group, "Hermes")
-        store = TelegramStore("Hermes", io, clock=self.clock)
+        store = HoldingStore("Hermes", io, clock=self.clock)
         store.CONFIRM_SECONDS = 0.0
         self.group.stores["Hermes"] = store
         channel.state_link.store = store
@@ -91,8 +116,8 @@ class LeaseTimeoutTests(unittest.TestCase):
             io.hold_ref = "lease/app"
             with mock.patch("swarmly.telegram.store_lease.CALL_SECONDS", 0.25):
                 with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
-                    await asyncio.to_thread(channel.check_project_leases,
-                                            now=self.clock())
+                    claims = await asyncio.to_thread(channel.check_project_leases,
+                                                     now=self.clock())
 
             self.assertEqual(len(logs.records), 1, logs.output)
             self.assertIn("timed out", logs.records[0].getMessage())
@@ -102,6 +127,7 @@ class LeaseTimeoutTests(unittest.TestCase):
             state = channel.project_lease(PROJECT).state(now=self.clock())
             self.assertTrue(state.holds("Hermes", self.clock()))
             self.assertAlmostEqual(state.expires_at, initial.expires_at, delta=1e-6)
+            self.assertEqual(claims, [initial.claim])
 
             for _ in range(20):
                 await asyncio.sleep(0)
@@ -145,6 +171,76 @@ class LeaseTimeoutTests(unittest.TestCase):
                 await asyncio.sleep(0)
             self.assertEqual([ref for ref in io.posts if ref == "lease/app"],
                              ["lease/app", "lease/app"])
+
+        asyncio.run(go())
+
+    def test_a_timed_out_first_claim_on_an_empty_lease_drops_the_note(self):
+        channel, store, io = self.make()
+
+        async def go():
+            channel.__dict__["_loop"] = asyncio.get_running_loop()
+            await store.start()
+            channel._handover_pending[PROJECT] = "a stale round"
+            self.assertEqual(
+                channel.project_lease(PROJECT).state(now=self.clock()).status, "absent")
+
+            io.hold_ref = "lease/app"
+            with mock.patch("swarmly.telegram.store_lease.CALL_SECONDS", 0.25):
+                with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+                    claims = await asyncio.to_thread(channel.check_project_leases,
+                                                     now=self.clock())
+
+            self.assertEqual(len(logs.records), 1, logs.output)
+            self.assertIn("timed out", logs.records[0].getMessage())
+            self.assertIsNone(logs.records[0].exc_info)
+            self.assertNotIn("Traceback", "\n".join(logs.output))
+            self.assertNotIn(PROJECT, channel._handover_pending)
+            self.assertEqual(claims, [])
+            self.assertFalse(channel.project_lease(PROJECT).state(
+                now=self.clock()).live(self.clock()))
+
+            for _ in range(20):
+                await asyncio.sleep(0)
+            io.release()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            self.assertEqual([ref for ref in io.posts if ref == "lease/app"], [])
+
+        asyncio.run(go())
+
+    def test_a_timed_out_refresh_in_claim_keeps_the_note_and_logs_one_short_line(self):
+        channel, store, io = self.make()
+
+        async def go():
+            channel.__dict__["_loop"] = asyncio.get_running_loop()
+            await store.start()
+            await channel.check_lease(now=self.clock())
+            channel._handover_pending[PROJECT] = "the last round"
+            initial = channel.project_lease(PROJECT).state(now=self.clock())
+            self.clock.t += 130                         # renewal due, TTL still live
+            store.hold_refresh_after = 1                 # repair's refresh passes
+
+            with mock.patch("swarmly.telegram.store_lease.CALL_SECONDS", 0.25):
+                with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+                    claims = await asyncio.to_thread(channel.check_project_leases,
+                                                     now=self.clock())
+
+            self.assertEqual(len(logs.records), 1, logs.output)
+            self.assertIn("timed out", logs.records[0].getMessage())
+            self.assertIsNone(logs.records[0].exc_info)
+            self.assertNotIn("Traceback", "\n".join(logs.output))
+            self.assertIn(PROJECT, channel._handover_pending)
+            self.assertEqual(claims, [initial.claim])
+            self.assertEqual([ref for ref in io.posts if ref == "lease/app"],
+                             ["lease/app"])
+
+            for _ in range(20):
+                await asyncio.sleep(0)
+            store.release_refresh()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            self.assertEqual([ref for ref in io.posts if ref == "lease/app"],
+                             ["lease/app"])
 
         asyncio.run(go())
 

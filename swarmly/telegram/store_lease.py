@@ -36,6 +36,9 @@ logger = logging.getLogger("swarmly.telegram.store_lease")
 #: A store call from a worker thread waits at most this long for the event loop.
 CALL_SECONDS = 20.0
 
+#: Timeout classes across the worker/asyncio boundary (distinct on Python 3.10).
+_LEASE_TIMEOUTS = (TimeoutError, FuturesTimeout, asyncio.TimeoutError)
+
 
 def _on_running_loop(loop: Any) -> bool:
     try:
@@ -50,7 +53,9 @@ def _run_on_loop(loop: Any, make: Any) -> Any:
 
     A call that waits past :data:`CALL_SECONDS` is cancelled before the timeout is raised
     (#1064): left in the event loop it could land a lease write later, beside the next
-    renewal.
+    renewal. Cancellation only stops a call that is still waiting (for example in the
+    pacer); it cannot recall a send already in flight or undo a line posted before a
+    confirm wait.
     """
     if loop is None:
         raise LeaseError("the store lease has no event loop yet")
@@ -61,7 +66,7 @@ def _run_on_loop(loop: Any, make: Any) -> Any:
     future = asyncio.run_coroutine_threadsafe(make(), loop)
     try:
         return future.result(CALL_SECONDS)
-    except FuturesTimeout:
+    except _LEASE_TIMEOUTS:
         future.cancel()
         raise
 
@@ -232,7 +237,11 @@ class ProjectLease:
         return float(self.store.server_now()) - float(self.store.clock())
 
     def refresh(self, *, force: bool = False) -> bool:
-        """True when the store can answer; from a worker thread it also folds new lines."""
+        """True when the store can answer; from a worker thread it also folds new lines.
+
+        A timeout propagates so the beat can treat a live holder as unknown (#1148); other
+        failures return False and refuse to claim blind.
+        """
         if self.store is None or not getattr(self.store, "ready", False):
             return False
         if self._on_loop():
@@ -240,6 +249,8 @@ class ProjectLease:
         try:
             self._run(self.store.refresh)
             return True
+        except _LEASE_TIMEOUTS:
+            raise
         except Exception:                              # noqa: BLE001 - no answer, no authority
             logger.warning("project lease: refresh failed", exc_info=True)
             return False

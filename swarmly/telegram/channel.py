@@ -12530,6 +12530,10 @@ class AgentChannel:
         Runs in a worker thread (the store calls block). The election is derived, never
         written: the regular coordinator first, then the members after it in order, each
         only while up and allowed to hold coordinator. No candidate means auto-paused.
+
+        A timeout is unknown while this bot still holds a live lease: the hand-over note
+        and the holder's claim stay. A timeout on a lease known not to be ours (absent,
+        lapsed or a peer's) drops the note deliberately and returns no claim for it.
         """
         if not self.store_lease_on():
             return []
@@ -12558,11 +12562,13 @@ class AgentChannel:
                     and getattr(state, "status", "") in ("ok", "absent")
                     and not state.holds(self.config.identity.alias, moment))
                 if known_not_holder:
-                    logger.warning("lease: project %s lease renewal timed out; not holder",
+                    # Deliberate drop: no live holder right to keep, so a stale hand-over
+                    # note must not become context for a later turn.
+                    logger.warning("lease: project %s lease beat timed out; not holder",
                                    key)
                     self._handover_pending.pop(str(key), None)
                     continue
-                logger.warning("lease: project %s lease renewal timed out; lease unknown",
+                logger.warning("lease: project %s lease beat timed out; lease unknown",
                                key)
                 current = getattr(state, "claim", None)
                 if current is not None and state.holds(self.config.identity.alias, moment):
